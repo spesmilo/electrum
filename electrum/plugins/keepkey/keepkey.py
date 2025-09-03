@@ -147,7 +147,7 @@ class KeepKeyPlugin(HW_PluginBase):
             return None
 
     @runs_in_hwd_thread
-    def create_client(self, device, handler):
+    def create_client(self, device: 'Device', handler):
         if device.product_key[1] == 2:
             transport = self._try_webusb(device)
         else:
@@ -159,7 +159,7 @@ class KeepKeyPlugin(HW_PluginBase):
 
         self.logger.info(f"connected to device at {device.path}")
 
-        client = self.client_class(transport, handler, self)
+        client = self.client_class(device, transport, handler, self)
 
         # Try a ping for device sanity
         try:

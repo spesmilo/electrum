@@ -16,7 +16,7 @@ from electrum.crypto import hash_160
 from electrum.i18n import _
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
-from electrum.plugin import Device, runs_in_hwd_thread
+from electrum.plugin import runs_in_hwd_thread
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
 from electrum.util import bfh, UserFacingException, versiontuple
 from electrum.wallet import Standard_Wallet
@@ -26,7 +26,7 @@ from electrum.hw_wallet.plugin import is_any_tx_output_on_change_branch, validat
 from electrum.hw_wallet.plugin import HardwareClientDummy
 
 if TYPE_CHECKING:
-    from electrum.plugin import DeviceInfo
+    from electrum.plugin import Device, DeviceInfo
     from electrum.wizard import NewWalletWizard
 
 _logger = get_logger(__name__)
@@ -313,12 +313,13 @@ class Ledger_Client(HardwareClientBase, ABC):
 
     @staticmethod
     def construct_new(
-        *args, device: Device, plugin: 'LedgerPlugin', **kwargs,
+        *args, device: 'Device', plugin: 'LedgerPlugin', **kwargs,
     ) -> Union['Ledger_Client', HardwareClientDummy]:
         """The 'real' constructor, that automatically decides which subclass to use."""
         if LedgerPlugin.is_hw1(device.product_key):
             return HardwareClientDummy(
                 plugin=plugin,
+                device=device,
                 error_text="ledger hw.1 devices are no longer supported",
             )
         # for nano S or newer hw, decide which client impl to use based on software/firmware version:
@@ -339,13 +340,13 @@ class Ledger_Client(HardwareClientBase, ABC):
             cl = None
         if isinstance(cl, ledger_bitcoin.client.NewClient):
             _logger.debug(f"Ledger_Client.construct_new(). creating NewClient for {device=}.")
-            return Ledger_Client_New(hid_device, *args, plugin=plugin, **kwargs)
+            return Ledger_Client_New(device, hid_device, *args, plugin=plugin, **kwargs)
         else:
             _logger.debug(f"Ledger_Client.construct_new(). creating LegacyClient for {device=}.")
-            return Ledger_Client_Legacy(hid_device, *args, plugin=plugin, **kwargs)
+            return Ledger_Client_Legacy(device, hid_device, *args, plugin=plugin, **kwargs)
 
-    def __init__(self, *, plugin: HW_PluginBase):
-        HardwareClientBase.__init__(self, plugin=plugin)
+    def __init__(self, *, plugin: HW_PluginBase, device: 'Device'):
+        HardwareClientBase.__init__(self, plugin=plugin, device=device)
 
     @abstractmethod
     def get_master_fingerprint(self) -> bytes:
@@ -375,9 +376,9 @@ class Ledger_Client_Legacy(Ledger_Client):
     """Client based on the bitchip library, targeting versions 2.0.* and below."""
     is_legacy = True
 
-    def __init__(self, hidDevice: 'HID', *, product_key: Tuple[int, int],
+    def __init__(self, device: 'Device', hidDevice: 'HID', *, product_key: Tuple[int, int],
                  plugin: HW_PluginBase):
-        Ledger_Client.__init__(self, plugin=plugin)
+        Ledger_Client.__init__(self, plugin=plugin, device=device)
 
         # Hack, we close the old object and instantiate a new one
         hidDevice.close()
@@ -819,9 +820,9 @@ class Ledger_Client_New(Ledger_Client):
 
     is_legacy = False
 
-    def __init__(self, hidDevice: 'HID', *, product_key: Tuple[int, int],
+    def __init__(self, device: 'Device', hidDevice: 'HID', *, product_key: Tuple[int, int],
                  plugin: HW_PluginBase):
-        Ledger_Client.__init__(self, plugin=plugin)
+        Ledger_Client.__init__(self, plugin=plugin, device=device)
 
         transport = ledger_bitcoin.TransportClient('hid', hid=hidDevice)
         self.client = ledger_bitcoin.client.NewClient(transport, get_chain())
@@ -1339,7 +1340,7 @@ class LedgerPlugin(HW_PluginBase):
         # give up
         return False, None
 
-    def can_recognize_device(self, device: Device) -> bool:
+    def can_recognize_device(self, device: 'Device') -> bool:
         can_recognize = self._recognize_device(device.product_key)[0]
         if can_recognize:
             # Do a further check, duplicated from:
@@ -1362,9 +1363,10 @@ class LedgerPlugin(HW_PluginBase):
         return device
 
     @runs_in_hwd_thread
-    def create_client(self, device, handler) -> Union[Ledger_Client, None, HardwareClientDummy]:
+    def create_client(self, device: 'Device', handler) -> Union[Ledger_Client, None, HardwareClientDummy]:
         try:
-            return Ledger_Client.construct_new(device=device, product_key=device.product_key, plugin=self)
+            return Ledger_Client.construct_new(
+                device=device, product_key=device.product_key, plugin=self)
         except Exception as e:
             self.logger.info(f"cannot connect at {device.path} {e}", exc_info=e)
         return None
