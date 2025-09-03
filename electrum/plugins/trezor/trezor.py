@@ -223,7 +223,7 @@ class TrezorPlugin(HW_PluginBase):
                 for d in devices]
 
     @runs_in_hwd_thread
-    def create_client(self, device, handler):
+    def create_client(self, device: 'Device', handler):
         try:
             self.logger.info(f"connecting to device at {device.path}")
             transport = trezorlib.transport.get_transport(device.path)
@@ -237,7 +237,7 @@ class TrezorPlugin(HW_PluginBase):
 
         self.logger.info(f"connected to device at {device.path}")
         # note that this call can still raise!
-        return TrezorClientBase(transport, handler, self)
+        return TrezorClientBase(device, transport, handler, self)
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,

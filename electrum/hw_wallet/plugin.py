@@ -210,11 +210,14 @@ class HW_PluginBase(BasePlugin, ABC):
 
 
 class HardwareClientBase(ABC):
-    handler = None  # type: Optional['HardwareHandlerBase']
-
-    def __init__(self, *, plugin: 'HW_PluginBase'):
+    def __init__(self, *, plugin: 'HW_PluginBase', device: 'Device',
+                 handler: Optional['HardwareHandlerBase'] = None):
+        # note: handler is optional; during device enumeration there is no handler, and several
+        # plugins set client.handler later (see DeviceMgr.client_for_keystore).
         assert_runs_in_hwd_thread()
         self.plugin = plugin
+        self.device = device
+        self.handler = handler
 
     def device_manager(self) -> 'DeviceMgr':
         return self.plugin.device_manager()
@@ -293,8 +296,8 @@ class HardwareClientDummy(HardwareClientBase):
     E.g. for Ledger HW.1 devices that we used to support in the past, but no longer do.
     This allows showing an error message to the user.
     """
-    def __init__(self, *, plugin: 'HW_PluginBase', error_text: str):
-        HardwareClientBase.__init__(self, plugin=plugin)
+    def __init__(self, *, plugin: 'HW_PluginBase', device: 'Device', error_text: str):
+        HardwareClientBase.__init__(self, plugin=plugin, device=device)
         self.error_text = error_text
 
     def get_xpub(self, bip32_path: str, xtype) -> str:

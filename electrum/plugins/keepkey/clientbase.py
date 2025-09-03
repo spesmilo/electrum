@@ -103,12 +103,11 @@ class GuiMixin(object):
 
 class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
 
-    def __init__(self, handler, plugin, proto):
+    def __init__(self, device, handler, plugin, proto):
         assert hasattr(self, 'tx_api')  # ProtocolMixin already constructed?
-        HardwareClientBase.__init__(self, plugin=plugin)
+        HardwareClientBase.__init__(self, plugin=plugin, device=device, handler=handler)
         self.proto = proto
         self.device_name = plugin.device_name
-        self.handler = handler
         self.tx_api = plugin
         self.types = plugin.types
         self.msg = None
