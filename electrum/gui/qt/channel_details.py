@@ -12,7 +12,7 @@ from electrum.lnutil import LOCAL, REMOTE, UpdateAddHtlc, Direction
 from electrum.lnchannel import Channel, AbstractChannel, HTLCWithStatus
 
 from electrum.gui.common_qt.util import QtEventListener, qt_event_listener
-from .util import Buttons, CloseButton, ShowQRLineEdit, MessageBoxMixin, WWLabel, VLine
+from .util import Buttons, CloseButton, ShowQRLineEdit, MessageBoxMixin, WWLabel, VLine, LinkedLabel
 
 if TYPE_CHECKING:
     from .main_window import ElectrumWindow
@@ -28,13 +28,6 @@ class SelectableLabel(QtWidgets.QLabel):
     def __init__(self, text=''):
         super().__init__(text)
         self.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
-
-
-class LinkedLabel(QtWidgets.QLabel):
-    def __init__(self, text, on_clicked):
-        super().__init__(text)
-        self.linkActivated.connect(on_clicked)
-        self.setTextFormat(Qt.TextFormat.RichText)
 
 
 class ChannelDetailsDialog(QtWidgets.QDialog, MessageBoxMixin, QtEventListener):
