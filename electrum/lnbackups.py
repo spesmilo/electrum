@@ -9,10 +9,11 @@ from . import util
 from .i18n import _
 from .logging import Logger
 from .util import bfh, log_exceptions, OldTaskGroup, ESocksProxy
+from .bip32 import BIP32Node
 from .bitcoin import opcodes
 from .transaction import Transaction, get_script_type_from_output_script
 from .lnchannel import ChannelBackup
-from .lnutil import ImportedChannelBackupStorage, OnchainChannelBackupStorage, LnFeatures
+from .lnutil import ImportedChannelBackupStorage, OnchainChannelBackupStorage, LnFeatures, LnKeyFamily, generate_keypair
 from .lntransport import LNTransport, LNPeerAddr
 from .lnpeer import Peer
 from .lnworker import LNWALLET_FEATURES, CB_MAGIC_BYTES
@@ -22,6 +23,15 @@ if TYPE_CHECKING:
     from .network import Network
     from .lnwatcher import LNWatcher
     from .wallet import Abstract_Wallet, WalletWarning
+
+
+class ArchivedLightningKeys:
+    """keys of an archived lightning_privkey2, used by the v2 backups it created"""
+
+    def __init__(self, xprv: str):
+        node = BIP32Node.from_xkey(xprv)
+        self.node_keypair = generate_keypair(node, LnKeyFamily.NODE_KEY)
+        self.static_payment_key = generate_keypair(node, LnKeyFamily.PAYMENT_BASE)
 
 
 class LNBackups(Logger):
@@ -35,6 +45,8 @@ class LNBackups(Logger):
         Logger.__init__(self)
         self.db = wallet.db
         self.config = wallet.config
+        xprv = self.db.get('archived_lightning_privkey2')
+        self.archived_keys = ArchivedLightningKeys(xprv) if xprv else None
         self.lock = threading.RLock()
         self._channel_backups = {}  # type: Dict[bytes, ChannelBackup]
         # order is important: imported should overwrite onchain
