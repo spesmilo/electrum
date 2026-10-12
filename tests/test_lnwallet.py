@@ -18,7 +18,7 @@ from electrum.channel_db import UpdateStatus
 from electrum.lnutil import (
     RECEIVED, SENT, MIN_FINAL_CLTV_DELTA_ACCEPTED, serialize_htlc_key, LnFeatures, HTLCOwner, PaymentFailure,
     LOCAL, REMOTE, ImportedChannelBackupStorage, make_commitment_output_to_anchor_address, UpdateAddHtlc,
-    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE,
+    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE, DEPRECATED_CHAN_FCLOSE_DELAY_SEC,
 )
 from electrum.logging import console_stderr_handler
 from electrum.lnmsg import decode_msg
@@ -36,7 +36,7 @@ from electrum.mpp_split import SplitConfig, SplitConfigRating
 from electrum.crypto import sha256, pw_encode_with_version_and_mac
 from electrum.simple_config import SimpleConfig
 from electrum.transaction import Transaction, TxOutpoint, BCDataStream
-from electrum.util import bfh, UserFacingException
+from electrum.util import bfh, UserFacingException, now
 from electrum.storage import WalletStorage
 from electrum.wallet import Abstract_Wallet
 from electrum.wallet_db import WalletDB
@@ -850,6 +850,30 @@ class TestChannelBackup(ToyServerTestCase):
         self.assertEqual(0, unconfirmed_balance)
         self.assertGreater(confirmed_balance, balance_before + chan_balance_sat * 0.9)
         self.assertTrue(cb.is_closed())
+
+    async def test_non_deterministic_chan_force_closed_after_one_month(self):
+        await self._test_deprecated_chan_force_closed_after_one_month(
+            create_alice_cb=self.create_non_deterministic_xprv_wallet, anchors=True)
+
+    async def test_srk_chan_force_closed_after_one_month(self):
+        await self._test_deprecated_chan_force_closed_after_one_month(
+            create_alice_cb=self.create_deterministic_wallet, anchors=False)
+
+    async def _test_deprecated_chan_force_closed_after_one_month(
+        self, *,
+        create_alice_cb: Callable[[ToyInstance], Abstract_Wallet],
+        anchors: bool,
+    ):
+        alice = create_alice_cb(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=anchors)
+        await self.stop_wallet(self.bob)  # alice cannot coop close
+        self.alice_instance.config.TEST_LN_OPEN_SRK_CHANNELS = False
+        await self.mine_blocks(1)
+        self.assertEqual(ChannelState.OPEN, chan.get_state())
+
+        chan.storage['last_update_received'] = now() - DEPRECATED_CHAN_FCLOSE_DELAY_SEC - 1
+        await self.mine_blocks(1)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.FORCE_CLOSING)
 
     async def _test_request_fclose_from_chan_backup(
         self, *,
