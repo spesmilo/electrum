@@ -83,6 +83,7 @@ from .mnemonic import Mnemonic
 from .lnworker import LNWallet
 from .lnwatcher import LNWatcher
 from .lnbackups import LNBackups
+from .lnchannel import ChannelState
 from .lnutil import MIN_FUNDING_SAT, RECEIVED, SENT
 from .lntransport import extract_nodeid
 from .descriptor import Descriptor
@@ -4183,10 +4184,19 @@ class Deterministic_Wallet(Abstract_Wallet):
 
     def _init_lnworker(self):
         # lightning_privkey2 is not deterministic (legacy wallets, bip39)
+        if self.db.get('lightning_privkey2') and not self._needs_lightning_privkey2():
+            # v2 backups created with it may still be imported
+            self.db.put('archived_lightning_privkey2', self.db.get('lightning_privkey2'))
+            self.db.put('lightning_privkey2', None)
         ln_xprv = self.db.get('lightning_xprv') or self.db.get('lightning_privkey2')
         # lnworker can only be initialized once receiving addresses are available
         # therefore we instantiate lnworker in DeterministicWallet
         self.lnworker = LNWallet(self, ln_xprv) if ln_xprv else None
+
+    def _needs_lightning_privkey2(self) -> bool:
+        if any(c['state'] != ChannelState.REDEEMED.name for c in self.db.get('channels', {}).values()):
+            return True
+        return any(not swap.is_redeemed for swap in self.db.get('submarine_swaps', {}).values())
 
     def has_seed(self):
         return self.keystore.has_seed()

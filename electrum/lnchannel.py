@@ -65,7 +65,7 @@ from .fee_policy import FEERATE_PER_KW_MIN_RELAY_LIGHTNING
 
 if TYPE_CHECKING:
     from .lnworker import LNWallet
-    from .lnbackups import LNBackups
+    from .lnbackups import LNBackups, ArchivedLightningKeys
     from .json_db import StoredDict
 
 
@@ -619,8 +619,11 @@ class ChannelBackup(AbstractChannel):
         self.unconfirmed_closing_txid = None # not a state, only for GUI
 
     @property
-    def ln_keys(self) -> Optional['LNWallet']:
+    def ln_keys(self) -> Union['LNWallet', 'ArchivedLightningKeys', None]:
         """lightning keys of the wallet, needed for on-chain and some older backups"""
+        archived_keys = self.lnworker.archived_keys
+        if archived_keys and self.is_imported and self.cb.privkey == archived_keys.node_keypair.privkey:
+            return archived_keys
         return self.lnworker.wallet.lnworker
 
     def init_config(self, cb: ImportedChannelBackupStorage):

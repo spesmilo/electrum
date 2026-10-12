@@ -12,6 +12,7 @@ import electrum_ecc as ecc
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL
 from electrum import bitcoin, keystore
 from electrum.bip32 import BIP32Node
+from electrum.blockchain import Blockchain
 from electrum.bitcoin import COIN
 import electrum.trampoline
 from electrum.channel_db import UpdateStatus
@@ -28,7 +29,7 @@ from electrum.lntransport import LNPeerAddr
 from electrum.invoices import LN_EXPIRY_NEVER, PR_UNPAID, PR_INFLIGHT, Invoice
 from electrum.lnpeer import Peer
 from electrum.lnworker import LNWallet
-from electrum.lnchannel import Channel, ChannelBackup, ChannelState
+from electrum.lnchannel import Channel, ChannelBackup, ChannelState, PeerState
 from electrum.lnonion import (
     OnionPacket, OnionRoutingFailure, OnionFailureCode, ProcessedOnionPacket, OnionHopsDataSingle,
 )
@@ -856,11 +857,37 @@ class TestChannelBackup(ToyServerTestCase):
         self.assertGreater(confirmed_balance, balance_before + chan_balance_sat * 0.9)
         self.assertTrue(cb.is_closed())
 
+    async def test_lightning_privkey2_archived_after_coop_close(self):
+        alice = self.create_non_deterministic_xprv_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+
+        # on restart, alice keeps her key and her channel
+        self.enterContext(mock.patch.object(Blockchain, 'is_tip_stale', lambda _: False))  # toy headers are old
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertFalse(alice.can_have_lightning())
+        chan = alice.lnworker.get_channel_by_id(chan.channel_id)
+        await self.wait_until(lambda: chan.peer_state == PeerState.GOOD)
+        self.assertEqual(ChannelState.OPEN, chan.get_state())
+
+        # alice closes her channel
+        await alice.lnworker.close_channel(chan.channel_id)
+        await self.mine_blocks(21)  # deeply mined
+        await self.wait_until(lambda: chan.is_redeemed())
+        ln_xprv = alice.db.get('lightning_privkey2')
+        self.assertIsNotNone(ln_xprv)
+
+        # on next restart, the key is archived
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertIsNone(alice.db.get('lightning_privkey2'))
+        self.assertEqual(ln_xprv, alice.db.get('archived_lightning_privkey2'))
+        self.assertIsNone(alice.lnworker)
+
     async def _test_request_fclose_from_chan_backup(
         self, *,
         create_alice_cb: Callable[[ToyInstance], Abstract_Wallet],
         anchors: bool,
         restore_alice_cb: Optional[Callable[[ToyInstance], Abstract_Wallet]] = None,
+        v2_backup: bool = False,
     ) -> None:
         """Alice exports a channel backup, then loses her wallet db. She restores her wallet, imports
         the backup, and asks bob to force-close, so that she can claim her to_remote output."""
@@ -873,6 +900,10 @@ class TestChannelBackup(ToyServerTestCase):
         backup = alice.lnworker.export_channel_backup(chan_id)
         self.assertIsInstance(backup, str)
         self.assertTrue(backup.startswith('channel_backup:'))
+        if v2_backup:  # no channel_type, payment pubkey instead of privkey
+            cb_storage = ImportedChannelBackupStorage.from_encrypted_str(backup, password=alice.get_fingerprint())
+            v2_blob = self.serialize_v2_channel_backup(cb_storage)
+            backup = 'channel_backup:' + pw_encode_with_version_and_mac(v2_blob, alice.get_fingerprint())
 
         # alice loses her wallet db, and restores the wallet from her seed
         await self.stop_wallet(alice)
@@ -919,6 +950,28 @@ class TestChannelBackup(ToyServerTestCase):
             create_alice_cb=self.create_non_deterministic_xprv_wallet,
             restore_alice_cb=self.create_xprv_wallet_without_lightning,
             anchors=False,
+        )
+
+    async def test_request_fclose_from_v2_anchor_chan_backup_archived_lightning_privkey2(self):
+        """Alice restores a wallet file older than her channel: her lightning key is archived,
+        and still sweeps to_remote with a v2 backup."""
+        outdated_db = None
+
+        def create_alice(instance: ToyInstance) -> Abstract_Wallet:
+            nonlocal outdated_db
+            wallet = self.create_non_deterministic_xprv_wallet(instance)
+            outdated_db = wallet.db.dump()
+            return wallet
+
+        def restore_alice(instance: ToyInstance) -> Abstract_Wallet:
+            db = WalletDB(outdated_db, storage=None, upgrade=False)
+            wallet = self.create_wallet(instance.name, instance=instance, db=db)
+            self.assertIsNone(wallet.lnworker)
+            self.assertIsNotNone(wallet.db.get('archived_lightning_privkey2'))
+            return wallet
+
+        await self._test_request_fclose_from_chan_backup(
+            create_alice_cb=create_alice, restore_alice_cb=restore_alice, anchors=True, v2_backup=True,
         )
 
     async def test_save_backup_includes_channel_backups(self):
