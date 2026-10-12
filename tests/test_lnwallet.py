@@ -11,6 +11,7 @@ import electrum_ecc as ecc
 
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL
 from electrum import bitcoin, keystore
+from electrum.bip32 import BIP32Node
 from electrum.bitcoin import COIN
 import electrum.trampoline
 from electrum.channel_db import UpdateStatus
@@ -26,6 +27,7 @@ from electrum.bolt11 import encode_bolt11_invoice, BOLT11Addr
 from electrum.lntransport import LNPeerAddr
 from electrum.invoices import LN_EXPIRY_NEVER, PR_UNPAID, PR_INFLIGHT, Invoice
 from electrum.lnpeer import Peer
+from electrum.lnworker import LNWallet
 from electrum.lnchannel import Channel, ChannelBackup, ChannelState
 from electrum.lnonion import (
     OnionPacket, OnionRoutingFailure, OnionFailureCode, ProcessedOnionPacket, OnionHopsDataSingle,
@@ -780,7 +782,12 @@ class TestChannelBackup(ToyServerTestCase):
     def create_non_deterministic_xprv_wallet(self, instance: ToyInstance) -> Abstract_Wallet:
         xprv = keystore.from_seed(SEED, passphrase=instance.name).get_master_private_key(None)
         wallet = self.create_wallet(instance.name, text=xprv, instance=instance)
-        wallet.init_lightning(password=None)
+        # lightning_privkey2 created by an older version
+        ln_xprv = BIP32Node.from_rootseed(os.urandom(32), xtype='standard').to_xprv()
+        wallet.db.put('lightning_privkey2', ln_xprv)
+        wallet.lnworker = LNWallet(wallet, ln_xprv)
+        wallet.can_have_lightning = lambda: True
+        wallet._start_network_lightning()
         self.assertFalse(wallet.lnworker.has_deterministic_node_id())
         return wallet
 
