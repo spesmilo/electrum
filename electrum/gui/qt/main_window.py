@@ -2021,15 +2021,9 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
 
     def init_lightning_dialog(self, close_dialog: Optional[QDialog] = None) -> bool:
         assert not self.wallet.has_lightning()
-        if self.wallet.can_have_deterministic_lightning():
-            msg = _(
-                "Lightning is not enabled because this wallet was created with an old version of Electrum. "
-                "Create lightning keys?")
-        else:
-            msg = _(
-                "Warning: this wallet type does not support channel recovery from seed. "
-                "You will need to backup your wallet every time you create a new channel. "
-                "Create lightning keys?")
+        msg = _(
+            "Lightning is not enabled because this wallet was created with an old version of Electrum. "
+            "Create lightning keys?")
         if self.question(msg):
             self._init_lightning_dialog(close_dialog=close_dialog)
         return self.wallet.has_lightning()
