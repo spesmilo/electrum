@@ -1788,6 +1788,8 @@ class Peer(Logger, EventListener):
         if chan.get_state() == ChannelState.SHUTDOWN:
             # if we have sent a previous shutdown, it must be retransmitted (Bolt2)
             await self.taskgroup.spawn(self.send_shutdown(chan))
+        elif chan.get_state() == ChannelState.OPEN and chan.is_deprecated():
+            await self.taskgroup.spawn(ignore_exceptions(self.close_channel)(chan_id))
         elif chan.get_state() == ChannelState.OPEN:
             forwarding_enabled = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
             if forwarding_enabled and chan.short_channel_id and not chan_just_became_ready:

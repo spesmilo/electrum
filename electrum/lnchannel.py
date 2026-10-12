@@ -1997,6 +1997,12 @@ class Channel(AbstractChannel):
         assert tx.is_complete()
         return tx
 
+    def is_deprecated(self) -> bool:
+        """lightning_privkey2 and static_remotekey channels are deprecated"""
+        if not self.lnworker.has_deterministic_node_id():
+            return True
+        return not self.has_anchors() and not self.lnworker.config.TEST_LN_OPEN_SRK_CHANNELS
+
     def get_close_options(self) -> Sequence[ChanCloseOption]:
         # This method is used both in the GUI, and in lnpeer.schedule_force_closing
         # in the latter case, the result does not depend on peer_state
