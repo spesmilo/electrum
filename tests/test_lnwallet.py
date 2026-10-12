@@ -12,6 +12,7 @@ import electrum_ecc as ecc
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL
 from electrum import bitcoin, keystore
 from electrum.bip32 import BIP32Node
+from electrum.blockchain import Blockchain
 from electrum.bitcoin import COIN
 import electrum.trampoline
 from electrum.channel_db import UpdateStatus
@@ -850,6 +851,25 @@ class TestChannelBackup(ToyServerTestCase):
         self.assertEqual(0, unconfirmed_balance)
         self.assertGreater(confirmed_balance, balance_before + chan_balance_sat * 0.9)
         self.assertTrue(cb.is_closed())
+
+    async def test_lightning_privkey2_deleted_after_coop_close(self):
+        alice = self.create_non_deterministic_xprv_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+
+        # on restart, alice keeps her key, and closes the channel once it is reestablished
+        self.enterContext(mock.patch.object(Blockchain, 'is_tip_stale', lambda _: False))  # toy headers are old
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertFalse(alice.can_have_lightning())
+        chan = alice.lnworker.get_channel_by_id(chan.channel_id)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.CLOSING)
+        await self.mine_blocks(21)  # deeply mined
+        await self.wait_until(lambda: chan.is_redeemed())
+        self.assertIsNotNone(alice.db.get('lightning_privkey2'))
+
+        # on next restart, the key is deleted
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertIsNone(alice.db.get('lightning_privkey2'))
+        self.assertIsNone(alice.lnworker)
 
     async def test_non_deterministic_chan_force_closed_after_one_month(self):
         await self._test_deprecated_chan_force_closed_after_one_month(
