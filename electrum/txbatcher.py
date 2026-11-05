@@ -83,6 +83,9 @@ if TYPE_CHECKING:
     from .wallet import Abstract_Wallet
 
 
+NUM_CONF = 3  # confirmations of a replacement of our base tx that has no change, before a new batch is started from it
+
+
 class TxBatchFailure(Exception): pass
 
 
@@ -417,7 +420,6 @@ class TxBatch(Logger):
         return should_bump_fee
 
     def is_done(self):
-        # todo: require more than one confirmation
         return len(self.batch_inputs) == 0 and len(self.batch_payments) == 0 and len(self._batch_txids) == 0
 
     async def find_base_tx(self) -> Optional[PartialTransaction]:
@@ -431,23 +433,36 @@ class TxBatch(Logger):
         tx = PartialTransaction.from_tx(wallet_tx)  # strips witness (hence rebroadcasting wallet_tx below)
         tx.add_info_from_wallet(self.wallet)  # this sets is_change
 
-        if self.is_mine(txid):
+        tx_mined_status = self.wallet.adb.get_tx_height(txid)
+        conf = tx_mined_status.conf
+        if self.is_mine(txid) and conf == 0:
             if self._base_tx is None:
                 self.logger.info(f'found base_tx {txid}')
             self._base_tx = tx
-        elif self.has_only_batch_outputs(tx):
-            self.logger.info(f'base tx was replaced by {tx.txid()}')
-            self._new_base_tx(tx)
-        else:
-            # do not replace it: our replacement would pay its outputs
-            self.logger.info(f'base tx was replaced by {tx.txid()}, which has outputs not in batch')
-            self._start_new_batch(tx)
-        # if tx is confirmed or local, we will start a new batch
-        tx_mined_status = self.wallet.adb.get_tx_height(txid)
-        if tx_mined_status.conf > 0:
+        elif self.is_mine(txid):
             self.logger.info(f'base tx confirmed {txid}')
             self._clear_unconfirmed_sweeps(tx)
             self._start_new_batch(tx)
+            return None
+        elif tx_mined_status.height() == TX_HEIGHT_LOCAL and not self.wallet.txbatcher.is_mine(txid):
+            # not in the mempool, and no batch will broadcast it: its inputs can be spent again
+            self.logger.info(f'removing {txid}, which replaced our base tx and is local')
+            self.wallet.adb.remove_transaction(txid)
+            return None
+        elif conf == 0 and tx.has_change() and self.has_only_batch_outputs(tx):
+            self.logger.info(f'base tx was replaced by {tx.txid()}')
+            self._new_base_tx(tx)
+        elif conf < NUM_CONF and not tx.has_change():
+            # our next tx would not conflict with the tx it replaced
+            self.logger.info(f'base tx was replaced by {txid}, which has no change. waiting until it is mined', only_once=True)
+            return tx
+        else:
+            # it is mined, or our replacement would pay its outputs: do not replace it
+            self.logger.info(f'base tx was replaced by {txid}: starting new batch')
+            if conf > 0:
+                self._clear_unconfirmed_sweeps(tx)
+            self._start_new_batch(tx)
+            return None
         if tx_mined_status.height() in [TX_HEIGHT_LOCAL]:
             # this may happen if our Electrum server is unresponsive
             # server could also be lying to us. Rebroadcasting might
