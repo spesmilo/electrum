@@ -292,6 +292,11 @@ class TxBatch(Logger):
     def is_mine(self, txid: str) -> bool:
         return txid in self._batch_txids
 
+    def spends(self, prevout: TxOutpoint) -> bool:
+        """Whether one of our txs spends prevout."""
+        spender_txid = self.wallet.adb.db.get_spent_outpoint(prevout.txid.hex(), prevout.out_idx)
+        return bool(spender_txid) and self.is_mine(spender_txid)
+
     @locked
     def add_payment_output(self, output: 'PartialTxOutput') -> None:
         # todo: maybe we should raise NotEnoughFunds here
@@ -319,10 +324,12 @@ class TxBatch(Logger):
     @locked
     def add_sweep_input(self, sweep_info: 'SweepInfo') -> None:
         """Can raise BelowDustLimit or NoDynamicFeeEstimates."""
-        if sweep_info.is_expired(self.wallet.adb.get_local_height()):
+        # a tx of ours spends it, e.g. after a restart: we need it to sign the replacements of that tx
+        spent_by_us = self.spends(sweep_info.txin.prevout)
+        if not spent_by_us and sweep_info.is_expired(self.wallet.adb.get_local_height()):
             self.logger.info(f'not adding expired sweep: {sweep_info.name}')
             return
-        if self.is_dust(sweep_info):
+        if not spent_by_us and self.is_dust(sweep_info):
             # note: this uses the current fee estimates. Just because something is dust
             #       at the current fee levels, if fees go down, it might still become
             #       worthwhile to sweep. So callers might want to retry later.
@@ -514,6 +521,10 @@ class TxBatch(Logger):
                 self._start_new_batch(base_tx)
             return
         if self.wallet.adb.get_local_height() < self._retry_height:
+            return
+        if base_tx and not all(self.wallet.is_mine(txin.address) or txin.prevout in self.batch_inputs for txin in base_tx.inputs()):
+            # e.g. after a restart, before the sweep inputs are added again
+            self.logger.info(f'cannot sign all inputs of {base_tx.txid()}: not replacing it', only_once=True)
             return
         try:
             tx = self.create_next_transaction(base_tx)
