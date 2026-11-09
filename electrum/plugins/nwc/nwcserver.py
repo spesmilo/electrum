@@ -833,33 +833,45 @@ class NWCServer(Logger, EventListener):
             invoice_amount_msat=payment_amount_msat,
         )
         budget_amount_msat = payment_amount_msat + fee_budget.fee_msat
+
+        lnworker = self.wallet.lnworker
+        payment_hash = bytes.fromhex(invoice.rhash)
+        # refuse reserving budget again if there is an outstanding or existing payment
+        if lnworker.get_invoice_status(invoice) in (PR_PAID, PR_INFLIGHT) or lnworker.has_unresolved_sent_htlcs(payment_hash):
+            return self.get_error_response("PAYMENT_FAILED", "Invoice already paid or payment in progress")
         try:
             budget_item = self.add_to_budget(request_pub, msat_requested=budget_amount_msat)
         except ValueError as e:
             return self.get_error_response("QUOTA_EXCEEDED", str(e))
 
         self.wallet.save_invoice(invoice)
-        success = None
         try:
-            success, log = await self.wallet.lnworker.pay_invoice(
+            _, log = await lnworker.pay_invoice(
                 invoice=invoice,
                 amount_msat=amount_msat,
                 budget=fee_budget,
             )
+            # wait until all htlcs are resolved before determining success
+            while lnworker.has_unresolved_sent_htlcs(payment_hash):
+                await asyncio.sleep(1)
         except Exception as e:
             self.logger.exception(f"failed to pay nwc invoice")
             return self.get_error_response("PAYMENT_FAILED", str(e))
         finally:
             # note: if the user shuts down or the application crashes before the payment ends, it will not
             # get deducted from the budget, even if the htlcs later get failed on wallet restart.
-            if success:
-                # replace the spend in the budget, this time using the actual (lower) fees that have been paid
-                info = self.get_payment_info(invoice.rhash)
-                assert info, "info should exist after successful payment"
-                _, total_amount_msat, _, _ = info
-                assert payment_amount_msat <= total_amount_msat <= budget_amount_msat
-                self._update_budget_item_amount(request_pub, old_budget_item=budget_item, new_msat=total_amount_msat)
-            else:
+            success = lnworker.get_invoice_status(invoice) == PR_PAID
+            if lnworker.has_unresolved_sent_htlcs(payment_hash):  # cancelled or exception
+                pass  # keeping the budget allocated for safety
+            elif success:
+                # replace the spend in the budget, this time using the actual (lower) fees that have been paid.
+                # if the htlcs were only claimed onchain, there is no info and we keep the reservation.
+                if info := self.get_payment_info(invoice.rhash):
+                    _, total_amount_msat, _, _ = info
+                    # can be less than payment_amount_msat if the recipient claimed only some parts
+                    assert total_amount_msat <= budget_amount_msat
+                    self._update_budget_item_amount(request_pub, old_budget_item=budget_item, new_msat=total_amount_msat)
+            else:  # (all sent htlcs) failed
                 self.remove_from_budget(request_pub, budget_item)
 
         preimage: bytes = self.wallet.lnworker.get_preimage(bytes.fromhex(invoice.rhash))
