@@ -288,7 +288,7 @@ class TxBatch(Logger):
         tx_size_vbytes = 84 + witness_size//4     # assumes no batching, sweep to p2wpkh
         fee = self.fee_policy.estimate_fee(tx_size_vbytes, network=self.wallet.network)
         is_dust = value - fee <= dust_threshold()
-        self.logger.info(f'{sweep_info.name} size = {tx_size_vbytes}: {is_dust=}')
+        self.logger.info(f'{sweep_info.name} size = {tx_size_vbytes}: {is_dust=}', only_once=True)
         return is_dust
 
     @locked
@@ -407,6 +407,8 @@ class TxBatch(Logger):
         if sweeps and not self.batch_payments and all(
                 s.is_anchor() and self.wallet.adb.get_tx_height(s.txin.prevout.txid.hex()).conf > 0 for s in sweeps):
             return False  # a CPFP of ctxs that are mined
+        if sweeps and not self.batch_payments and all(self.is_dust(s) for s in sweeps):
+            return False  # the sweeps are worth less than the fee bump
         base_tx_fee = base_tx.get_fee()
         recommended_fee = self.fee_policy.estimate_fee(base_tx.estimated_size(), network=self.wallet.network)
         should_bump_fee = base_tx_fee * 1.1 < recommended_fee
@@ -540,6 +542,12 @@ class TxBatch(Logger):
         to_sweep_now = []  # type: list[SweepInfo]
         for k, v in to_sweep.items():
             can_broadcast, wanted_height = self._can_broadcast(v, base_tx)
+            if can_broadcast and self.is_dust(v):
+                # fees rose since it was added: lnwatcher adds it again once it is worth sweeping
+                self.logger.info(f'dropping {v.name}: dust at current fees')
+                self.batch_inputs.pop(k)
+                self._unconfirmed_sweeps.discard(k)
+                continue
             if can_broadcast:
                 to_sweep_now.append(v)
             else:
