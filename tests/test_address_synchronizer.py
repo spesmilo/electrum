@@ -1,3 +1,4 @@
+import os
 from typing import Sequence, Tuple
 from unittest import mock
 
@@ -33,9 +34,11 @@ def make_tx(txins: Sequence[TxInput], outputs: Sequence[Tuple[str, int]], *, loc
     return Transaction(PartialTransaction.from_io(txins, txouts, locktime=locktime, BIP69_sort=False).serialize_to_network())
 
 
-def fund(addr: str, *values: int, n: int = 0) -> Transaction:
-    """Returns a tx with an output to addr for each of values. Its input is a coinbase input."""
-    txin = TxInput(prevout=TxOutpoint(txid=bytes(32), out_idx=n), script_sig=b'', witness=construct_witness([b'cb']))
+def fund(addr: str, *values: int, n: int = 0, coinbase: bool = True) -> Transaction:
+    """Returns a tx with an output to addr for each of values.
+    Its input is a coinbase input, unless coinbase is False: then its outputs are mature."""
+    prev_txid = bytes(32) if coinbase else os.urandom(32)
+    txin = TxInput(prevout=TxOutpoint(txid=prev_txid, out_idx=n), script_sig=b'', witness=construct_witness([b'cb']))
     return make_tx([txin], [(addr, value) for value in values])
 
 
