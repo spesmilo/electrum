@@ -337,7 +337,7 @@ class TxBatch(Logger):
     @locked
     def _to_pay_after(self, tx: Optional[PartialTransaction]) -> Sequence[PartialTxOutput]:
         if not tx:
-            return self.batch_payments
+            return list(self.batch_payments)
         # note: the below is equivalent to
         #   to_pay = multiset(self.batch_payments) - multiset(tx.outputs())
         to_pay = []
@@ -647,7 +647,8 @@ class TxBatch(Logger):
         self.logger.info(f'locktime: {locktime}')
         outputs += to_pay
         # create tx
-        coins = self.wallet.get_spendable_coins(nonlocal_only=True)
+        # a replacement that adds an unconfirmed coin is rejected by Bitcoin Core v30 and older (BIP125 rule 2)
+        coins = self.wallet.get_spendable_coins(nonlocal_only=True, confirmed_only=True if base_tx else None)
         inputs += [self._create_input_from_prevout(coins)] if self._get_parent_txid() or (base_tx is None and self.batch_payments) else []
         tx = self.wallet.make_unsigned_transaction(
             coins=coins,
@@ -697,12 +698,13 @@ class TxBatch(Logger):
 
     def _choose_prevout(self, tx: PartialTransaction) -> TxOutpoint:
         """The input that all txs of the batch spend. find_base_tx looks for its spender."""
-        # with payments, a coin of ours: our next tx spends it again, so that nothing is paid twice
-        ours = [txin.prevout for txin in tx.inputs() if self.batch_payments and self.wallet.is_mine(txin.address)]
-        return ours[0] if ours else tx.inputs()[0].prevout  # a sweep input
+        # with payments, a confirmed coin of ours: it cannot vanish.
+        # our next tx spends it again, so that nothing is paid twice
+        confirmed = [txin.prevout for txin in tx.inputs() if self.batch_payments and (txin.block_height or 0) > 0 and self.wallet.is_mine(txin.address)]
+        return confirmed[0] if confirmed else tx.inputs()[0].prevout  # a sweep input
 
     def _create_input_from_prevout(self, coins: Sequence[PartialTxInput]) -> PartialTxInput:
-        """An input of ours. Our replacements keep it."""
+        """An input that cannot vanish with the tx that created it. Our replacements keep it."""
         if self._prevout:
             # the first input of our last batch tx, which is gone, or the change of the parent tx:
             # spend it, so that payments cannot be made twice
@@ -710,9 +712,11 @@ class TxBatch(Logger):
             if coin is None:
                 raise TxBatchFailure(f'cannot spend {self._prevout}, dropping batch')
         else:
-            if not coins:
+            # a coin we received unconfirmed could vanish, as its sender can replace the tx that created it
+            confirmed = [c for c in coins if c.block_height > 0]
+            if not confirmed:
                 raise NotEnoughFunds()
-            coin = max(coins, key=lambda c: c.value_sats())
+            coin = max(confirmed, key=lambda c: c.value_sats())
         coin.nsequence = 0xffffffff - 2
         return coin
 
