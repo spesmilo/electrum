@@ -1285,6 +1285,9 @@ class LedgerPlugin(HW_PluginBase):
 
     SUPPORTED_XTYPES = ('standard', 'p2wpkh-p2sh', 'p2wpkh', 'p2wsh-p2sh', 'p2wsh')
 
+    icon_unpaired = "ledger_unpaired.png"
+    icon_paired = "ledger.png"
+
     def __init__(self, parent, config, name):
         HW_PluginBase.__init__(self, parent, config, name)
         self.libraries_available = self.check_libraries_available()
