@@ -76,7 +76,6 @@ class BitBox02Client(HardwareClientBase):
         HardwareClientBase.__init__(self, plugin=plugin, device=device, handler=handler)
         self.bitbox02_device = None  # type: Optional[bitbox02.BitBox02]
         self.config = config
-        self.bitbox_hid_info = None
         if self.config.get("bitbox02") is None:
             bitbox02_config: dict = {
                 "remote_static_noise_keys": [],
@@ -84,16 +83,17 @@ class BitBox02Client(HardwareClientBase):
             }
             self.config.set_key("bitbox02", bitbox02_config)
 
-        bitboxes = devices.get_any_bitbox02s()
-        for bitbox in bitboxes:
-            if (
-                bitbox["path"] == self.device.path
-                and bitbox["interface_number"]
-                == self.device.interface_number
-            ):
-                self.bitbox_hid_info = bitbox
-        if self.bitbox_hid_info is None:
-            raise Exception("No BitBox02 detected")
+        _logger.info(f'device {device!r}')
+        self.bitbox_hid_info = {
+            'path': device.path,
+            'vendor_id': device.product_key[0],
+            'product_id': device.product_key[1],
+            'interface_number': 0,
+            'bus_type': 1,
+            'serial_number': '',
+            'product_string': device.product_name,
+        }
+        self.hid_device: hid.device = None
 
     def device_model_name(self) -> Optional[str]:
         return 'BitBox02'
@@ -107,7 +107,10 @@ class BitBox02Client(HardwareClientBase):
     @runs_in_hwd_thread
     def close(self):
         try:
-            self.bitbox02_device.close()
+            if self.bitbox02_device is not None:
+                self.bitbox02_device.close()  # closes the hid device it is paired over
+            elif self.hid_device is not None:
+                self.hid_device.close()  # opened for a pairing that did not complete
         except Exception:
             pass
 
@@ -135,7 +138,7 @@ class BitBox02Client(HardwareClientBase):
                 res = device_response()
             except Exception:
                 # Close the hid device on exception
-                hid_device.close()
+                self.hid_device.close()
                 raise
             finally:
                 self.handler.finished()
@@ -190,26 +193,32 @@ class BitBox02Client(HardwareClientBase):
                 return exists_remote_static_pubkey(pubkey)
 
             def add_device_static_pubkey(self, pubkey: bytes) -> None:
-                return set_remote_static_pubkey(pubkey)
+                set_remote_static_pubkey(pubkey)
 
             def get_app_static_privkey(self) -> Optional[bytes]:
                 return get_noise_privkey()
 
             def set_app_static_privkey(self, privkey: bytes) -> None:
-                return set_noise_privkey(privkey)
+                set_noise_privkey(privkey)
 
         if self.bitbox02_device is None:
-            hid_device = hid.device()
-            hid_device.open_path(self.bitbox_hid_info["path"])
-
-            bitbox02_device = bitbox02.BitBox02(
-                transport=u2fhid.U2FHid(hid_device),
-                device_info=self.bitbox_hid_info,
-                noise_config=NoiseConfig(),
-            )
+            self.hid_device = self.handler.open_hid_device(self.device)
             try:
-                bitbox02_device.check_min_version()
-            except FirmwareVersionOutdatedException:
+                # bitbox02 module needs 'serial_number', which is only available after opening connection
+                self.bitbox_hid_info['serial_number'] = self.hid_device.get_serial_number_string()
+
+                bitbox02_device = bitbox02.BitBox02(
+                    transport=u2fhid.U2FHid(self.hid_device),
+                    device_info=self.bitbox_hid_info,
+                    noise_config=NoiseConfig(),
+                )
+                try:
+                    bitbox02_device.check_min_version()
+                except FirmwareVersionOutdatedException:
+                    raise
+            except BaseException:
+                # the pairing did not complete: don't keep the device open
+                self.hid_device.close()
                 raise
             self.bitbox02_device = bitbox02_device
 
@@ -656,6 +665,15 @@ class BitBox02Plugin(HW_PluginBase):
             return version
         else:
             raise ImportError()
+
+    def can_recognize_device(self, device: 'Device') -> bool:
+        # the HWW interface is interface 0, U2F (multi editions) is interface 1.
+        # The product string tells the firmware apart from the bootloader (same usb ids); accept the
+        # same product strings as the bitbox02 library does (see devices.get_any_bitbox02s()).
+        return (super().can_recognize_device(device)
+                and device.interface_number == 0
+                and device.product_name in (devices.BITBOX02MULTI, devices.BITBOX02BTC,
+                                            devices.BITBOX02PLUS_MULTI, devices.BITBOX02PLUS_BTC))
 
     @runs_in_hwd_thread
     def create_client(self, device: 'Device', handler) -> BitBox02Client:
