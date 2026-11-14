@@ -130,8 +130,8 @@ class TxBatcher(Logger):
                     self._legacy_htlcs[sweep_info.txin.prevout] = sweep_info
                 return
         fee_policy_name = key
-        if not sweep_info.can_be_batched:
-            # create a batch only for that input
+        if not sweep_info.can_be_batched or sweep_info.is_anchor():
+            # create a batch only for that input. an anchor spends an unconfirmed ctx: a replacement cannot add it (BIP 125 rule 2)
             key = sweep_info.txin.prevout.to_str()
         batch = self._maybe_create_new_batch(key, fee_policy_name)
         batch.add_sweep_input(sweep_info)
