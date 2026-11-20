@@ -1635,6 +1635,7 @@ class Interface(Logger, EventListener):
             raise Exception(f"{repr(tx_height)} is not a block height")
         if not is_non_negative_integer(tx_pos):
             raise Exception(f"{repr(tx_pos)} should be non-negative integer")
+        assert isinstance(merkle, bool), f"{repr(merkle)} should be a bool"
         # do request
         res = await self.session.send_request(
             'blockchain.transaction.id_from_pos',

@@ -35,7 +35,7 @@ from . import bitcoin
 from . import constants
 from .util import bfh, NetworkJobOnDefaultServer
 from .lnutil import funding_output_script_from_keys, ShortChannelID
-from .verifier import verify_tx_is_in_block, MerkleVerificationFailure
+from .verifier import verify_tx_is_in_block_with_network_fallback, MerkleVerificationFailure
 from .transaction import Transaction
 from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
 from .blockchain import CHUNK_SIZE
@@ -132,7 +132,8 @@ class LNChannelVerifier(NetworkJobOnDefaultServer):
         async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
             header = self.network.blockchain().read_header(block_height)
         try:
-            verify_tx_is_in_block(tx_hash, merkle_branch, short_channel_id.txpos, header, block_height)
+            await verify_tx_is_in_block_with_network_fallback(
+                tx_hash, merkle_branch, short_channel_id.txpos, header, block_height, interface=self.interface)
         except MerkleVerificationFailure as e:
             # the electrum server sent an incorrect proof. blame is on server, not the ln peer
             raise GracefulDisconnect(e) from e
