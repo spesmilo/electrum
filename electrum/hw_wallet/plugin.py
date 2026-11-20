@@ -262,6 +262,9 @@ class HardwareClientBase(ABC):
     _route = (None, None)  # type: Tuple[Optional[weakref.ref[Hardware_KeyStore]], Optional[HandlerDelegate]]
     _route_lock = threading.Lock()
     _fixed_handler = None  # type: Optional[HardwareHandlerBase]
+    # Whether the client can serve several roots (passphrases) at the same time, e.g. with a session per
+    # passphrase. If not, pairing it with one root unpairs the keystores of the others.
+    concurrent_roots = False
 
     def __init__(self, *, plugin: 'HW_PluginBase', device: 'Device'):
         assert_runs_in_hwd_thread()
