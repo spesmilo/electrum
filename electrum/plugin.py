@@ -23,6 +23,7 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import atexit
 import dataclasses
 import io
 import json
@@ -58,6 +59,7 @@ from .network import Network
 from .zip_importer import MemoryZipImporter
 
 if TYPE_CHECKING:
+    import usb1
     from .hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase
     from .keystore import KeyStore
     from .hw_wallet.keystore import Hardware_KeyStore
@@ -1234,8 +1236,9 @@ class DeviceMgr(ThreadJob):
     doesn't match the device ID reported by the device itself.  We use
     the HID IDs.
 
-    This plugin is thread-safe.  Currently only devices supported by
-    hidapi are implemented."""
+    This plugin is thread-safe.  The core enumeration lists hid devices
+    (hidapi) and usb devices with a vendor-specific interface (libusb);
+    plugins add other devices with register_enumerate_func()."""
 
     def __init__(self, config: SimpleConfig):
         ThreadJob.__init__(self)
@@ -1251,6 +1254,13 @@ class DeviceMgr(ThreadJob):
         # What we recognise.  (vendor_id, product_id) -> Plugin
         self._recognised_usb_hid_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
         self._recognised_vendor = {}  # type: Dict[int, HW_PluginBase]  # vendor_id -> Plugin
+        # The same, for the usb devices with a vendor-specific interface
+        self._recognised_usb_vendor_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
+        # The libusb context, opened by the first usb enumeration (False if libusb is unavailable),
+        # and the libusb devices of the last usb enumeration by Device.id_, to open them with:
+        # libusb cannot open a device by its path.
+        self._usb_context = None  # type: Union[None, bool, usb1.USBContext]
+        self._usb_devices = {}  # type: Dict[str, usb1.USBDevice]
         # Custom enumerate functions for devices we don't know about.
         self._enumerate_func = set()  # Needs self.lock.
         self._ongoing_timeout_checks = {}  # type: Dict[str, Future]
@@ -1285,9 +1295,11 @@ class DeviceMgr(ThreadJob):
     def register_devices(self, device_pairs, *, plugin: 'HW_PluginBase',
                          transport: DeviceTransport):
         """Registers (vendor_id, product_id) pairs with the core enumeration of transport:
-        USB_HID (hidapi)."""
+        USB_HID (hidapi) or USB_VENDOR (libusb)."""
         if transport == DeviceTransport.USB_HID:
             recognised = self._recognised_usb_hid_hardware
+        elif transport == DeviceTransport.USB_VENDOR:
+            recognised = self._recognised_usb_vendor_hardware
         else:
             raise ValueError(f"no core enumeration for {transport}")
         for pair in device_pairs:
@@ -1695,6 +1707,9 @@ class DeviceMgr(ThreadJob):
     @runs_in_hwd_thread
     def platform_scan_devices(self) -> List['Device']:
         # platform specific enumerate, will be monkeypatched on android
+        return self._scan_hid_devices() + self._scan_usb_vendor_devices()
+
+    def _scan_hid_devices(self) -> List['Device']:
         try:
             import hid  # noqa: F811
         except ImportError:
@@ -1714,6 +1729,44 @@ class DeviceMgr(ThreadJob):
                 if device:
                     devices.append(device)
         return devices
+
+    def _scan_usb_vendor_devices(self) -> List['Device']:
+        # usb devices with a vendor-specific interface, which hidapi does not list
+        devices = []
+        usb_devices = {}
+        if self._recognised_usb_vendor_hardware and (context := self._get_usb_context()):
+            import usb1
+            try:
+                for dev in context.getDeviceIterator(skip_on_error=True):
+                    product_key = (dev.getVendorID(), dev.getProductID())
+                    plugin = self._recognised_usb_vendor_hardware.get(product_key)
+                    if plugin:
+                        device = plugin.create_device_from_usb_enumeration(dev, product_key=product_key)
+                        if device:
+                            devices.append(device)
+                            usb_devices[device.id_] = dev
+            except usb1.USBError as e:  # keep the hid devices
+                self.logger.error(f"usb enumeration failed: {e!r}")
+        self._usb_devices = usb_devices
+        return devices
+
+    def _get_usb_context(self) -> Optional['usb1.USBContext']:
+        if self._usb_context is None:
+            self._usb_context = False
+            try:
+                import usb1
+                context = usb1.USBContext()
+                context.open()
+            except Exception as e:  # python-libusb1 or libusb missing
+                self.logger.info(f"no usb enumeration: {e!r}")
+            else:
+                atexit.register(context.close)
+                self._usb_context = context
+        return self._usb_context or None
+
+    def get_usb_device(self, device: 'Device') -> Optional['usb1.USBDevice']:
+        """Returns the libusb device of a USB_VENDOR device, from the last scan, to open it with."""
+        return self._usb_devices.get(device.id_)
 
     @runs_in_hwd_thread
     @profiler

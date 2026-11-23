@@ -45,6 +45,7 @@ from electrum.plugin import DeviceInfo
 from .keystore import Hardware_KeyStore
 
 if TYPE_CHECKING:
+    import usb1
     from electrum.wallet import Abstract_Wallet
     from electrum.wizard import AbstractWizard
 
@@ -109,6 +110,34 @@ class HW_PluginBase(BasePlugin, ABC):
             transport=DeviceTransport.USB_HID,
         )
         return device
+
+    def create_device_from_usb_enumeration(self, dev: 'usb1.USBDevice', *, product_key) -> Optional['Device']:
+        # devices with a vendor-specific interface, what trezorlib and keepkeylib call webusb. The Device is for
+        # the vendor-specific interface with the lowest number: e.g. a main link, not a debug link after it.
+        import usb1
+        try:
+            # the interfaces of the first configuration (the one in use for a device that has only one, like the
+            # hardware wallets), in their first alternate setting (the one a device starts in)
+            vendor_interface_numbers = [
+                interface[0].getNumber() for interface in dev[0]
+                if interface[0].getClass() == usb1.libusb1.LIBUSB_CLASS_VENDOR_SPEC
+            ]
+            # where the device is plugged in: unique between simultaneously connected devices, and
+            # unchanged while a device is connected. Formatted like trezorlib's webusb paths.
+            path = ':'.join([f"{dev.getBusNumber():03}"] + [str(port) for port in dev.getPortNumberList()])
+        except (IndexError, usb1.USBError):
+            return None
+        if not vendor_interface_numbers:
+            return None
+        # reading the product name or serial number would mean opening the device
+        return Device(
+            path=path,
+            interface_number=min(vendor_interface_numbers),
+            id_=path,
+            product_key=product_key,
+            usage_page=0,
+            transport=DeviceTransport.USB_VENDOR,
+        )
 
     @hook
     def close_wallet(self, wallet: 'Abstract_Wallet'):
