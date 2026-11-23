@@ -5,7 +5,7 @@ from electrum.bip32 import BIP32Node
 from electrum import descriptor
 from electrum import constants
 from electrum.i18n import _
-from electrum.plugin import Device, runs_in_hwd_thread
+from electrum.plugin import Device, DeviceTransport, runs_in_hwd_thread
 from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, Sighash
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
@@ -15,6 +15,7 @@ from electrum.hw_wallet.plugin import is_any_tx_output_on_change_branch, \
     trezor_validate_op_return_output_and_get_data, LibraryFoundButUnusable, OutdatedHwFirmwareException
 
 if TYPE_CHECKING:
+    import usb1
     from electrum.plugin import DeviceInfo
     from electrum.wizard import NewWalletWizard
 
@@ -26,6 +27,8 @@ try:
     import trezorlib.transport
     from trezorlib.transport.bridge import BridgeTransport, call_bridge
     from trezorlib.transport.hid import HidTransport
+    from trezorlib.transport.webusb import WebUsbTransport, INTERFACE as WEBUSB_INTERFACE
+    from trezorlib.models import ALL_MODELS
 
     from .clientbase import TrezorClientBase, RecoveryDeviceInputMethod
 
@@ -174,11 +177,18 @@ class TrezorPlugin(HW_PluginBase):
         self.libraries_available = self.check_libraries_available()
         if not self.libraries_available:
             return
+        self._is_bridge_available = None
         # Trezors use WebUSB; only Trezor One firmware older than 1.7.0 (2018) uses HID.
         # Don't look for devices over HID.
         HidTransport.ENABLED = False
+        # webusb devices come from the generic usb enumeration, see
+        # create_device_from_usb_enumeration(). Disabling trezorlib's webusb transport keeps
+        # trezorlib from enumerating them itself, in enumerate() and get_transport().
+        WebUsbTransport.ENABLED = False
+        # the usb ids that trezorlib's webusb enumeration looks for
+        webusb_ids = {usb_id for model in ALL_MODELS for usb_id in model.usb_ids}
+        self.device_manager().register_devices(webusb_ids, plugin=self, transport=DeviceTransport.USB_VENDOR)
         self.device_manager().register_enumerate_func(self.enumerate)
-        self._is_bridge_available = None
 
     def get_library_version(self):
         import trezorlib
@@ -220,6 +230,7 @@ class TrezorPlugin(HW_PluginBase):
         if self.is_bridge_available():
             devices = BridgeTransport.enumerate()
         else:
+            # every transport except hid and webusb, see __init__
             devices = trezorlib.transport.enumerate_devices()
         return [Device(path=d.get_path(),
                        interface_number=-1,
@@ -228,11 +239,28 @@ class TrezorPlugin(HW_PluginBase):
                        usage_page=0)
                 for d in devices]
 
+    def create_device_from_usb_enumeration(self, dev: 'usb1.USBDevice', *, product_key) -> Optional['Device']:
+        # with the bridge, enumerate() lists the device through the bridge
+        if self.is_bridge_available():
+            return None
+        # DEVICE_IDS lists the product key of the devices from enumerate(), not usb ids
+        device = super().create_device_from_usb_enumeration(dev, product_key=TREZOR_PRODUCT_KEY)
+        # trezorlib's WebUsbTransport always claims interface WEBUSB_INTERFACE (0), so that must be the one
+        if device and device.interface_number != WEBUSB_INTERFACE:
+            return None
+        return device
+
     @runs_in_hwd_thread
     def create_client(self, device: 'Device', handler):
         try:
             self.logger.info(f"connecting to device at {device.path}")
-            transport = trezorlib.transport.get_transport(device.path)
+            if device.transport == DeviceTransport.USB_VENDOR:
+                # from the generic usb enumeration: construct the transport like trezorlib's webusb
+                # enumeration does, from the libusb device
+                usb_device = self.device_manager().get_usb_device(device)
+                transport = WebUsbTransport(usb_device) if usb_device else None
+            else:
+                transport = trezorlib.transport.get_transport(device.path)
         except BaseException as e:
             self.logger.info(f"cannot connect at {device.path} {e}")
             return None
