@@ -2,6 +2,7 @@ import asyncio
 import time
 import urllib
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from enum import IntEnum
 from typing import NamedTuple, Optional, Callable, List, TYPE_CHECKING, Tuple, Union
@@ -66,6 +67,23 @@ RE_ALIAS = r'(.*?)\s*\<([0-9A-Za-z]{1,})\>'
 RE_EMAIL = r'\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,7}\b'
 RE_DOMAIN = r'\b([A-Za-z0-9-]+\.)+[A-Za-z]{2,7}\b'
 RE_SCRIPT_FN = r'script\((.*)\)'
+
+BIDI_CLASSES_NOT_LTR = frozenset({
+    'R', 'AL', 'AN',  # right-to-left letters (e.g. hebrew, arabic), marks and numbers
+    'LRE', 'RLE', 'LRO', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI',  # explicit embeddings, overrides, isolates
+    '',  # not assigned in python's version of unicode. The GUI toolkit might know it as right-to-left.
+})
+
+
+def sanitize_label(label: str) -> str:
+    # remove RTL characters and brackets < >
+    _filter = lambda c: c not in '<>' and unicodedata.bidirectional(c) not in BIDI_CLASSES_NOT_LTR
+    label = ''.join(filter(_filter, label))
+    # normalize whitespaces
+    label = ' '.join(label.split())
+    # keep reasonable size
+    label = label[:50].strip()
+    return label
 
 
 class PaymentIdentifierState(IntEnum):
@@ -519,6 +537,9 @@ class PaymentIdentifier(Logger):
     def _parse_address_and_label(self, line: str):
         r = line.strip()
         m = re.match('^' + RE_ALIAS + '$', r)
+        if m:
+            alias = m.group(1)
+            assert alias == sanitize_label(alias)
         address = str(m.group(2) if m else r)
         assert bitcoin.is_address(address)
         return address
@@ -537,6 +558,7 @@ class PaymentIdentifier(Logger):
     def format_payto(_class, label, address):
         if not label:
             return address
+        label = sanitize_label(label)
         return f'{label} <{address}>'
 
     def get_fields_for_GUI(self) -> FieldsForGUI:
