@@ -16,7 +16,7 @@ from electrum.crypto import hash_160
 from electrum.i18n import _
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
-from electrum.plugin import runs_in_hwd_thread
+from electrum.plugin import runs_in_hwd_thread, DeviceTransport
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
 from electrum.util import bfh, UserFacingException, versiontuple
 from electrum.wallet import Standard_Wallet
@@ -1387,7 +1387,7 @@ class LedgerPlugin(HW_PluginBase):
             _logger.info("Library unavailable")
             return
         # to support legacy devices and legacy firmwares
-        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self)
+        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self, transport=DeviceTransport.USB_HID)
         # to support modern firmware
         self.device_manager().register_vendor_ids(self.VENDOR_IDS, plugin=self)
 

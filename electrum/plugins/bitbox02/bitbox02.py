@@ -12,7 +12,7 @@ from electrum.transaction import PartialTransaction, Sighash
 from electrum.wallet import Multisig_Wallet, Deterministic_Wallet
 from electrum.util import UserFacingException, UserCancelled
 from electrum.logging import get_logger
-from electrum.plugin import DeviceInfo, runs_in_hwd_thread, Plugins
+from electrum.plugin import DeviceInfo, runs_in_hwd_thread, Plugins, DeviceTransport
 from electrum.simple_config import SimpleConfig
 from electrum.storage import get_derivation_used_for_hw_device_encryption
 from electrum.bitcoin import OnchainOutputType
@@ -648,7 +648,7 @@ class BitBox02Plugin(HW_PluginBase):
         self.libraries_available = self.check_libraries_available()
         if not self.libraries_available:
             return
-        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self)
+        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self, transport=DeviceTransport.USB_HID)
 
     def get_library_version(self):
         try:

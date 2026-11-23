@@ -1249,7 +1249,7 @@ class DeviceMgr(ThreadJob):
         # wallets. They are paired along when a device is paired with their pairing code. Needs self.lock.
         self._keystores = weakref.WeakSet()  # type: MutableSet[Hardware_KeyStore]
         # What we recognise.  (vendor_id, product_id) -> Plugin
-        self._recognised_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
+        self._recognised_usb_hid_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
         self._recognised_vendor = {}  # type: Dict[int, HW_PluginBase]  # vendor_id -> Plugin
         # Custom enumerate functions for devices we don't know about.
         self._enumerate_func = set()  # Needs self.lock.
@@ -1282,9 +1282,16 @@ class DeviceMgr(ThreadJob):
             fut = _hwd_comms_executor.submit(client.timeout, cutoff)
             self._ongoing_timeout_checks[client_id] = fut
 
-    def register_devices(self, device_pairs, *, plugin: 'HW_PluginBase'):
+    def register_devices(self, device_pairs, *, plugin: 'HW_PluginBase',
+                         transport: DeviceTransport):
+        """Registers (vendor_id, product_id) pairs with the core enumeration of transport:
+        USB_HID (hidapi)."""
+        if transport == DeviceTransport.USB_HID:
+            recognised = self._recognised_usb_hid_hardware
+        else:
+            raise ValueError(f"no core enumeration for {transport}")
         for pair in device_pairs:
-            self._recognised_hardware[pair] = plugin
+            recognised[pair] = plugin
 
     def register_vendor_ids(self, vendor_ids: Iterable[int], *, plugin: 'HW_PluginBase'):
         for vendor_id in vendor_ids:
@@ -1698,8 +1705,8 @@ class DeviceMgr(ThreadJob):
             vendor_id = d['vendor_id']
             product_key = (vendor_id, d['product_id'])
             plugin = None
-            if product_key in self._recognised_hardware:
-                plugin = self._recognised_hardware[product_key]
+            if product_key in self._recognised_usb_hid_hardware:
+                plugin = self._recognised_usb_hid_hardware[product_key]
             elif vendor_id in self._recognised_vendor:
                 plugin = self._recognised_vendor[vendor_id]
             if plugin:
