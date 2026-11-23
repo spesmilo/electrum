@@ -51,6 +51,10 @@ if TYPE_CHECKING:
 _logger = get_logger(__name__)
 
 
+# the usb interface class of vendor-specific interfaces: libusb's LIBUSB_CLASS_VENDOR_SPEC
+USB_CLASS_VENDOR_SPEC = 0xFF
+
+
 # Picks the handler that gets the user interaction of a keystore or client. Installed by the GUI, and
 # called as delegate(keystore=..., client=...) with what is known (either can be None).
 # It is called on any thread, mostly the hwd thread: it must be cheap, only return a reference
@@ -109,6 +113,26 @@ class HW_PluginBase(BasePlugin, ABC):
             transport=DeviceTransport.USB_HID,
         )
         return device
+
+    def create_device_from_usb_enumeration(self, d: dict, *, product_key) -> Optional['Device']:
+        # d describes a device that the usb enumeration found, like the dicts of the hid enumeration: 'path',
+        # 'vendor_id', 'product_id', 'product_string' (None if the enumeration can't tell without opening the
+        # device) and 'interfaces', the (number, class) of each interface, see
+        # DeviceMgr.create_device_from_usb_enumeration.
+        # Takes devices with a vendor-specific interface, what trezorlib and keepkeylib call webusb. The Device is
+        # for the vendor-specific interface with the lowest number: e.g. a main link, not a debug link after it.
+        vendor_interface_numbers = [number for number, class_ in d['interfaces'] if class_ == USB_CLASS_VENDOR_SPEC]
+        if not vendor_interface_numbers:
+            return None
+        return Device(
+            path=d['path'],
+            interface_number=min(vendor_interface_numbers),
+            id_=d['path'],
+            product_key=product_key,
+            usage_page=0,
+            product_name=d['product_string'],
+            transport=DeviceTransport.USB_VENDOR,
+        )
 
     @hook
     def close_wallet(self, wallet: 'Abstract_Wallet'):
