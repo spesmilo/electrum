@@ -18,7 +18,7 @@ from electrum.wallet import Standard_Wallet, Multisig_Wallet, Abstract_Wallet
 from electrum.util import bfh, versiontuple, UserFacingException
 from electrum.logging import get_logger
 
-from electrum.hw_wallet import HW_PluginBase, HardwareClientBase
+from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, with_paired_device
 from electrum.hw_wallet.plugin import LibraryFoundButUnusable, only_hook_if_libraries_available
 
 if TYPE_CHECKING:
@@ -67,24 +67,14 @@ CKCC_SIMULATED_PID = CKCC_PID ^ 0x55aa
 class CKCCClient(HardwareClientBase):
     def __init__(self, plugin, device: 'Device', *, is_simulator=False):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
-        dev_path = device.path
         self.device_name = plugin.device_name
+        self._is_simulator = is_simulator
 
         # if we know what the (xfp, xpub) "should be" then track it here
         self._expected_device = None
 
-        if is_simulator:
-            self.dev = ElectrumColdcardDevice(dev_path, encrypt=True)
-        else:
-            # open the real HID device
-            hd = hid.device(path=dev_path)
-            try:
-                hd.open_path(dev_path)
-            except OSError:
-                _logger.error('cannot open hid path. Did you forget to configure udev rules?')
-                raise
-
-            self.dev = ElectrumColdcardDevice(dev=hd, encrypt=True)
+        # not connected yet: pair() connects when the device is first used
+        self._client_impl = None  # type: Optional[ElectrumColdcardDevice]
 
         # NOTE: MiTM test is delayed until we have a hint as to what XPUB we
         # should expect. It's also kinda slow.
@@ -92,17 +82,56 @@ class CKCCClient(HardwareClientBase):
     def device_model_name(self) -> Optional[str]:
         return 'Coldcard'
 
-    def get_soft_device_id(self) -> Optional[str]:
+    def client_impl(self) -> Optional['ElectrumColdcardDevice']:
+        return self._client_impl
+
+    def is_paired(self) -> bool:
+        return self._client_impl is not None
+
+    @runs_in_hwd_thread
+    def pair(self):
+        # Connect: open the device, a real one through the handler (on Android, that asks the user
+        # for permission), and set up the encrypted session.
+        if self._client_impl is not None:
+            return
+        # a new session has to be checked for MiTM again, see verify_connection
+        self._expected_device = None
+        if self._is_simulator:
+            # ckcc opens the simulator's socket itself: there is no transport handle
+            self._client_impl = ElectrumColdcardDevice(self.device.path, encrypt=True)
+            return
+        handler = self.get_handler()
+        if handler is None:
+            _logger.error('cannot open the device without a handler')
+            return
         try:
-            return super().get_soft_device_id()
+            self.transport_handle = handler.open_hid_device(self.device)
+        except OSError:
+            _logger.error('cannot open hid path. Did you forget to configure udev rules?')
+            raise
+        try:
+            self._client_impl = ElectrumColdcardDevice(dev=self.transport_handle, encrypt=True)
+        except BaseException:
+            self.transport_handle.close()
+            raise
+
+    def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
+            # Can't connect without the handler. This happens when listing the devices.
+            return None
+        try:
+            return self.request_root_fingerprint_from_device()
         except CCProtoError:
             return None
 
     def __repr__(self):
-        return '<CKCCClient: xfp=%s label=%r>' % (xfp2str(self.dev.master_fingerprint),
-                                                        self.label())
+        if not self.is_paired():
+            return '<CKCCClient: not paired>'
+        return '<CKCCClient: xfp=%s label=%r>' % (xfp2str(self._client_impl.master_fingerprint),
+                                                        self.label(avoid_pairing=True))
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def verify_connection(self, expected_xfp: int, expected_xpub: str):
         ex = (expected_xfp, expected_xpub)
 
@@ -113,10 +142,10 @@ class CKCCClient(HardwareClientBase):
         assert expected_xpub
 
         if ((self._expected_device is not None)
-                or (self.dev.master_fingerprint != expected_xfp)
-                or (self.dev.master_xpub != expected_xpub)):
+                or (self._client_impl.master_fingerprint != expected_xfp)
+                or (self._client_impl.master_xpub != expected_xpub)):
             # probably indicating programming error, not hacking
-            _logger.info(f"xpubs. reported by device: {self.dev.master_xpub}. "
+            _logger.info(f"xpubs. reported by device: {self._client_impl.master_xpub}. "
                          f"stored in file: {expected_xpub}")
             raise RuntimeError("Expecting %s but that's not what's connected?!" %
                                xfp2str(expected_xfp))
@@ -125,41 +154,52 @@ class CKCCClient(HardwareClientBase):
         # - mitm might have lied about xfp and xpub up to here
         # - important that we use value capture at wallet creation time, not some value
         #   we read over USB today
-        self.dev.check_mitm(expected_xpub=expected_xpub)
+        self._client_impl.check_mitm(expected_xpub=expected_xpub)
 
         self._expected_device = ex
 
         _logger.info("Successfully verified against MiTM")
 
     def is_pairable(self):
+        if not self.is_paired():
+            return True  # can't tell before connecting
         # can't do anything w/ devices that aren't setup (this code not normally reachable)
-        return bool(self.dev.master_xpub)
+        return bool(self._client_impl.master_xpub)
 
     @runs_in_hwd_thread
     def close(self):
         # close the HID device (so can be reused)
-        self.dev.close()
-        self.dev = None
+        if self._client_impl is not None:
+            self._client_impl.close()  # closes the transport handle it talks over
+            self._client_impl = self.transport_handle = None
 
     def is_initialized(self):
-        return bool(self.dev.master_xpub)
+        if not self.is_paired():
+            return True  # can't tell before connecting, which listing the devices must not do
+        return bool(self._client_impl.master_xpub)
 
-    def label(self):
+    def label(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                # Can't connect without the handler. This happens when listing the devices.
+                return super().label()
+            self.pair()
         # 'label' of this Coldcard. Warning: gets saved into wallet file, which might
         # not be encrypted, so better for privacy if based on xpub/fingerprint rather than
         # USB serial number.
-        if self.dev.is_simulator:
-            lab = 'Coldcard Simulator ' + xfp2str(self.dev.master_fingerprint)
-        elif not self.dev.master_fingerprint:
+        if self._client_impl.is_simulator:
+            lab = 'Coldcard Simulator ' + xfp2str(self._client_impl.master_fingerprint)
+        elif not self._client_impl.master_fingerprint:
             # failback; not expected
-            lab = 'Coldcard #' + self.dev.serial
+            lab = 'Coldcard #' + self._client_impl.serial
         else:
-            lab = 'Coldcard ' + xfp2str(self.dev.master_fingerprint)
+            lab = 'Coldcard ' + xfp2str(self._client_impl.master_fingerprint)
 
         return lab
 
+    @with_paired_device
     def _get_ckcc_master_xpub_from_device(self):
-        master_xpub = self.dev.master_xpub
+        master_xpub = self._client_impl.master_xpub
         if master_xpub is not None:
             try:
                 node = BIP32Node.from_xkey(master_xpub)
@@ -172,6 +212,8 @@ class CKCCClient(HardwareClientBase):
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
+        if not self.is_paired():
+            return True  # nothing to test before connecting, and testing must not connect
         # Do end-to-end ping test
         try:
             self.ping_check()
@@ -180,10 +222,11 @@ class CKCCClient(HardwareClientBase):
             return False
 
     @runs_in_hwd_thread
+    @with_paired_device
     def get_xpub(self, bip32_path, xtype):
         assert xtype in ColdcardPlugin.SUPPORTED_XTYPES
         _logger.info('Derive xtype = %r' % xtype)
-        xpub = self.dev.send_recv(CCProtocolPacker.get_xpub(bip32_path), timeout=5000)
+        xpub = self._client_impl.send_recv(CCProtocolPacker.get_xpub(bip32_path), timeout=5000)
         # TODO handle timeout?
         # change type of xpub to the requested type
         try:
@@ -196,42 +239,49 @@ class CKCCClient(HardwareClientBase):
         return xpub
 
     @runs_in_hwd_thread
+    @with_paired_device
     def ping_check(self):
         # check connection is working
-        assert self.dev.session_key, 'not encrypted?'
+        assert self._client_impl.session_key, 'not encrypted?'
         req = b'1234 Electrum Plugin 4321'      # free up to 59 bytes
         try:
-            echo = self.dev.send_recv(CCProtocolPacker.ping(req))
+            echo = self._client_impl.send_recv(CCProtocolPacker.ping(req))
             assert echo == req
         except Exception:
             raise RuntimeError("Communication trouble with Coldcard")
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def show_address(self, path, addr_fmt):
         # prompt user w/ address, also returns it immediately.
-        return self.dev.send_recv(CCProtocolPacker.show_address(path, addr_fmt), timeout=None)
+        return self._client_impl.send_recv(CCProtocolPacker.show_address(path, addr_fmt), timeout=None)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def show_p2sh_address(self, *args, **kws):
         # prompt user w/ p2sh address, also returns it immediately.
-        return self.dev.send_recv(CCProtocolPacker.show_p2sh_address(*args, **kws), timeout=None)
+        return self._client_impl.send_recv(CCProtocolPacker.show_p2sh_address(*args, **kws), timeout=None)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def get_version(self):
         # gives list of strings
-        return self.dev.send_recv(CCProtocolPacker.version(), timeout=1000).split('\n')
+        return self._client_impl.send_recv(CCProtocolPacker.version(), timeout=1000).split('\n')
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_message_start(self, path, msg, addr_fmt):
         # this starts the UX experience.
-        self.dev.send_recv(CCProtocolPacker.sign_message(msg, path, addr_fmt), timeout=None)
+        self._client_impl.send_recv(CCProtocolPacker.sign_message(msg, path, addr_fmt), timeout=None)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_message_poll(self):
         # poll device... if user has approved, will get tuple: (addr, sig) else None
-        return self.dev.send_recv(CCProtocolPacker.get_signed_msg(), timeout=None)
+        return self._client_impl.send_recv(CCProtocolPacker.get_signed_msg(), timeout=None)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_transaction_start(self, raw_psbt: bytes, *, finalize: bool = False):
         # Multiple steps to sign:
         # - upload binary
@@ -239,23 +289,25 @@ class CKCCClient(HardwareClientBase):
         # - wait for coldcard to complete process, or have it refused.
         # - download resulting txn
         assert 20 <= len(raw_psbt) < MAX_TXN_LEN, 'PSBT is too big'
-        dlen, chk = self.dev.upload_file(raw_psbt)
+        dlen, chk = self._client_impl.upload_file(raw_psbt)
 
-        resp = self.dev.send_recv(CCProtocolPacker.sign_transaction(dlen, chk, finalize=finalize),
-                                    timeout=None)
+        resp = self._client_impl.send_recv(CCProtocolPacker.sign_transaction(dlen, chk, finalize=finalize),
+                                           timeout=None)
 
         if resp is not None:
             raise ValueError(resp)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_transaction_poll(self):
         # poll device... if user has approved, will get tuple: (length, checksum) else None
-        return self.dev.send_recv(CCProtocolPacker.get_signed_txn(), timeout=None)
+        return self._client_impl.send_recv(CCProtocolPacker.get_signed_txn(), timeout=None)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def download_file(self, length, checksum, file_number=1):
         # get a file
-        return self.dev.download_file(length, checksum, file_number=file_number)
+        return self._client_impl.download_file(length, checksum, file_number=file_number)
 
 
 
@@ -394,7 +446,7 @@ class Coldcard_KeyStore(Hardware_KeyStore):
 
         client = self.get_client()
 
-        assert client.dev.master_fingerprint == self.get_xfp_int()
+        assert client.client_impl().master_fingerprint == self.get_xfp_int()
 
         raw_psbt = tx.serialize_as_bytes()
 
@@ -543,16 +595,10 @@ class ColdcardPlugin(HW_PluginBase):
 
     @runs_in_hwd_thread
     def create_client(self, device: 'Device', handler):
-        # We are given a HID device, or at least some details about it.
-        # Not sure why not we aren't just given a HID library handle, but
-        # the 'path' is unabiguous, so we'll use that.
-        try:
-            rv = CKCCClient(self, device,
-                            is_simulator=(device.product_key[1] == CKCC_SIMULATED_PID))
-            return rv
-        except Exception as e:
-            self.logger.exception('late failure connecting to device?')
-            return None
+        # Doesn't connect: the client opens the device through its handler when the
+        # device is first used, see CKCCClient.pair.
+        return CKCCClient(self, device,
+                          is_simulator=(device.product_key[1] == CKCC_SIMULATED_PID))
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,

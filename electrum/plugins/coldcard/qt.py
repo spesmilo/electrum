@@ -94,8 +94,8 @@ class Plugin(ColdcardPlugin, QtPluginBase):
             basename = self.trim_file_suffix(wallet.basename())
             ColdcardPlugin.export_ms_wallet(wallet, sio, basename)
             sio.seek(0)
-            file_len, sha = client.dev.upload_file(sio.read().encode("utf-8"), verify=True)
-            client.dev.send_recv(CCProtocolPacker.multisig_enroll(file_len, sha))
+            file_len, sha = client.client_impl().upload_file(sio.read().encode("utf-8"), verify=True)
+            client.client_impl().send_recv(CCProtocolPacker.multisig_enroll(file_len, sha))
             main_window.show_message('\n'.join([
                 _("Wallet setup file '{}' imported successfully.").format(basename),
                 _("Confirm import on your {} device.").format(selected_keystore.label)
@@ -164,6 +164,8 @@ class CKCCSettingsDialog(WindowModalDialog):
             client = devmgr.client_by_id(device_id)
             if not client:
                 raise RuntimeError("Device not connected")
+            client.set_keystore(keystore)  # so that connecting goes through the keystore's handler
+            client.ping_check()  # connects the device, if it isn't yet
             return client
 
         body = QWidget()
@@ -224,7 +226,7 @@ class CKCCSettingsDialog(WindowModalDialog):
 
     def show_values(self, client):
 
-        dev = client.dev
+        dev = client.client_impl()
 
         self.xfp.setText('<tt>%s' % xfp2str(dev.master_fingerprint))
         self.serial.setText('<tt>%s' % dev.serial)
@@ -238,7 +240,7 @@ class CKCCSettingsDialog(WindowModalDialog):
 
     def start_upgrade(self, client):
         # ask for a filename (must have already downloaded it)
-        dev = client.dev
+        dev = client.client_impl()
 
         fileName = getOpenFileName(
             parent=self,
