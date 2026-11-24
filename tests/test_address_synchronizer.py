@@ -6,6 +6,7 @@ import electrum_ecc as ecc
 from electrum import SimpleConfig, bitcoin, descriptor
 from electrum.address_synchronizer import AddressSynchronizer, TX_HEIGHT_UNCONFIRMED
 from electrum.bitcoin import construct_witness, hash_to_segwit_addr, opcodes
+from electrum.blockchain import deserialize_header, hash_header
 from electrum.script_interpreter import verify_input
 from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, PartialTxOutput, TxInput, TxOutpoint
 from electrum.util import InvalidTxSignature, UnverifiableTxSignature, TxMinedInfo
@@ -22,6 +23,7 @@ ADDR_MINE_2 = bitcoin.pubkey_to_address('p2wpkh', KEY_MINE_2.get_public_key_hex(
 ADDR_MINE_P2PKH = bitcoin.pubkey_to_address('p2pkh', KEY_MINE.get_public_key_hex())
 ADDR_MINE_P2TR = bitcoin.script_to_address(bitcoin.taproot_output_script(KEY_MINE.get_public_key_bytes()[1:], script_tree=None))
 ADDR_OTHER = hash_to_segwit_addr(bytes([1]) * 20, witver=0)
+HEADER_100 = deserialize_header(bytes(80), 100)
 
 
 def make_tx(txins: Sequence[TxInput], outputs: Sequence[Tuple[str, int]], *, locktime: int = 0) -> Transaction:
@@ -346,3 +348,42 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         self.adb.add_verified_tx(self.tx.txid(), mined_info(100))
         self.assertFalse(self._has(self.tx))
 
+    def _receive_verified_payment(self) -> Transaction:
+        """We receive a payment, mined in HEADER_100, the tip of our chain."""
+        txin = TxInput(prevout=TxOutpoint(txid=bytes([0x11]) * 32, out_idx=0), script_sig=b'', witness=construct_witness([b'sig']))
+        tx = make_tx([txin], [(ADDR_MINE, 100_000)])
+        self.adb.network = mock.Mock()
+        self.adb.network.get_local_height.return_value = 100
+        self.adb.network.blockchain.return_value.read_header = lambda height: HEADER_100 if height == 100 else None
+        self.adb.receive_history_callback(ADDR_MINE, [(tx.txid(), 100)], {})
+        self.adb.receive_tx_callback(tx)
+        self.adb.add_verified_tx(tx.txid(), TxMinedInfo(_height=100, timestamp=0, txpos=1, header_hash=hash_header(HEADER_100)))
+        return tx
+
+    def _assert_tx_not_removable(self, tx: Transaction):
+        self.assertGreater(self.adb.get_tx_height(tx.txid()).height(), 0)
+        # the input is not is_mine, so a double spend needs no valid signature
+        double_spend = with_outputs(tx, [(ADDR_OTHER, 100_000)])
+        self._receive(double_spend)
+        self.assertTrue(self._has(tx))
+        self.assertFalse(self._has(double_spend))
+
+    async def test_server_cannot_omit_verified_tx(self):
+        tx = self._receive_verified_payment()
+        self.adb.receive_history_callback(ADDR_MINE, [], {})
+        self._assert_tx_not_removable(tx)
+
+    async def test_server_cannot_unconfirm_verified_tx(self):
+        tx = self._receive_verified_payment()
+        self.adb.add_unverified_or_unconfirmed_tx(tx.txid(), TX_HEIGHT_UNCONFIRMED)  # e.g. in the history of another address
+        self._assert_tx_not_removable(tx)
+
+    async def test_history_update_before_reorg(self):
+        txid = self._receive_verified_payment().txid()
+        self.adb.receive_history_callback(ADDR_MINE, [(txid, 101)], {})
+        self.assertEqual(100, self.adb.get_tx_height(txid).height())
+        # we get the headers of the reorg
+        blockchain = mock.Mock()
+        blockchain.read_header.return_value = deserialize_header(bytes([1]) + bytes(79), 100)
+        self.assertEqual({txid}, self.adb.undo_verifications(blockchain, above_height=99))
+        self.assertEqual({txid: 101}, self.adb.get_unverified_txs())
