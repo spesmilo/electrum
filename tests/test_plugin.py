@@ -685,6 +685,30 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertIsNone(self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
         self.assertIsNone(self.devmgr._client_by_id('dev1'))
 
+    def test_release_without_waiting_does_not_wait_for_the_hwd_thread(self):
+        # e.g. the daemon, which stops wallets on the asyncio thread
+        release = self._block_hwd_thread()
+        t0 = time.monotonic()
+        self.devmgr.release_keystore(self.keystore, wait=False)
+        self.assertLess(time.monotonic() - t0, 1)
+        # unpaired right away
+        self.assertIsNone(self.devmgr._client_by_id('dev1'))
+        self.assertIsNone(self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+        self.assertIsNone(self.devmgr.get_bound_client(self.keystore))
+        # closed on the hwd thread, once that is free
+        self.assertIsNone(self.client.closed_on)
+        release.set()
+        self._drain_hwd_thread()
+        self.assertTrue(self.client.closed_on.startswith('hwd_comms_thread'))
+
+    def test_release_without_waiting_keeps_a_device_that_is_still_used(self):
+        keystore2 = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_A)  # another wallet using dev1
+        self.devmgr._keystore_to_id[keystore2] = 'dev1'
+        self.devmgr.release_keystore(self.keystore, wait=False)
+        self._drain_hwd_thread()
+        self.assertIsNone(self.client.closed_on)
+        self.assertIs(self.client, self.devmgr.get_bound_client(keystore2))
+
     def test_release_of_an_unbound_keystore_keeps_a_device_that_is_still_used(self):
         keystore2 = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_A)  # e.g. its wallet did not pair yet
         self.devmgr.release_keystore(keystore2)
