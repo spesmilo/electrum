@@ -1,7 +1,7 @@
 hidapi
 
 # device plugin: trezor
-trezor[hidapi]>=0.20.1,<0.21
+trezor>=0.20.1,<0.21
 
 # device plugin: keepkey
 ecdsa>=0.9
