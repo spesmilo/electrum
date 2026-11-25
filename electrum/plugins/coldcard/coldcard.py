@@ -65,6 +65,8 @@ CKCC_SIMULATED_PID = CKCC_PID ^ 0x55aa
 
 
 class CKCCClient(HardwareClientBase):
+    connects_without_interaction = True
+
     def __init__(self, plugin, device: 'Device', *, is_simulator=False):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
         self.device_name = plugin.device_name
