@@ -47,6 +47,7 @@ from .util import (
     log_exceptions, OldTaskGroup, UserFacingException, JsonRPCError, os_chmod
 )
 from .wallet import Wallet, Abstract_Wallet
+from .hw_wallet.keystore import Hardware_KeyStore
 from .storage import WalletStorage
 from .wallet_db import WalletDB, WalletUnfinished
 from .commands import known_commands, Commands
@@ -602,13 +603,27 @@ class Daemon(Logger):
         wallet = self._wallets.pop(wallet_key, None)
         if not wallet:
             return False
-        await wallet.stop()
+        try:
+            await wallet.stop()
+        finally:
+            self._release_hardware_devices(wallet)
         if self.config.get('wallet_path') is None:
             wallet_paths = [w.storage.get_path() for w in self._wallets.values()
                             if w.storage and w.storage.get_path()]
             if self.config.CURRENT_WALLET == path and wallet_paths:
                 self.config.CURRENT_WALLET = wallet_paths[0]
         return True
+
+    def _release_hardware_devices(self, wallet: Abstract_Wallet) -> None:
+        """Closes the hardware devices the wallet was the last user of, on the hwd thread. The Qt GUI does
+        so already when it closes the wallet's window (close_wallet hook): this covers the other GUIs, and
+        the daemon's commands."""
+        for keystore in wallet.get_keystores():
+            if isinstance(keystore, Hardware_KeyStore) and (plugin := getattr(keystore, 'plugin', None)):
+                try:
+                    plugin.device_manager().release_keystore(keystore, wait=False)
+                except Exception:
+                    self.logger.exception('failed to release a hardware device')
 
     def run_daemon(self):
         if 'wallet_path' in self.config.cmdline_options:
