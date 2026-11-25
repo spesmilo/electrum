@@ -1347,9 +1347,10 @@ class DeviceMgr(ThreadJob):
             _id = self.pairing_code_to_id.pop(pairing_code)
         self._close_client(_id)
 
-    def release_keystore(self, keystore: 'Hardware_KeyStore') -> None:
+    def release_keystore(self, keystore: 'Hardware_KeyStore', *, wait: bool = True) -> None:
         """The keystore no longer uses its device, e.g. because its wallet was closed.
-        Unpairs the device, unless other keystores still use it."""
+        Unpairs the device, unless other keystores still use it. With wait=False the device is closed on
+        the hwd thread without waiting for it, for callers that must not block on device I/O."""
         with self.lock:
             self._keystores.discard(keystore)
             id_ = self._keystore_to_id.pop(keystore, None)
@@ -1357,14 +1358,17 @@ class DeviceMgr(ThreadJob):
                 id_ = self.pairing_code_to_id.get(keystore.pairing_code())
             still_used = id_ in self._keystore_to_id.values()
         if id_ is not None and not still_used:
-            self.unpair_id(id_)
+            self._close_client(id_, wait=wait)
 
     def unpair_id(self, id_):
         self._close_client(id_)
 
-    def _close_client(self, id_):
+    def _close_client(self, id_, *, wait: bool = True):
         if client := self._forget_client(id_):
-            self._try_close_client(client)
+            if wait:
+                self._try_close_client(client)
+            else:
+                _hwd_comms_executor.submit(self._try_close_client, client)
         self._unbind_device(id_)
 
     def _forget_client(self, id_) -> Optional['HardwareClientBase']:
