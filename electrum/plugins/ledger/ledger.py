@@ -327,6 +327,7 @@ def get_chain() -> 'Chain':
 class Ledger_Client(HardwareClientBase):
     """Doesn't connect when it is created: pair() opens the device when it is first used, and
     picks the implementation that fits the version of the Bitcoin app."""
+    connects_without_interaction = True
 
     def __init__(self, *, plugin: 'LedgerPlugin', device: 'Device'):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
