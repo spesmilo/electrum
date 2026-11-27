@@ -333,7 +333,6 @@ class JadePlugin(HW_PluginBase):
                                 id_=f"{devinfo.device},{devinfo.serial_number or ''}",
                                 product_key=device_product_key,
                                 usage_page=-1,
-                                transport_ui_string=devinfo.device,
                                 transport=DeviceTransport.USB_SERIAL)
                 devices.append(device)
         return devices
@@ -351,7 +350,6 @@ class JadePlugin(HW_PluginBase):
                             id_='Jade Qemu Simulator',
                             product_key=self.DEVICE_IDS[0],
                             usage_page=-1,
-                            transport_ui_string='simulator',
                             transport=DeviceTransport.NET)
             client = Jade_Client(device, plugin=self)
             if client.jade.set_seed(self.SIMULATOR_TEST_SEED):
