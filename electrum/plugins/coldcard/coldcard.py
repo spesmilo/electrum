@@ -592,7 +592,6 @@ class ColdcardPlugin(HW_PluginBase):
                 id_=fn,
                 product_key=(COINKITE_VID, CKCC_SIMULATED_PID),
                 usage_page=0,
-                transport_ui_string='simulator',
                 transport=DeviceTransport.SOCKET)
             ]
 

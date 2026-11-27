@@ -1097,6 +1097,19 @@ class DeviceTransport(Enum):
     # NFC = 'nfc'              # NFC, ISO-DEP (ISO 14443-4) APDUs to a smartcard (Android)
     # PCSC = 'pcsc'            # PC/SC, which holds the smartcard reader; the card on contact or NFC
 
+    def ui_string(self) -> str:
+        """How the device is connected, in the user's terms (translated), e.g. in the device selection."""
+        return {
+            # the user plugs in a cable, whatever interface the device exposes on it
+            DeviceTransport.USB_HID: _('USB'),
+            DeviceTransport.USB_VENDOR: _('USB'),
+            DeviceTransport.USB_SERIAL: _('USB'),
+            DeviceTransport.BLE: _('Bluetooth'),
+            DeviceTransport.BRIDGE: _('Trezor Bridge'),
+            DeviceTransport.NET: _('Network'),
+            DeviceTransport.SOCKET: _('Local socket'),
+        }[self]
+
 
 class Device(NamedTuple):
     path: Union[str, bytes]
@@ -1104,7 +1117,6 @@ class Device(NamedTuple):
     id_: str
     product_key: Any   # when using hid, often Tuple[int, int]
     usage_page: int
-    transport_ui_string: str
     product_name: Optional[str] = None  # USB product name, used for matching hww subtypes (e.g. bitbox02)
     serial_number: Optional[str] = None  # USB serial number, if the enumeration provides it
     transport: Optional[DeviceTransport] = None
@@ -1120,12 +1132,13 @@ class DeviceInfo(NamedTuple):
     model_name: Optional[str] = None  # e.g. "Ledger Nano S"
 
     def label_for_device_select(self) -> str:
+        transport = self.device.transport.ui_string() if self.device.transport else 'unknown'
         return (
             "{label} ({maybe_model}{init}, {transport})"
             .format(
                 label=self.label or _("An unnamed {}").format(self.plugin_name),
                 init=(_("initialized") if self.initialized else _("wiped")),
-                transport=self.device.transport_ui_string,
+                transport=transport,
                 maybe_model=f"{self.model_name}, " if self.model_name else ""
             )
         )

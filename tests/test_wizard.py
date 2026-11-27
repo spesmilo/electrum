@@ -83,7 +83,7 @@ class WizardTestCase(ElectrumTestCase):
     def _mock_trezor_device(self) -> str:
         """Lets the DeviceMgr return a client for a connected Trezor. Returns its device id."""
         device_info = DeviceInfo(
-            device=Device(path='webusb:002:1', interface_number=-1, id_='webusb:002:1', product_key='Trezor', usage_page=0, transport_ui_string='webusb:002:1'),
+            device=Device(path='webusb:002:1', interface_number=-1, id_='webusb:002:1', product_key='Trezor', usage_page=0),
             label='trezor_unittests', initialized=True, exception=None, plugin_name='trezor', soft_device_id='088C3F260B66F60E15DE0FA5', model_name='Trezor T')
         client = HardwareClientMock(self.plugins.get_plugin('trezor'), device_info)
 

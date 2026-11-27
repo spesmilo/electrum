@@ -225,8 +225,7 @@ class TrezorPlugin(HW_PluginBase):
                        interface_number=-1,
                        id_=d.get_path(),
                        product_key=TREZOR_PRODUCT_KEY,
-                       usage_page=0,
-                       transport_ui_string=d.get_path())
+                       usage_page=0)
                 for d in devices]
 
     @runs_in_hwd_thread
