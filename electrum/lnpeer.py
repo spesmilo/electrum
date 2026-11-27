@@ -938,7 +938,6 @@ class Peer(Logger, EventListener):
         try:
             if self.transport:
                 self.transport.close()
-                # could `await self.transport.writer.wait_closed()` with a timeout?  but not async
         except Exception:
             pass
         self.lnworker.lnpeermgr.peer_closed(self)
