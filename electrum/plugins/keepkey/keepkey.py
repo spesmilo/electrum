@@ -100,8 +100,7 @@ class KeepKeyPlugin(HW_PluginBase):
                                   interface_number=-1,
                                   id_=path,
                                   product_key=(dev.getVendorID(), dev.getProductID()),
-                                  usage_page=0,
-                                  transport_ui_string=f"webusb:{path}"))
+                                  usage_page=0))
         return results
 
     @staticmethod
