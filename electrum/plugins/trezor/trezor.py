@@ -25,7 +25,7 @@ _logger = get_logger(__name__)
 try:
     import trezorlib
     import trezorlib.transport
-    from trezorlib.transport.bridge import BridgeTransport, call_bridge
+    from trezorlib.transport.bridge import BridgeTransport, get_bridge_version
     from trezorlib.transport.hid import HidTransport
     from trezorlib.transport.webusb import WebUsbTransport, INTERFACE as WEBUSB_INTERFACE
     from trezorlib.transport.udp import UdpTransport
@@ -76,6 +76,10 @@ except Exception as e:
 TIM_NEW, TIM_RECOVER = range(2)
 
 TREZOR_PRODUCT_KEY = 'Trezor'
+
+# Trezor Bridge relays THP, the protocol of newer Trezors, from this version on (trezorlib's
+# TREZORD_VERSION_THP_SUPPORT). An older bridge is not used: the devices are reached directly.
+TREZOR_BRIDGE_MIN_VERSION = (3, 1, 0)
 
 
 class TrezorKeyStore(Hardware_KeyStore):
@@ -209,13 +213,17 @@ class TrezorPlugin(HW_PluginBase):
         # (when it is not), as it is slow to timeout, hence we cache it.
         if self._is_bridge_available is None:
             try:
-                call_bridge("enumerate")
+                version = get_bridge_version()
             except Exception:
                 self._is_bridge_available = False
-                # never again try with Bridge due to slow timeout
-                BridgeTransport.ENABLED = False
             else:
-                self._is_bridge_available = True
+                self._is_bridge_available = version >= TREZOR_BRIDGE_MIN_VERSION
+                if not self._is_bridge_available:
+                    self.logger.info(f"not using Trezor Bridge {'.'.join(map(str, version))}, it is older than "
+                                     f"{'.'.join(map(str, TREZOR_BRIDGE_MIN_VERSION))}")
+            if not self._is_bridge_available:
+                # never again try with Bridge due to slow timeout, and keep trezorlib from using an old one
+                BridgeTransport.ENABLED = False
         return self._is_bridge_available
 
     @runs_in_hwd_thread
