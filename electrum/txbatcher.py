@@ -352,11 +352,24 @@ class TxBatch(Logger):
         """Can raise NoDynamicFeeEstimates."""
         if sweep_info.dust_override:
             return False
-        if sweep_info.txout is not None:
-            return False
-        value = sweep_info.txin.value_sats()
         witness_size = len(sweep_info.txin.make_witness(71*b'\x00'))
-        tx_size_vbytes = 84 + witness_size//4     # assumes no batching, sweep to p2wpkh
+        # other sweeps that our next tx can include, i.e. not waiting for their csv or cltv
+        others = [s for p, s in self.batch_inputs.items() if p != sweep_info.txin.prevout and self._can_broadcast(s, None)[0]]
+        # FIXME: this rejects small sweeps that would be profitable if batched together,
+        # because it requires at least one profitable input in order to add more.
+        if sweep_info.txout is None:
+            value = sweep_info.txin.value_sats()
+            tx_size_vbytes = 41 + witness_size//4  # swept input without witness (41)
+            if not others:
+                # not batched: tx overhead (~11) + p2wpkh output (31)
+                tx_size_vbytes += 42
+        else:
+            # zero-fee htlc tx: a p2wpkh input of ours pays its fee
+            value = sweep_info.txout.value
+            tx_size_vbytes = 41 + witness_size//4 + Transaction.estimated_output_size_for_script(sweep_info.txout.scriptpubkey)
+            if not any(s.txout for s in others):
+                # not batched with another htlc tx: tx overhead and change (11 + 31 = 42), wallet input (68)
+                tx_size_vbytes += 42 + 68
         fee = self.fee_policy.estimate_fee(tx_size_vbytes, network=self.wallet.network)
         is_dust = value - fee <= dust_threshold()
         self.logger.info(f'{sweep_info.name} size = {tx_size_vbytes}: {is_dust=}', only_once=True)
