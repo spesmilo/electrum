@@ -141,12 +141,24 @@ class HW_PluginBase(BasePlugin, ABC):
 
     @hook
     def close_wallet(self, wallet: 'Abstract_Wallet'):
-        for keystore in wallet.get_keystores():
-            if isinstance(keystore, self.keystore_class):
-                self.close_keystore(keystore)
+        keystores = [keystore for keystore in wallet.get_keystores() if isinstance(keystore, self.keystore_class)]
+        # close the handlers of all of them first: the wallet's pairing runs in the thread of one of them,
+        # and can be waiting for an answer to a prompt for any of them
+        for keystore in keystores:
+            self._close_handler(keystore)
+        for keystore in keystores:
+            self.close_keystore(keystore)
+
+    @staticmethod
+    def _close_handler(keystore: 'Hardware_KeyStore') -> None:
+        if handler := keystore.get_handler():
+            handler.close()
 
     def close_keystore(self, keystore: 'Hardware_KeyStore') -> None:
         """Detaches keystore from the GUI and from its device, e.g. when its wallet is closed."""
+        # cancel the prompts of its handler, which no one will answer anymore: a device operation of its
+        # thread can be waiting for an answer, and stopping the thread waits for that operation
+        self._close_handler(keystore)
         # stop the thread first: if unpairing raises, the thread must not be leaked,
         # as a still-running QThread would make Qt abort() the process at shutdown
         if keystore.thread:
@@ -489,6 +501,11 @@ class HardwareHandlerBase:
         if self.win is not None:
             if hasattr(self.win, 'gui_thread'):
                 return self.win.gui_thread
+
+    def close(self) -> None:
+        """The GUI no longer answers the prompts of this handler, e.g. because its window closes.
+        A prompt that a device operation waits for is cancelled (UserCancelled), and so are later ones."""
+        pass
 
     def open_hid_device(self, device: 'Device'):
         import hid
