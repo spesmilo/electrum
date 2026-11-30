@@ -28,6 +28,8 @@ try:
     from trezorlib.transport.bridge import BridgeTransport, call_bridge
     from trezorlib.transport.hid import HidTransport
     from trezorlib.transport.webusb import WebUsbTransport, INTERFACE as WEBUSB_INTERFACE
+    from trezorlib.transport.udp import UdpTransport
+    from trezorlib.transport.ble import BleTransport
     from trezorlib.models import ALL_MODELS
 
     from .clientbase import TrezorClientBase, RecoveryDeviceInputMethod
@@ -221,7 +223,6 @@ class TrezorPlugin(HW_PluginBase):
         # Set lower timeout for UDP enumeration (used for emulator).
         # The default of 10 sec is very long, and I often hit it for some reason on Windows (no emu running),
         # blocking the whole enumeration.
-        from trezorlib.transport.udp import UdpTransport
         trezorlib.transport.udp.SOCKET_TIMEOUT = 1
         # If there is a bridge, prefer that.
         # On Windows, the bridge runs as Admin (and Electrum usually does not),
@@ -236,8 +237,18 @@ class TrezorPlugin(HW_PluginBase):
                        interface_number=-1,
                        id_=d.get_path(),
                        product_key=TREZOR_PRODUCT_KEY,
-                       usage_page=0)
+                       usage_page=0,
+                       transport=self._device_transport(d))
                 for d in devices]
+
+    @staticmethod
+    def _device_transport(transport: 'trezorlib.transport.Transport') -> Optional[DeviceTransport]:
+        # how a device that trezorlib lists in enumerate() is reached
+        return {
+            BridgeTransport: DeviceTransport.BRIDGE,
+            UdpTransport: DeviceTransport.NET,  # the emulator
+            BleTransport: DeviceTransport.BLE,
+        }.get(type(transport))
 
     def create_device_from_usb_enumeration(self, dev: 'usb1.USBDevice', *, product_key) -> Optional['Device']:
         # with the bridge, enumerate() lists the device through the bridge
@@ -259,6 +270,11 @@ class TrezorPlugin(HW_PluginBase):
                 # enumeration does, from the libusb device
                 usb_device = self.device_manager().get_usb_device(device)
                 transport = WebUsbTransport(usb_device) if usb_device else None
+            elif device.transport == DeviceTransport.BRIDGE:
+                # looked up in the bridge's current listing, which has the device's session state
+                transport = BridgeTransport.find_by_path(device.path)
+            elif device.transport == DeviceTransport.NET:
+                transport = UdpTransport.find_by_path(device.path)
             else:
                 transport = trezorlib.transport.get_transport(device.path)
         except BaseException as e:
