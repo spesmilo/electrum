@@ -513,6 +513,12 @@ class HardwareHandlerBase:
         hid_device.open_path(device.path)
         return hid_device
 
+    def open_serial_device(self, device: 'Device', *, baudrate: int, timeout: Optional[float] = None):
+        """Opens the serial port of device, e.g. /dev/ttyACM0 or COM3, and returns it as a pyserial Serial.
+        timeout applies to reads and writes, in seconds; None waits forever."""
+        import serial
+        return serial.Serial(device.path, baudrate, timeout=timeout, write_timeout=timeout)
+
     def update_status(self, paired: bool) -> None:
         pass
 
