@@ -12,7 +12,7 @@ from electrum.transaction import PartialTransaction, Sighash
 from electrum.wallet import Multisig_Wallet, Deterministic_Wallet
 from electrum.util import UserFacingException, UserCancelled
 from electrum.logging import get_logger
-from electrum.plugin import DeviceInfo, runs_in_hwd_thread, Plugins, DeviceTransport
+from electrum.plugin import DeviceInfo, runs_in_hwd_thread, Plugins, DeviceTransport, HardwareClientFeature
 from electrum.simple_config import SimpleConfig
 from electrum.storage import get_derivation_used_for_hw_device_encryption
 from electrum.bitcoin import OnchainOutputType
@@ -41,6 +41,9 @@ except ImportError as e:
 
 
 class BitBox02Client(HardwareClientBase):
+    # The host can cancel an operation the device waits on the user for, see cancel().
+    feature_flags = HardwareClientFeature.HOST_CAN_CANCEL_DEVICE_OP
+
     def __init__(self, device: 'Device', config: SimpleConfig, *, plugin: HW_PluginBase):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
         self._client_impl = None  # type: Optional[bitbox02.BitBox02]
@@ -88,6 +91,13 @@ class BitBox02Client(HardwareClientBase):
     def abort(self):
         if self.transport_handle:
             self.transport_handle.close()
+
+    def cancel(self) -> None:
+        """Cancels the request that the device waits on the user for, e.g. to confirm a transaction. From any
+        thread: while the request waits, on the hwd thread, the library polls the device, and sends the cancel with
+        the next poll. The device cancels it, but answers the cancel with NACK, on which the library raises."""
+        if (bitbox02_device := self._client_impl) is not None:
+            bitbox02_device.cancel_outstanding_request()
 
     def has_usable_connection_with_device(self) -> bool:
         if self.bitbox_hid_info is None:
@@ -535,6 +545,7 @@ class BitBox02Client(HardwareClientBase):
         signatures = [ecc.ecdsa_der_sig_from_ecdsa_sig64(x[1]) + sighash for x in sigs]
         tx.update_signatures(signatures)
 
+    @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
     def sign_message(self, keypath: str, message: bytes, script_type: str) -> bytes:
         try:
@@ -545,16 +556,19 @@ class BitBox02Client(HardwareClientBase):
         except KeyError:
             raise UserFacingException(_('The BitBox02 does not support signing messages for this address type: {}').format(script_type))
 
-        _a, _b, signature = self._client_impl.btc_sign_msg(
-            self.coin_network_from_electrum_network(),
-            bitbox02.btc.BTCScriptConfigWithKeypath(
-                script_config=bitbox02.btc.BTCScriptConfig(
-                    simple_type=simple_type,
+        try:
+            _a, _b, signature = self._client_impl.btc_sign_msg(
+                self.coin_network_from_electrum_network(),
+                bitbox02.btc.BTCScriptConfigWithKeypath(
+                    script_config=bitbox02.btc.BTCScriptConfig(
+                        simple_type=simple_type,
+                    ),
+                    keypath=bip32.convert_bip32_strpath_to_intpath(keypath),
                 ),
-                keypath=bip32.convert_bip32_strpath_to_intpath(keypath),
-            ),
-            message,
-        )
+                message,
+            )
+        except bitbox_api_protocol.UserAbortException:
+            raise UserCancelled() from None  # rejected on the device
         return signature
 
 
@@ -580,28 +594,26 @@ class BitBox02_KeyStore(Hardware_KeyStore):
             _('Message encryption and decryption are currently not supported for {}').format(self.device_name)
         )
 
+    @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
         if password:
             raise Exception("BitBox02 does not accept a password from the host")
         client = self.get_client()
         keypath = self.get_derivation_prefix() + "/%d/%d" % sequence
-        return client.sign_message(keypath, message.encode("utf-8"), script_type)
+        with client.device_prompt(_("Please confirm signing the message with your {} device...")
+                                  .format(self.device_name)):
+            return client.sign_message(keypath, message.encode("utf-8"), script_type)
 
     @runs_in_hwd_thread
     def sign_transaction(self, tx: PartialTransaction, password: str):
-        handler = self.get_handler()
         if tx.is_complete():
             return
         client = self.get_client()
         assert isinstance(client, BitBox02Client)
 
         try:
-            try:
-                handler.show_message("Authorize Transaction...")
+            with client.device_prompt("Authorize Transaction..."):
                 client.sign_transaction(self, tx, self.get_wallet())
-            finally:
-                handler.finished()
-
         except Exception as e:
             self.logger.exception("")
             self.give_error(e)
@@ -617,11 +629,8 @@ class BitBox02_KeyStore(Hardware_KeyStore):
             self.get_derivation_prefix(), sequence[0], sequence[1]
         )
         try:
-            try:
-                handler.show_message(_("Showing address ..."))
+            with client.device_prompt(_("Showing address ...")):
                 dev_addr = client.show_address(address_path, txin_type, wallet)
-            finally:
-                handler.finished()
         except Exception as e:
             self.logger.exception("")
             handler.show_error(str(e))
