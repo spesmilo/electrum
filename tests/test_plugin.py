@@ -10,6 +10,7 @@ from unittest import mock
 
 from electrum import util
 from electrum import plugin as plugin_module
+from electrum.util import UserCancelled
 from electrum.crypto import sha256
 from electrum.plugin import (Plugins, IncorrectPluginHash, PluginMetadata, DeviceMgr, _hwd_comms_executor,
                              runs_in_hwd_thread, run_in_hwd_thread, DeviceUnpairableError, CannotAutoSelectDevice,
@@ -239,17 +240,23 @@ class FakeLazyClient(FakeClient):
         self.device_soft_device_id = device_soft_device_id
         self.connect_error = connect_error
         self.connected = False
+        self.connected_through = None  # the handler it was connected through
 
     def is_paired(self):
         return self.connected
+
+    def pair(self):
+        if self.connected:
+            return
+        if self.connect_error is not None:
+            raise self.connect_error
+        self.connected, self.connected_through = True, self.get_handler()
 
     def get_soft_device_id(self, *, avoid_pairing: bool = False):
         if not self.connected:
             if avoid_pairing or self.get_handler() is None:
                 return None
-            if self.connect_error is not None:
-                raise self.connect_error
-            self.connected = True
+            self.pair()
         return self.device_soft_device_id
 
 
@@ -627,12 +634,56 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.devmgr._clients[client] = id_
         return client
 
-    def _select(self, keystore: FakeKeystore, *ids: str):
+    def _select(self, keystore: FakeKeystore, *ids: str, allow_user_interaction: bool = False):
         devices = [SimpleNamespace(id_=id_) for id_ in ids]
-        return self.devmgr.select_device(self.plugin, keystore, devices, allow_user_interaction=False)
+        return self.devmgr.select_device(self.plugin, keystore, devices, allow_user_interaction=allow_user_interaction)
+
+    def _list(self, *ids: str):
+        devices = [SimpleNamespace(id_=id_) for id_ in ids]
+        return self.devmgr.list_pairable_device_infos(plugin=self.plugin, devices=devices)
+
+    def _as_on_android(self):
+        """Lists devices as on Android, without connecting to them: opening a usb device asks the user there."""
+        patcher = mock.patch.object(plugin_module.platform, 'is_android', return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_listing_connects_to_a_device_that_needs_no_interaction(self):
+        # on desktop: the listing has its id, e.g. for selecting the device of a keystore at wallet open
+        client = self._add_lazy_client('dev2', 'feed')
+        self.assertEqual(['feed'], [info.soft_device_id for info in self._list('dev2')])
+        self.assertTrue(client.is_paired())
+        # it serves no one yet: it was opened through a plain handler, which takes none of the GUI
+        self.assertIs(HardwareHandlerBase, type(client.connected_through))
+        self.assertIsNone(client.get_handler())
+
+    def test_listing_connects_through_the_handler_of_the_client(self):
+        client = self._add_lazy_client('dev2', 'feed')
+        client.set_keystore(self.keystore)
+        self._list('dev2')
+        self.assertIs(self.handler, client.connected_through)
+
+    def test_listing_does_not_connect_on_android(self):
+        self._as_on_android()
+        client = self._add_lazy_client('dev2', 'feed')
+        self.assertEqual([None], [info.soft_device_id for info in self._list('dev2')])
+        self.assertFalse(client.is_paired())
+
+    def test_listing_does_not_connect_to_a_device_that_needs_interaction(self):
+        # e.g. a BitBox02: pairing with it can take the user
+        client = self._add_lazy_client('dev2', 'feed')
+        client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+        self.assertEqual([None], [info.soft_device_id for info in self._list('dev2')])
+        self.assertFalse(client.is_paired())
+
+    def test_listing_lists_a_device_that_fails_to_connect(self):
+        client = self._add_lazy_client('dev2', 'feed', connect_error=RuntimeError('locked'))
+        self.assertEqual([None], [info.soft_device_id for info in self._list('dev2')])
+        self.assertFalse(client.is_paired())
 
     def test_select_device_connects_a_device_listed_without_id(self):
         # e.g. a Ledger at wallet open: it was listed without connecting to it, so without the id the keystore saved
+        self._as_on_android()
         client = self._add_lazy_client('dev2', 'feed')
         keystore = FakeKeystore(self.plugin, 'feed', self.handler)
         self.assertEqual('dev2', self._select(keystore, 'dev2').device.id_)
@@ -640,6 +691,7 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertIs(self.handler, client.get_handler())  # it connected through the keystore's handler
 
     def test_select_device_connects_devices_until_the_id_matches(self):
+        self._as_on_android()
         other = self._add_lazy_client('dev2', 'beef')  # another device of the same type
         self._add_lazy_client('dev3', 'feed')
         keystore = FakeKeystore(self.plugin, 'feed', self.handler)
@@ -647,6 +699,7 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertTrue(other.is_paired())
 
     def test_select_device_skips_a_device_that_cannot_connect(self):
+        self._as_on_android()
         client = self._add_lazy_client('dev2', 'feed', connect_error=RuntimeError('locked'))
         keystore = FakeKeystore(self.plugin, 'feed', self.handler)
         with self.assertRaises(CannotAutoSelectDevice):
@@ -654,7 +707,7 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertFalse(client.is_paired())
 
     def test_select_device_does_not_connect_a_device_that_needs_interaction(self):
-        # e.g. a BitBox02, which has to be unlocked and its pairing confirmed
+        # e.g. a BitBox02, which has to be unlocked and its pairing confirmed: not without the user
         client = self._add_lazy_client('dev2', 'feed')
         client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
         keystore = FakeKeystore(self.plugin, 'feed', self.handler)
@@ -662,8 +715,26 @@ class DeviceMgrTestCase(ElectrumTestCase):
             self._select(keystore, 'dev2')
         self.assertFalse(client.is_paired())
 
+    def test_select_device_pairs_a_device_that_needs_interaction_if_the_user_can_be_asked(self):
+        # e.g. a BitBox02 at wallet open: no need to ask the user which device to use (silent, if it is unlocked
+        # and paired with this computer before)
+        client = self._add_lazy_client('dev2', 'feed')
+        client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+        keystore = FakeKeystore(self.plugin, 'feed', self.handler)
+        self.assertEqual('dev2', self._select(keystore, 'dev2', allow_user_interaction=True).device.id_)
+        self.assertTrue(client.is_paired())
+        self.assertIs(self.handler, client.connected_through)  # paired through the keystore's handler
+
+    def test_select_device_stops_if_the_user_cancels_a_pairing(self):
+        client = self._add_lazy_client('dev2', 'feed', connect_error=UserCancelled())
+        client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+        keystore = FakeKeystore(self.plugin, 'feed', self.handler)
+        with self.assertRaises(UserCancelled):
+            self._select(keystore, 'dev2', allow_user_interaction=True)
+
     def test_select_device_does_not_connect_for_a_keystore_without_id(self):
         # nothing to match: the only device is selected as before, without connecting to it
+        self._as_on_android()
         client = self._add_lazy_client('dev2', 'feed')
         keystore = FakeKeystore(self.plugin, None, self.handler)
         self.assertEqual('dev2', self._select(keystore, 'dev2').device.id_)
