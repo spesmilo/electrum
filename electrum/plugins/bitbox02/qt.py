@@ -126,7 +126,7 @@ class WCBitbox02ScriptAndDerivation(WCScriptAndDerivation):
 
         def check_task():
             try:
-                self.client.pairing_dialog()
+                self.client.pair()
                 self.title = _('Script type and Derivation path')
                 self.valid = True
             except (UserCancelled, OperationCancelled):

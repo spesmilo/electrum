@@ -26,12 +26,14 @@ import threading
 import weakref
 from abc import abstractmethod, ABC
 from contextlib import contextmanager
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Sequence, Optional, Type, Iterable, Any, Callable, Tuple
 
 from electrum.plugin import (
     BasePlugin, hook, Device, DeviceMgr, assert_runs_in_hwd_thread, runs_in_hwd_thread, DeviceTransport
 )
 from electrum.i18n import _
+from electrum.logging import get_logger
 from electrum.bitcoin import is_address, opcodes
 from electrum.util import versiontuple, UserFacingException, ChoiceItem
 from electrum.transaction import TxOutput, PartialTransaction
@@ -45,6 +47,8 @@ from .keystore import Hardware_KeyStore
 if TYPE_CHECKING:
     from electrum.wallet import Abstract_Wallet
     from electrum.wizard import AbstractWizard
+
+_logger = get_logger(__name__)
 
 
 # Picks the handler that gets the user interaction of a keystore or client. Installed by the GUI, and
@@ -230,6 +234,27 @@ class HW_PluginBase(BasePlugin, ABC):
         pass
 
 
+def with_paired_device(func=None, *, do_pair: bool = True):
+    """Decorator for the HardwareClientBase methods that talk to the device: they need the client to be paired with
+    it (see HardwareClientBase.client_impl). If it isn't, do_pair pairs it first (see HardwareClientBase.pair).
+    Raises DeviceNotPaired if the client isn't paired then."""
+    if func is None:
+        return partial(with_paired_device, do_pair=do_pair)
+
+    @wraps(func)
+    def wrapper(self: 'HardwareClientBase', *args, **kwargs):
+        if self.client_impl() is None:
+            if do_pair:
+                _logger.info(f'{func.__qualname__}: pairing device')
+                self.pair()
+            if self.client_impl() is None:
+                _logger.error(f'{func.__qualname__}: error: device not paired')
+                raise DeviceNotPaired(_("The {} is not paired. Please reconnect it and try again.")
+                                      .format(self.plugin.device_name))
+        return func(self, *args, **kwargs)
+    return wrapper
+
+
 class HardwareClientBase(ABC):
     # Whom the client serves, which decides its handler: (keystore, None), or (None, delegate) for a user
     # without a keystore, e.g. a wizard. A device is shared, so the last user wins.
@@ -242,6 +267,9 @@ class HardwareClientBase(ABC):
         assert_runs_in_hwd_thread()
         self.plugin = plugin
         self.device = device
+        # The transport that Electrum opened to the device, through the handler, e.g. a hid device. The device
+        # library talks to the device over it, see client_impl().
+        self.transport_handle = None  # type: Optional[Any]
 
     def set_keystore(self, keystore: 'Hardware_KeyStore') -> None:
         """The client now serves keystore: the keystore's delegate picks the handler."""
@@ -334,6 +362,15 @@ class HardwareClientBase(ABC):
 
     def is_paired(self):
         return True
+
+    def client_impl(self) -> Optional[Any]:
+        """The implementation specific instance the client talks to the device through, e.g. the device library's
+        client, over transport_handle. None while the client is not paired with the device, see pair()."""
+        return None
+
+    def pair(self) -> None:  # noqa: B027
+        """Connects to the device, through the handler, and pairs with it, which may need the user, e.g. to confirm
+        a pairing code. Does nothing if paired already. with_paired_device calls it for the methods that need it."""
 
     def get_device_info_for_enumeration(self) -> 'DeviceInfo':
         # retrieve DeviceInfo without triggering pairing (same behaviour as without a handler)
@@ -511,3 +548,11 @@ class OperationCancelled(UserFacingException):
     """Emitted when an operation is cancelled by user on a HW device
     """
     pass
+
+
+class DeviceNotPaired(UserFacingException):
+    """The client isn't paired with its device, and with_paired_device didn't, or couldn't, pair it."""
+
+
+class DeviceNotInitialized(UserFacingException):
+    """The device has no wallet yet: it has to be set up before it can be used."""
