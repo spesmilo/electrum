@@ -100,10 +100,11 @@ class KeepKeyPlugin(HW_PluginBase):
     @runs_in_hwd_thread
     def webusb_transport(self, device: 'Device'):
         # from the generic usb enumeration: construct the transport from the libusb device of that
-        # enumeration, as libusb cannot open a device by its path
-        from .keepkeylib.keepkeylib.transport_webusb import WebUsbTransport
+        # enumeration, as libusb cannot open a device by its path. It opens the device only while
+        # talking to it.
+        from .transport import KeepKeyWebUsbTransport
         usb_device = self.device_manager().get_usb_device(device)
-        return WebUsbTransport(usb_device) if usb_device else None
+        return KeepKeyWebUsbTransport(usb_device) if usb_device else None
 
     @runs_in_hwd_thread
     def _try_webusb(self, device):
