@@ -1,7 +1,7 @@
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from struct import pack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import electrum_ecc as ecc
 
@@ -10,8 +10,8 @@ from electrum.util import UserCancelled, UserFacingException
 from electrum.keystore import bip39_normalize_passphrase
 from electrum.bip32 import BIP32Node, convert_bip32_strpath_to_intpath as parse_path
 from electrum.logging import Logger
-from electrum.plugin import runs_in_hwd_thread
-from electrum.hw_wallet.plugin import OutdatedHwFirmwareException, HardwareClientBase
+from electrum.plugin import runs_in_hwd_thread, HardwareClientFeature, DeviceTransport
+from electrum.hw_wallet.plugin import OutdatedHwFirmwareException, HardwareClientBase, with_paired_device
 
 from trezorlib.client import TrezorClient, PassphraseSetting, AppManifest, get_client
 from trezorlib.exceptions import TrezorFailure, Cancelled, OutdatedFirmwareError
@@ -54,7 +54,13 @@ MESSAGES = {
 CANCEL_SUPPORTED = frozenset({models.T1B1, models.T2T1, models.T2B1, models.T3T1, models.T3B1})
 
 class TrezorClientBase(HardwareClientBase, Logger):
-    def __init__(self, device: 'Device', transport, plugin):
+    """Doesn't connect when it is created: pair() connects, through the handler, when the device is
+    first used, and pairs it over THP. Until then it has no trezorlib client."""
+    # Connecting needs no interaction with the device, pairing a THP device does: the user enters the code it
+    # shows. So get_soft_device_id connects without pairing, and a THP device tells its id only once paired.
+    feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+
+    def __init__(self, device: 'Device', plugin):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
         Logger.__init__(self)
 
@@ -64,20 +70,13 @@ class TrezorClientBase(HardwareClientBase, Logger):
         self._session = None
         self.device_name = plugin.device_name
 
-        self.transport = transport
         self.app = AppManifest(
             app_name="Electrum",
             credentials=(),
             button_callback=self.button_request,
             pin_callback=self.get_pin,
         )
-        self._client = None
-        # Makes sure the client is connected (on THP, a channel has been established)
-        model = self.client.model
-        if model.is_unknown:
-            self.logger.warning("Unknown Trezor model: %s", model)
-
-        # Pairing cannot be done during device enumeration, since UI handler is unset).
+        self._client: Optional[TrezorClient] = None  # once connected, see connect()
 
         self.msg = None
         self.creating_wallet = False
@@ -86,37 +85,73 @@ class TrezorClientBase(HardwareClientBase, Logger):
 
         self.used()
 
-    def is_paired(self) -> bool:
-        return self.client.pairing.is_paired()
+    def client_impl(self) -> Optional[TrezorClient]:
+        # Over THP, the trezorlib client of a connected device can only be talked to once paired, see pair().
+        # Over protocol v1 there is no pairing: connected is paired.
+        client = self._client
+        return client if client is not None and client.pairing.is_paired() else None
 
-    def pair_if_needed(self) -> None:
+    def is_paired(self) -> bool:
+        return self.client_impl() is not None
+
+    @runs_in_hwd_thread
+    def connect(self) -> None:
+        """Connects to the device, through the handler, without pairing it: over THP that opens a channel. That
+        needs no interaction with the device."""
+        if self._client is not None:
+            return
+        handler = self.get_handler()
+        if handler is None:
+            self.logger.error('cannot connect to the device without a handler')
+            return
+        self.logger.info(f"connecting to device at {self.device.path}")
+        usb_device = None  # trezorlib finds the bridge's, the emulator's and bluetooth devices by their path
+        if self.device.transport == DeviceTransport.USB_VENDOR:
+            # from the generic usb enumeration. libusb cannot open a device by its path: the handler gives the
+            # libusb device (on desktop the one of the device manager's last scan), for trezorlib's transport
+            usb_device = handler.open_usb_device(self.device, self.device_manager())
+            if usb_device is None:
+                raise UserFacingException(_('Could not open the {}.').format(self.device_name))
+        transport = self.plugin.create_transport(self.device, usb_device)
+        client = get_client(self.app, transport)
+        model = client.model
+        if model.is_unknown:
+            self.logger.warning("Unknown Trezor model: %s", model)
+        self._client, self.transport_handle = client, usb_device
+        self.logger.info(f"connected to device at {self.device.path}")
+
+    @runs_in_hwd_thread
+    def pair(self) -> None:
+        # Connect, then pair a THP device: the user enters the code that it shows.
         if self.is_paired():
             return
+        self.connect()
+        if self._client is None or self.is_paired():  # no handler to connect through, or protocol v1
+            return
+        # in a flow, which shows the button requests of the device and turns its errors into ours, unless the
+        # caller has one, like the wizard's pairing page
+        with nullcontext() if self.in_flow else self.run_flow():
+            pairing = self._client.pairing
+            with self._client:
+                try:
+                    method = CodeEntry(pairing)
+                    code = self.get_handler().get_word(_("Enter 6-digit pairing code:"))
+                    method.send_code(code)
 
-        assert self.get_handler() is not None, "No UI handler for pairing"
-
-        pairing = self.client.pairing
-        with self.client:
-            try:
-                method = CodeEntry(pairing)
-                code = self.get_handler().get_word(_("Enter 6-digit pairing code:"))
-                method.send_code(code)
-
-                assert pairing.state is ControllerLifecycle.PAIRING_COMPLETED
-                pairing.finish()
-            except Exception:
-                # Drop THP client (a new channel will be created later)
-                self._client = None
-                raise
+                    assert pairing.state is ControllerLifecycle.PAIRING_COMPLETED
+                    pairing.finish()
+                except Exception:
+                    # Drop THP client (a new channel will be created later)
+                    self._client = self.transport_handle = None
+                    raise
 
     @property
     def session(self):
         if self._session is None:
             assert self.get_handler() is not None, "No UI handler for session"
-            self.pair_if_needed()
-            self.client.ensure_unlocked()  # unlock device so features are populated and we know about passphrase
+            self.client_impl().ensure_unlocked()  # unlock device so features are populated and we know about passphrase
 
-            features = self.client.features
+            features = self.client_impl().features
             if not features.passphrase_protection:
                 passphrase = PassphraseSetting.STANDARD_WALLET  # (empty passphrase)
             elif features.passphrase_always_on_device:
@@ -125,7 +160,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
             else:
                 passphrase = self.get_passphrase(Capability.PassphraseEntry in features.capabilities)
 
-            self._session = self.client.get_session(passphrase=passphrase)
+            self._session = self.client_impl().get_session(passphrase=passphrase)
             self.logger.info(f"Opened {self._session} ({features.passphrase_protection=}, on_device={passphrase is PassphraseSetting.ON_DEVICE})")
 
         return self._session
@@ -169,30 +204,33 @@ class TrezorClientBase(HardwareClientBase, Logger):
         return True
 
     @property
-    def client(self) -> TrezorClient:
-        if self._client is None:
-            # Connect to the device, without pairing (on THP)
-            self._client = get_client(self.app, self.transport)
-        return self._client
-
-    @property
     def features(self):
         assert self.is_paired(), "No features"
-        return self.client.features
+        return self.client_impl().features
 
-    def label(self):
+    def label(self, *, avoid_pairing: bool = False):
         if not self.is_paired():
-            return None
+            if avoid_pairing or self.get_handler() is None:
+                # Not without the handler: this happens when listing the devices, which must not connect.
+                return super().label()
+            self.connect()
+            if not self.is_paired():  # a THP device: pairing it takes the user
+                return super().label()
         return self.features.label
 
-    def get_soft_device_id(self):
+    def get_soft_device_id(self, *, avoid_pairing: bool = False):
         if not self.is_paired():
-            return None
+            if avoid_pairing or self.get_handler() is None:
+                # Not without the handler: this happens when listing the devices, which must not connect.
+                return None
+            self.connect()
+            if not self.is_paired():  # a THP device: pairing it takes the user
+                return None
         return self.features.device_id
 
     def is_initialized(self) -> bool | None:
         if not self.is_paired():
-            return None  # Pairing will be done later
+            return None  # can't tell before pairing (connecting, over protocol v1), which listing doesn't do
 
         return bool(self.features.initialized)
 
@@ -202,12 +240,19 @@ class TrezorClientBase(HardwareClientBase, Logger):
         return not self.features.bootloader_mode
 
     @runs_in_hwd_thread
+    @with_paired_device
+    def get_features(self):
+        return self.features
+
+    @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
         if self.in_flow:
             return True
+        if not self.is_paired():
+            return True  # nothing to test before pairing, and testing must not pair
 
         try:
-            self.client.ping(message="")
+            self.client_impl().ping(message="")
         except Exception as e:
             self.logger.exception("No connection: %s", e)
             return False
@@ -222,7 +267,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
     @runs_in_hwd_thread
     def timeout(self, cutoff):
         '''Time out the client if the last operation was before cutoff.'''
-        if self.last_operation < cutoff:
+        if self.is_paired() and self.last_operation < cutoff:
             self.logger.info("timed out")
             self.clear_session()
 
@@ -230,6 +275,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         return pack('>I', x)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def get_xpub(self, bip32_path, xtype, creating=False):
         address_n = parse_path(bip32_path)
         with self.run_flow(creating_wallet=creating):
@@ -242,6 +288,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
                          child_number=self.i4b(node.child_num)).to_xpub()
 
     @runs_in_hwd_thread
+    @with_paired_device
     def toggle_passphrase(self):
         if self.features.passphrase_protection:
             msg = _("Confirm on your {} device to disable passphrases")
@@ -252,16 +299,19 @@ class TrezorClientBase(HardwareClientBase, Logger):
             trezorlib.device.apply_settings(self.session, use_passphrase=enabled)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def change_label(self, label):
         with self.run_flow(_("Confirm the new label on your {} device")):
             trezorlib.device.apply_settings(self.session, label=label)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def change_homescreen(self, homescreen):
         with self.run_flow(_("Confirm on your {} device to change your home screen")):
             trezorlib.device.apply_settings(self.session, homescreen=homescreen)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def set_pin(self, remove):
         if remove:
             msg = _("Confirm on your {} device to disable PIN protection")
@@ -287,9 +337,11 @@ class TrezorClientBase(HardwareClientBase, Logger):
     @runs_in_hwd_thread
     def close(self):
         '''Called when Our wallet was closed or the device removed.'''
+        if not self.is_paired():
+            return  # no session to end, and a device that isn't paired can't be locked
         try:
-            self.logger.info("locking: %s", self.client)
-            self.client.lock()
+            self.logger.info("locking: %s", self.client_impl())
+            self.client_impl().lock()
             self.logger.info("closing: %s", self._session)
             if self._session is not None:
                 self._session.close()
@@ -297,15 +349,18 @@ class TrezorClientBase(HardwareClientBase, Logger):
             self._session = None
 
     @runs_in_hwd_thread
+    @with_paired_device
     def is_uptodate(self):
-        if self.client.is_outdated():
+        if self.client_impl().is_outdated():
             return False
-        return self.client.version >= self.plugin.minimum_firmware
+        return self.client_impl().version >= self.plugin.minimum_firmware
 
     def get_trezor_model(self):
-        return self.client.model.name
+        return self._client.model.name  # known once connected, also before a THP device is paired
 
     def device_model_name(self):
+        if self._client is None:
+            return self.device_name  # the model is unknown before connecting
         model = self.get_trezor_model()
         if model == '1':
             return "Trezor One"
@@ -320,6 +375,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         return None
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def show_address(self, address_str, script_type, multisig=None):
         coin_name = self.plugin.get_coin_name()
         address_n = parse_path(address_str)
@@ -333,6 +389,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
                 multisig=multisig)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_message(self, address_str, message, *, script_type):
         coin_name = self.plugin.get_coin_name()
         address_n = parse_path(address_str)
@@ -346,9 +403,10 @@ class TrezorClientBase(HardwareClientBase, Logger):
                 no_script_type=True)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def recover_device(self, recovery_type, *args, **kwargs):
         input_callback = self.mnemonic_callback(recovery_type)
-        with self.run_flow(), self.client.get_session(None) as seedless_session:
+        with self.run_flow(), self.client_impl().get_session(None) as seedless_session:
             return trezorlib.device.recover(
                 seedless_session,
                 *args,
@@ -359,35 +417,42 @@ class TrezorClientBase(HardwareClientBase, Logger):
     # ========= Unmodified trezorlib methods =========
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_tx(self, *args, **kwargs):
         with self.run_flow():
             return trezorlib.btc.sign_tx(self.session, *args, **kwargs)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def get_ownership_id(self, *args, **kwargs):
         with self.run_flow():
             return trezorlib.btc.get_ownership_id(self.session, *args, **kwargs)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def get_ownership_proof(self, *args, **kwargs):
         with self.run_flow():
             return trezorlib.btc.get_ownership_proof(self.session, *args, **kwargs)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def reset_device(self, *args, **kwargs):
-        with self.run_flow(), self.client.get_session(None) as seedless_session:
+        with self.run_flow(), self.client_impl().get_session(None) as seedless_session:
             return trezorlib.device.reset(seedless_session, *args, **kwargs)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def wipe_device(self, *args, **kwargs):
-        with self.run_flow(), self.client.get_session(None) as seedless_session:
+        with self.run_flow(), self.client_impl().get_session(None) as seedless_session:
             return trezorlib.device.wipe(seedless_session, *args, **kwargs)
 
     # ========= UI methods ==========
+    # trezorlib calls them during any exchange with the device, also while pairing it over THP: so they use the
+    # connected client, not client_impl()
 
     def button_request(self, br):
         message = self.msg or MESSAGES.get(br.code) or MESSAGES['default']
-        on_cancel = self.client.cancel if self.client.model in CANCEL_SUPPORTED else None
+        on_cancel = self._client.cancel if self._client.model in CANCEL_SUPPORTED else None
         self.get_handler().show_message(message.format(self.device_name), on_cancel)
 
     def get_pin(self, code=None):
@@ -408,10 +473,10 @@ class TrezorClientBase(HardwareClientBase, Logger):
         # https://github.com/trezor/trezor-firmware/issues/1167
         limit = 9
         if self.get_trezor_model() == "1":
-            if (1, 10, 0) <= self.client.version:
+            if (1, 10, 0) <= self._client.version:
                 limit = 50
         else:
-            if (2, 4, 0) <= self.client.version:
+            if (2, 4, 0) <= self._client.version:
                 limit = 50
         if len(pin) > limit:
             handler.show_error(_('The PIN cannot be longer than {} characters.').format(limit))
