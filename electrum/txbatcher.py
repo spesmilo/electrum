@@ -281,9 +281,6 @@ class TxBatch(Logger):
         """Can raise NoDynamicFeeEstimates."""
         if sweep_info.dust_override:
             return False
-        if sweep_info.name == 'offered-htlc':
-            # always swept: htlc-timeout tx must be mined for a forwarded htlc to be failed upstream
-            return False
         witness_size = len(sweep_info.txin.make_witness(71*b'\x00'))
         tx_size_vbytes = 84 + witness_size//4     # assumes no batching, sweep to p2wpkh
         if sweep_info.txout is None:
