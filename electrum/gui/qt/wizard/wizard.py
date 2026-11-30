@@ -145,9 +145,15 @@ class QEAbstractWizard(QDialog, MessageBoxMixin):
     def _hw_handler_delegate(self, *, keystore, client):
         return self._hw_handlers.get(client.plugin.name)
 
-    def _release_hw_clients(self):
+    def _release_hw_clients(self, result: int):
+        # A cancelled wizard leaves no wallet that will use the devices it used: close those no keystore uses.
+        # A wallet that it created takes its device over when its window opens: closing that device here
+        # would only make it reconnect (and a Trezor with THP pair again).
+        cancelled = result != QDialog.DialogCode.Accepted
         for client in list(self._hw_clients):
             client.release_handler_delegate(self._hw_handler_delegate)
+            if cancelled:
+                client.plugin.device_manager().release_client(client)
         self._hw_clients.clear()
 
     @pyqtSlot()
