@@ -274,8 +274,8 @@ class InitSettingsLayout(QVBoxLayout):
         if not client:
             raise Exception(_("The device was disconnected."))
         model = client.get_trezor_model()
-        fw_version = client.client.version
-        capabilities = client.client.features.capabilities
+        fw_version = client.client_impl().version
+        capabilities = client.client_impl().features.capabilities
         have_shamir = Capability.Shamir in capabilities
 
         # label
@@ -527,7 +527,7 @@ class SettingsDialog(WindowModalDialog):
                 if method:
                     getattr(client, method)(*args, **kw_args)
                 try:
-                    features = client.features  # some features are set None after unpairing, so store them first
+                    features = client.get_features()  # some features are set None after unpairing, so store them first
                 finally:  # always clean up
                     if unpair_after:
                         devmgr.unpair_id(device_id)
@@ -970,10 +970,11 @@ class WCTrezorPair(WalletWizardComponent, Logger):
 
         def pair_task(client):
             try:
+                client.connect()  # the model is known once connected
                 with client.run_flow(f"Confirm pairing with {client.device_model_name()}"):
-                    client.pair_if_needed()
+                    client.pair()
 
-                self.wizard_data['trezor_initialized'] = client.features.initialized
+                self.wizard_data['trezor_initialized'] = client.get_features().initialized
                 self.wizard.requestNext.emit()  # triggers Next GUI thread from event loop
             except Exception as e:
                 self.error = str(e)  # TODO: handle user interaction exceptions (e.g. invalid pin) more gracefully
