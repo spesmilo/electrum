@@ -226,10 +226,18 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     def expand_path(n):
         return convert_bip32_strpath_to_intpath(n)
 
-    @runs_in_hwd_thread
     def cancel(self):
-        '''Provided here as in keepkeylib but not trezorlib.'''
-        self.transport.write(self.proto.Cancel())
+        '''Cancels the operation that the device waits on the user for: the Cancel of the message that a button
+        request shows. From the GUI thread, while the operation waits on the hwd thread, for the answer of the
+        device: not through the hwd thread, which would only send the cancel once the operation has ended. The
+        operation then fails with UserCancelled, see callback_Failure.'''
+        transport = self.transport
+        if transport is None or transport.session_depth == 0:  # not talking to the device: nothing to cancel
+            return
+        try:
+            transport.write(self.proto.Cancel())
+        except Exception as e:  # e.g. the operation just ended, and released the device
+            self.logger.info(f"cannot cancel: {e!r}")
 
     def i4b(self, x):
         if x < 0:
