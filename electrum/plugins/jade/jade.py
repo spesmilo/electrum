@@ -1,6 +1,7 @@
 import os
 import base64
 import json
+from contextlib import nullcontext
 from typing import Optional, TYPE_CHECKING
 
 from electrum import bip32, constants
@@ -221,9 +222,14 @@ class Jade_Client(HardwareClientBase):
         # Ensure Jade unlocked - always call hw unit at least once
         # If the hw is already unlocked, this call returns immediately/no-op
         # NOTE: uses provided http/networking which respects any user proxy
-        authenticated = False
-        while not authenticated:
-            authenticated = self._client_impl.auth_user(self._network(), http_request_fn=_http_request)
+        # unlocking a locked Jade waits for the user to enter the PIN on it
+        waits_for_user = (self.get_handler() is not None
+                          and self._client_impl.get_version_info()['JADE_STATE'] not in ('READY', 'TEMP'))
+        prompt = _('Please unlock your {} device').format(self.plugin.device_name)
+        with self.device_prompt(prompt) if waits_for_user else nullcontext():
+            authenticated = False
+            while not authenticated:
+                authenticated = self._client_impl.auth_user(self._network(), http_request_fn=_http_request)
 
     def is_pairable(self):
         return True
@@ -346,9 +352,15 @@ class Jade_KeyStore(Hardware_KeyStore):
     def decrypt_message(self, sequence, message, password):
         raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
+    def _get_unlocked_client(self) -> 'Jade_Client':
+        # before an operation shows its message: unlocking shows a message of its own, and closes it when unlocked
+        client = self.get_client()
+        client.authenticate()
+        return client
+
     @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
-        client = self.get_client()
+        client = self._get_unlocked_client()
         with client.device_prompt(_("Please confirm signing the message with your Jade device...")):
             bip32_path_prefix = self.get_derivation_prefix()
             return client.sign_message(bip32_path_prefix, sequence, message)
@@ -358,7 +370,7 @@ class Jade_KeyStore(Hardware_KeyStore):
         if tx.is_complete():
             return
 
-        client = self.get_client()
+        client = self._get_unlocked_client()
         with client.device_prompt(_("Preparing to sign transaction ...")):
             wallet = self.get_wallet()
             if _is_multisig(wallet):
@@ -380,20 +392,20 @@ class Jade_KeyStore(Hardware_KeyStore):
 
     @runs_in_hwd_thread
     def show_address(self, sequence, txin_type):
-        client = self.get_client()
+        client = self._get_unlocked_client()
         with client.device_prompt(_("Showing address ...")):
             bip32_path_prefix = self.get_derivation_prefix()
             return client.show_address(bip32_path_prefix, sequence, txin_type)
 
     @runs_in_hwd_thread
     def register_multisig(self, name, txin_type, sorted, threshold, signers):
-        client = self.get_client()
+        client = self._get_unlocked_client()
         with client.device_prompt(_("Please confirm the multisig wallet details on your Jade device...")):
             return client.register_multisig(name, txin_type, sorted, threshold, signers)
 
     @runs_in_hwd_thread
     def show_address_multi(self, multisig_name, paths):
-        client = self.get_client()
+        client = self._get_unlocked_client()
         with client.device_prompt(_("Showing address ...")):
             return client.show_address_multi(multisig_name, paths)
 
