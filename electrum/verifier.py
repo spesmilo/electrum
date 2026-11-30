@@ -194,7 +194,6 @@ class SPV(NetworkJobOnDefaultServer):
 
     def remove_spv_proof_for_tx(self, tx_hash):
         self.merkle_roots.pop(tx_hash, None)
-        self.requested_merkle.discard(tx_hash)
 
     def is_up_to_date(self):
         return (not self.requested_merkle
