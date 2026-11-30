@@ -271,31 +271,24 @@ class TrezorPlugin(HW_PluginBase):
 
     @runs_in_hwd_thread
     def create_client(self, device: 'Device'):
-        try:
-            self.logger.info(f"connecting to device at {device.path}")
-            if device.transport == DeviceTransport.USB_VENDOR:
-                # from the generic usb enumeration: construct the transport like trezorlib's webusb
-                # enumeration does, from the libusb device
-                usb_device = self.device_manager().get_usb_device(device)
-                transport = WebUsbTransport(usb_device) if usb_device else None
-            elif device.transport == DeviceTransport.BRIDGE:
-                # looked up in the bridge's current listing, which has the device's session state
-                transport = BridgeTransport.find_by_path(device.path)
-            elif device.transport == DeviceTransport.NET:
-                transport = UdpTransport.find_by_path(device.path)
-            else:
-                transport = trezorlib.transport.get_transport(device.path)
-        except BaseException as e:
-            self.logger.info(f"cannot connect at {device.path} {e}")
-            return None
+        # doesn't connect: the client does that when the device is first used, see its pair()
+        return TrezorClientBase(device, self)
 
-        if not transport:
-            self.logger.info(f"cannot connect at {device.path}")
-            return
-
-        self.logger.info(f"connected to device at {device.path}")
-        # note that this call can still raise!
-        return TrezorClientBase(device, transport, self)
+    @runs_in_hwd_thread
+    def create_transport(self, device: 'Device',
+                         usb_device: Optional['usb1.USBDevice']) -> 'trezorlib.transport.Transport':
+        """The trezorlib transport to talk to the device through. trezorlib opens it while talking.
+        usb_device: for a device from the generic usb enumeration, the libusb device that the handler gave."""
+        if device.transport == DeviceTransport.USB_VENDOR:
+            # constructed from the libusb device, like trezorlib's webusb enumeration does
+            return WebUsbTransport(usb_device)
+        elif device.transport == DeviceTransport.BRIDGE:
+            # looked up in the bridge's current listing, which has the device's session state
+            return BridgeTransport.find_by_path(device.path)
+        elif device.transport == DeviceTransport.NET:
+            return UdpTransport.find_by_path(device.path)
+        else:
+            return trezorlib.transport.get_transport(device.path)
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,
@@ -400,7 +393,7 @@ class TrezorPlugin(HW_PluginBase):
         prev_tx = {bfh(txhash): self.electrum_tx_to_txtype(tx) for txhash, tx in prev_tx.items()}
         client = self.get_client(keystore)
         inputs = self.tx_inputs(tx, for_sig=True, keystore=keystore)
-        outputs = self.tx_outputs(tx, keystore=keystore, firmware_version=client.client.version)
+        outputs = self.tx_outputs(tx, keystore=keystore, firmware_version=client.client_impl().version)
         signatures, _ = client.sign_tx(self.get_coin_name(),
                                        inputs, outputs,
                                        lock_time=tx.locktime,
