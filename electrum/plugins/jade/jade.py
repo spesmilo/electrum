@@ -21,6 +21,7 @@ from electrum.hw_wallet.plugin import OutdatedHwFirmwareException
 if TYPE_CHECKING:
     from electrum.plugin import DeviceInfo
     from electrum.wizard import NewWalletWizard
+    from electrum.hw_wallet.plugin import HardwareHandlerBase
 
 _logger = get_logger(__name__)
 
@@ -40,6 +41,44 @@ try:
     from serial.tools import list_ports
 except ImportError as e:
     _logger.exception('error importing Jade plugin deps')
+else:
+    class _JadeSerialImpl(JadeSerialImpl):
+        """jadepy's serial backend, but the handler opens the port: on Android, it has to ask the user for
+        permission to use the device. While open, the port is the client's transport handle."""
+
+        def __init__(self, client: 'Jade_Client', handler: 'HardwareHandlerBase', timeout: float):
+            JadeSerialImpl.__init__(self, client.device.path, jade.DEFAULT_BAUD_RATE, timeout)
+            self._client = client
+            self._handler = handler
+
+        def connect(self):
+            assert self.ser is None
+            ser = self._handler.open_serial_device(self._client.device, baudrate=self.baud,
+                                                   timeout=self.timeout)
+            try:
+                self._clear_rts_dtr(ser)
+            except BaseException:
+                ser.close()
+                raise
+            self.ser = self._client.transport_handle = ser
+
+        def disconnect(self):
+            assert self.ser is not None
+            ser, self.ser = self.ser, None
+            if self._client.transport_handle is ser:
+                self._client.transport_handle = None
+            try:
+                self._clear_rts_dtr(ser)
+            finally:
+                ser.close()
+
+        @staticmethod
+        def _clear_rts_dtr(ser) -> None:
+            # Ensure RTS and DTR are not set, as this can cause the hw to reboot. On any port, as only usb serial
+            # ports come here. (jadepy >= 1.0.39 does it only for /dev/tty*, to leave out libjade's pty, which
+            # leaves out Windows' COMx and macOS' /dev/cu.* too.)
+            ser.setRTS(False)
+            ser.setDTR(False)
 
 # Ignore -beta and -rc etc labels
 def _versiontuple(v):
@@ -90,7 +129,8 @@ def _http_request(params):
 
 
 class Jade_Client(HardwareClientBase):
-    """Doesn't connect when it is created: pair() connects when the device is first used."""
+    """Doesn't connect when it is created: pair() connects, through the handler, when the device is
+    first used."""
     connects_without_interaction = True
 
     @staticmethod
@@ -126,14 +166,26 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     def pair(self):
-        # Connect: open the serial port (a tcp socket for the simulator), check the firmware version and push
-        # some host entropy into the Jade. That needs no user interaction: the Jade asks for its PIN when
-        # authenticate() unlocks it.
+        # Connect: open the device, check the firmware version and push some host entropy into the Jade. That
+        # needs no interaction with the Jade: it asks for its PIN when authenticate() unlocks it. The serial port
+        # is opened through the handler (on Android, that asks the user for permission); jadepy connects to the
+        # simulator itself.
         if self._client_impl is not None:
             return
-        device_path = self.device.path
+        handler = self.get_handler()
+        is_serial = self.device.transport == DeviceTransport.USB_SERIAL
+        if is_serial and handler is None:
+            _logger.error('cannot open the device without a handler')
+            return
+
+        def create_jade_api(timeout: Optional[int]) -> 'JadeAPI':
+            if is_serial:
+                return JadeAPI(jade.JadeInterface(
+                    _JadeSerialImpl(self, handler, timeout or jade.DEFAULT_SERIAL_TIMEOUT)))
+            return JadeAPI.create_serial(self.device.path, timeout=timeout)
+
         # Connect with a small timeout to test connection
-        jade_api = JadeAPI.create_serial(device_path, timeout=1)
+        jade_api = create_jade_api(timeout=1)
         jade_api.connect()
         try:
             verinfo = jade_api.get_version_info()
@@ -151,7 +203,7 @@ class Jade_Client(HardwareClientBase):
             raise OutdatedHwFirmwareException(msg)
 
         # Reconnect with the default timeout for all subsequent calls
-        jade_api = JadeAPI.create_serial(device_path)
+        jade_api = create_jade_api(timeout=None)
         jade_api.connect()
         try:
             # Push some host entropy into jade
@@ -180,7 +232,7 @@ class Jade_Client(HardwareClientBase):
     def close(self):
         jade_api, self._client_impl = self._client_impl, None
         if jade_api is not None:
-            jade_api.disconnect()
+            jade_api.disconnect()  # closes the transport handle, see _JadeSerialImpl
 
     @runs_in_hwd_thread
     def is_initialized(self):
