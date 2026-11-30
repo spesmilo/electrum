@@ -54,6 +54,25 @@ if TYPE_CHECKING:
     from electrum.gui.qt.wizard.wallet import QENewWalletWizard
 
 
+class _PromptAnswer(threading.Event):
+    """Set when the user answered a prompt, which a device operation waits for. Once closed, waiting for
+    an answer raises UserCancelled instead, as no one will give it."""
+
+    def __init__(self):
+        threading.Event.__init__(self)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        self.set()
+
+    def wait(self, timeout=None) -> bool:
+        answered = self.closed or threading.Event.wait(self, timeout)
+        if self.closed:
+            raise UserCancelled()
+        return answered
+
+
 # The trickiest thing about this handler was getting windows properly
 # parented on macOS.
 class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
@@ -88,7 +107,10 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.dialog = None
         self._dialog_label = None
         self._dialog_on_cancel = None
-        self.done = threading.Event()
+        self.done = _PromptAnswer()
+
+    def close(self):
+        self.done.close()
 
     def top_level_window(self):
         return self.win.top_level_window()

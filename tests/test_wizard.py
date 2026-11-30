@@ -4,7 +4,7 @@ from unittest import mock
 from electrum import SimpleConfig
 from electrum.interface import ServerAddr
 from electrum.keystore import bip44_derivation, KeyStore, BIP32_KeyStore
-from electrum.hw_wallet import constant_handler_delegate
+from electrum.hw_wallet import HardwareHandlerBase, constant_handler_delegate
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.network import NetworkParameters, ProxySettings
 from electrum.plugin import Plugins, DeviceInfo, Device
@@ -542,7 +542,7 @@ class KeystoreWizardTestCase(WizardTestCase):
         self.assertFalse(wallet.get_keystore().is_watching_only())
         self.assertTrue(isinstance(wallet.get_keystore(), Hardware_KeyStore))
         self.assertIs(wallet, wallet.get_keystore().get_wallet())
-        ks.set_handler_delegate(constant_handler_delegate(object()))  # as a GUI would
+        ks.set_handler_delegate(constant_handler_delegate(HardwareHandlerBase()))  # as a GUI would
 
         my_keyorigininfo = wallet.get_keystore().get_key_origin_info()
         wallet.disable_keystore(ks)
