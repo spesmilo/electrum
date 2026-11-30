@@ -709,6 +709,36 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertIsNone(self.client.closed_on)
         self.assertIs(self.client, self.devmgr.get_bound_client(keystore2))
 
+    def test_release_client_closes_a_device_no_keystore_uses(self):
+        # e.g. the one a cancelled wizard used
+        client2 = self._add_client('dev2')
+        release = self._block_hwd_thread()  # e.g. still busy with an operation on the device
+        t0 = time.monotonic()
+        self.devmgr.release_client(client2)
+        self.assertLess(time.monotonic() - t0, 1)
+        self.assertIsNone(self.devmgr._client_by_id('dev2'))  # forgotten right away
+        self.assertIsNone(client2.closed_on)
+        release.set()
+        self._drain_hwd_thread()
+        self.assertTrue(client2.closed_on.startswith('hwd_comms_thread'))
+        self.assertIs(self.client, self.devmgr._client_by_id('dev1'))
+        self.assertIsNone(self.client.closed_on)
+
+    def test_release_client_keeps_a_device_a_keystore_uses(self):
+        # e.g. a wizard that used the device of an open wallet
+        self.devmgr.release_client(self.client)
+        self._drain_hwd_thread()
+        self.assertIsNone(self.client.closed_on)
+        self.assertIs(self.client, self.devmgr.get_bound_client(self.keystore))
+        self.assertEqual('dev1', self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+
+    def test_release_client_of_an_unknown_client(self):
+        # e.g. forgotten already, because the device was unplugged
+        client2 = run_in_hwd_thread(lambda: FakeClient(self.plugin, 'dev2'))
+        self.devmgr.release_client(client2)
+        self._drain_hwd_thread()
+        self.assertIsNone(client2.closed_on)
+
     def test_release_of_an_unbound_keystore_keeps_a_device_that_is_still_used(self):
         keystore2 = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_A)  # e.g. its wallet did not pair yet
         self.devmgr.release_keystore(keystore2)

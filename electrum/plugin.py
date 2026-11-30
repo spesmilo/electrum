@@ -1360,6 +1360,16 @@ class DeviceMgr(ThreadJob):
         if id_ is not None and not still_used:
             self._close_client(id_, wait=wait)
 
+    def release_client(self, client: 'HardwareClientBase') -> None:
+        """A user without a keystore, e.g. a wizard, is done with client: unpairs its device, unless a keystore
+        uses it. The hwd thread closes it, without waiting for it, as it may still be busy with the device."""
+        with self.lock:
+            id_ = self._clients.get(client)
+            if id_ is None or id_ in self._keystore_to_id.values():
+                return  # forgotten already, or a keystore uses the device
+            self._forget_client(id_)
+        _hwd_comms_executor.submit(self._try_close_client, client)
+
     def unpair_id(self, id_):
         self._close_client(id_)
 
