@@ -13,7 +13,7 @@ from electrum import plugin as plugin_module
 from electrum.crypto import sha256
 from electrum.plugin import (Plugins, IncorrectPluginHash, PluginMetadata, DeviceMgr, _hwd_comms_executor,
                              runs_in_hwd_thread, run_in_hwd_thread, DeviceUnpairableError, CannotAutoSelectDevice)
-from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, constant_handler_delegate
+from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase, constant_handler_delegate
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.zip_importer import MemoryZipImporter
 from electrum.simple_config import SimpleConfig
@@ -167,7 +167,7 @@ ROOT_A, XPUB_A = 'aaaaaaaa', 'xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8Nqt
 ROOT_B, XPUB_B = 'bbbbbbbb', 'xpub661MyMwAqRbcFW31YEwpkMuc5THy2PSt5bDMsktWQcFF8syAmRUapSCGu8ED9W6oDMSgv6Zz8idoc4a6mr8BDzTJY47LJhkJ8UB7WEGuduB'
 
 
-class FakeHandler:
+class FakeHandler(HardwareHandlerBase):
     def __init__(self):
         self.statuses = []
 
@@ -180,6 +180,7 @@ class FakePlugin:
     device_name = 'Fake'
     libraries_available = True
     close_keystore = HW_PluginBase.close_keystore
+    _close_handler = staticmethod(HW_PluginBase._close_handler)
 
     def __init__(self, devmgr: DeviceMgr):
         self._devmgr = devmgr
