@@ -1,9 +1,6 @@
 #
 # BitBox02 Electrum plugin code.
 #
-from functools import wraps, partial
-
-import hid
 from typing import TYPE_CHECKING, Dict, Tuple, Optional, List, Any, Callable
 
 import electrum_ecc as ecc
@@ -22,7 +19,7 @@ from electrum.bitcoin import OnchainOutputType
 
 import electrum.bitcoin as bitcoin
 
-from electrum.hw_wallet import HW_PluginBase, HardwareClientBase
+from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, with_paired_device, DeviceNotInitialized
 
 if TYPE_CHECKING:
     from electrum.wizard import NewWalletWizard
@@ -43,37 +40,10 @@ except ImportError as e:
     requirements_ok = False
 
 
-def with_paired_device(func=None, do_pair: bool = True):
-    """decorator for Client methods, check connection/pairing preconditions for communicating with device,
-       optionally triggering pairing steps."""
-    if func is None:
-        return partial(with_paired_device, do_pair=do_pair)
-
-    @wraps(func)
-    def wrapper(self, *args, **kwargs):
-        if self.bitbox02_device is None:
-            if do_pair:
-                _logger.info(f'{func.__qualname__}: pairing device')
-                self.pairing_dialog()
-            if self.bitbox02_device is None:
-                _logger.error(f'{func.__qualname__}: error: device not paired')
-                raise BitBox02NotPaired(_("The BitBox02 is not paired. Please reconnect it and try again."))
-        return func(self, *args, **kwargs)
-    return wrapper
-
-
-class BitBox02NotInitialized(UserFacingException):
-    pass
-
-
-class BitBox02NotPaired(UserFacingException):
-    pass
-
-
 class BitBox02Client(HardwareClientBase):
     def __init__(self, device: 'Device', config: SimpleConfig, *, plugin: HW_PluginBase):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
-        self.bitbox02_device = None  # type: Optional[bitbox02.BitBox02]
+        self._client_impl = None  # type: Optional[bitbox02.BitBox02]
         self.config = config
         if self.config.get("bitbox02") is None:
             bitbox02_config: dict = {
@@ -92,7 +62,6 @@ class BitBox02Client(HardwareClientBase):
             'serial_number': '',
             'product_string': device.product_name,
         }
-        self.hid_device: hid.device = None
 
     def device_model_name(self) -> Optional[str]:
         return 'BitBox02'
@@ -100,22 +69,25 @@ class BitBox02Client(HardwareClientBase):
     def is_initialized(self) -> bool:
         return True
 
+    def client_impl(self) -> Optional['bitbox02.BitBox02']:
+        return self._client_impl
+
     def is_paired(self):
-        return bool(self.bitbox02_device)
+        return self._client_impl is not None
 
     @runs_in_hwd_thread
     def close(self):
         try:
-            if self.bitbox02_device is not None:
-                self.bitbox02_device.close()  # closes the hid device it is paired over
-            elif self.hid_device is not None:
-                self.hid_device.close()  # opened for a pairing that did not complete
+            if self._client_impl is not None:
+                self._client_impl.close()  # closes the hid device it is paired over
+            elif self.transport_handle is not None:
+                self.transport_handle.close()  # opened for a pairing that did not complete
         except Exception:
             pass
 
     def abort(self):
-        if self.hid_device:
-            self.hid_device.close()
+        if self.transport_handle:
+            self.transport_handle.close()
 
     def has_usable_connection_with_device(self) -> bool:
         if self.bitbox_hid_info is None:
@@ -124,27 +96,27 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
-        if (avoid_pairing and not self.bitbox02_device) or self.get_handler() is None:
+        if (avoid_pairing and not self._client_impl) or self.get_handler() is None:
             # Can't do the pairing without the handler. This happens at wallet creation time, when
             # listing the devices.
             return None
-        if self.bitbox02_device is None:
-            self.pairing_dialog()
-        return self.bitbox02_device.root_fingerprint().hex()
+        if self._client_impl is None:
+            self.pair()
+        return self._client_impl.root_fingerprint().hex()
 
     @runs_in_hwd_thread
-    def pairing_dialog(self):
+    def pair(self):
         handler = self.get_handler()
         assert handler
 
         def pairing_step(code: str, device_response: Callable[[], bool]) -> bool:
             msg = "Please compare and confirm the pairing code on your BitBox02:\n\n" + code
-            handler.show_message(msg, on_cancel=lambda: self.hid_device.close())
+            handler.show_message(msg, on_cancel=lambda: self.transport_handle.close())
             try:
                 res = device_response()
             except Exception:
                 # Close the hid device on exception
-                self.hid_device.close()
+                self.transport_handle.close()
                 raise
             finally:
                 handler.finished()
@@ -207,20 +179,20 @@ class BitBox02Client(HardwareClientBase):
             def set_app_static_privkey(self, privkey: bytes) -> None:
                 set_noise_privkey(privkey)
 
-        if self.bitbox02_device is None:
-            self.hid_device = handler.open_hid_device(self.device)
+        if self._client_impl is None:
+            self.transport_handle = handler.open_hid_device(self.device)
             try:
                 # bitbox02 module needs 'serial_number', which is only available after opening connection
-                self.bitbox_hid_info['serial_number'] = self.hid_device.get_serial_number_string()
+                self.bitbox_hid_info['serial_number'] = self.transport_handle.get_serial_number_string()
 
                 handler.show_message(
                     f'Please unlock your {self.bitbox_hid_info["product_string"]} device',
-                    on_cancel=lambda: self.hid_device.close()
+                    on_cancel=lambda: self.transport_handle.close()
                 )
 
                 try:
                     bitbox02_device = bitbox02.BitBox02(
-                        transport=u2fhid.U2FHid(self.hid_device),
+                        transport=u2fhid.U2FHid(self.transport_handle),
                         device_info=self.bitbox_hid_info,
                         noise_config=NoiseConfig(),
                     )
@@ -236,16 +208,16 @@ class BitBox02Client(HardwareClientBase):
                     handler.finished()
             except BaseException:
                 # the pairing did not complete: don't keep the device open
-                self.hid_device.close()
+                self.transport_handle.close()
                 raise
-            self.bitbox02_device = bitbox02_device
+            self._client_impl = bitbox02_device
 
         self.fail_if_not_initialized()
 
     def fail_if_not_initialized(self) -> None:
-        assert self.bitbox02_device
-        if not self.bitbox02_device.device_info()["initialized"]:
-            raise BitBox02NotInitialized(
+        assert self._client_impl
+        if not self._client_impl.device_info()["initialized"]:
+            raise DeviceNotInitialized(
                 "Please initialize the BitBox02 using the BitBox app first before using the BitBox02 in electrum"
             )
 
@@ -259,7 +231,7 @@ class BitBox02Client(HardwareClientBase):
     def get_password_for_storage_encryption(self) -> str:
         derivation = get_derivation_used_for_hw_device_encryption()
         derivation_list = bip32.convert_bip32_strpath_to_intpath(derivation)
-        xpub = self.bitbox02_device.electrum_encryption_key(derivation_list)
+        xpub = self._client_impl.electrum_encryption_key(derivation_list)
         node = bip32.BIP32Node.from_xkey(xpub, net=constants.BitcoinMainnet()).subkey_at_public_derivation(())
         return node.eckey.get_public_key_bytes(compressed=True).hex()
 
@@ -295,28 +267,28 @@ class BitBox02Client(HardwareClientBase):
         else:
             raise Exception("invalid xtype:{}".format(xtype))
 
-        return self.bitbox02_device.btc_xpub(keypath=xpub_keypath, xpub_type=out_type, coin=coin_network,
-                                             display=display)
+        return self._client_impl.btc_xpub(keypath=xpub_keypath, xpub_type=out_type, coin=coin_network,
+                                          display=display)
 
     @runs_in_hwd_thread
     def label(self, *, avoid_pairing: bool = False) -> str:
-        if (avoid_pairing and not self.bitbox02_device) or self.get_handler() is None:
+        if (avoid_pairing and not self._client_impl) or self.get_handler() is None:
             # Can't do the pairing without the handler. This happens at wallet creation time, when
             # listing the devices.
             return super().label()
-        if self.bitbox02_device is None:
-            self.pairing_dialog()
+        if self._client_impl is None:
+            self.pair()
         # We add the fingerprint to the label, as if there are two devices with the same label, the
         # device manager can mistake one for another and fail.
         return "%s (%s)" % (
-            self.bitbox02_device.device_info()["name"],
-            self.bitbox02_device.root_fingerprint().hex(),
+            self._client_impl.device_info()["name"],
+            self._client_impl.root_fingerprint().hex(),
         )
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
     def request_root_fingerprint_from_device(self) -> str:
-        return self.bitbox02_device.root_fingerprint().hex()
+        return self._client_impl.root_fingerprint().hex()
 
     def is_pairable(self) -> bool:
         if self.bitbox_hid_info is None:
@@ -352,13 +324,13 @@ class BitBox02Client(HardwareClientBase):
             )
         )
 
-        is_registered = self.bitbox02_device.btc_is_script_config_registered(
+        is_registered = self._client_impl.btc_is_script_config_registered(
             coin, multisig_config, account_keypath
         )
         if not is_registered:
             name = self.get_handler().name_multisig_account()
             try:
-                self.bitbox02_device.btc_register_script_config(
+                self._client_impl.btc_register_script_config(
                     coin=coin,
                     script_config=multisig_config,
                     keypath=account_keypath,
@@ -400,7 +372,7 @@ class BitBox02Client(HardwareClientBase):
                 )
             )
 
-        return self.bitbox02_device.btc_address(
+        return self._client_impl.btc_address(
             keypath=address_keypath,
             coin=coin_network,
             script_config=script_config,
@@ -544,7 +516,7 @@ class BitBox02Client(HardwareClientBase):
         if self.config.BTC_AMOUNTS_DECIMAL_POINT == 0:
             format_unit = bitbox02.btc.BTCSignInitRequest.FormatUnit.SAT
 
-        sigs = self.bitbox02_device.btc_sign(
+        sigs = self._client_impl.btc_sign(
             coin,
             [bitbox02.btc.BTCScriptConfigWithKeypath(
                 script_config=tx_script_type,
@@ -574,7 +546,7 @@ class BitBox02Client(HardwareClientBase):
         except KeyError:
             raise UserFacingException(_('The BitBox02 does not support signing messages for this address type: {}').format(script_type))
 
-        _a, _b, signature = self.bitbox02_device.btc_sign_msg(
+        _a, _b, signature = self._client_impl.btc_sign_msg(
             self._get_coin(),
             bitbox02.btc.BTCScriptConfigWithKeypath(
                 script_config=bitbox02.btc.BTCScriptConfig(
