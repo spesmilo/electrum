@@ -1729,7 +1729,6 @@ class Peer(Logger, EventListener):
         chan.peer_state = PeerState.REESTABLISHING
         util.trigger_callback('channel', self.lnworker.wallet, chan)
         # ctns
-        oldest_unrevoked_local_ctn = chan.get_oldest_unrevoked_ctn(LOCAL)
         next_local_ctn = chan.get_next_ctn(LOCAL)
         oldest_unrevoked_remote_ctn = chan.get_oldest_unrevoked_ctn(REMOTE)
         # BOLT-02: "A node [...] upon disconnection [...] MUST reverse any uncommitted updates sent by the other side"
@@ -1762,15 +1761,6 @@ class Peer(Logger, EventListener):
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replayed {len(replayed_msgs)} unacked messages. '
                              f'{[decode_msg(raw_upd_msg)[0] for raw_upd_msg in replayed_msgs]}')
 
-        def resend_revoke_and_ack():
-            last_secret, last_point = chan.get_secret_and_point(LOCAL, oldest_unrevoked_local_ctn - 1)
-            next_secret, next_point = chan.get_secret_and_point(LOCAL, oldest_unrevoked_local_ctn + 1)
-            self.send_message(
-                "revoke_and_ack",
-                channel_id=chan.channel_id,
-                per_commitment_secret=last_secret,
-                next_per_commitment_point=next_point)
-
         # We need to preserve relative order of last revack and commitsig.
         # note: it is not possible to recover and reestablish a channel if we are out-of-sync by
         # more than one ctns, i.e. we will only ever retransmit up to one commitment_signed message.
@@ -1779,11 +1769,11 @@ class Peer(Logger, EventListener):
         was_revoke_last = chan.hm.was_revoke_last()
         if we_must_resend_revoke_and_ack and not was_revoke_last:
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replaying a revoke_and_ack first.')
-            resend_revoke_and_ack()
+            self._send_last_revoke_and_ack(chan)
         replay_updates_and_commitsig()
         if we_must_resend_revoke_and_ack and was_revoke_last:
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replaying a revoke_and_ack last.')
-            resend_revoke_and_ack()
+            self._send_last_revoke_and_ack(chan)
 
         chan.peer_state = PeerState.GOOD
         self._chan_reest_finished[chan.channel_id].set()
@@ -2054,14 +2044,21 @@ class Peer(Logger, EventListener):
 
     def send_revoke_and_ack(self, chan: Channel) -> None:
         assert chan.can_progress_ctx(), chan.get_state()
-        self.logger.info(f'send_revoke_and_ack. chan {chan.short_channel_id}. ctn: {chan.get_oldest_unrevoked_ctn(LOCAL)}')
-        rev = chan.revoke_current_commitment()
-        self.lnworker.save_channel(chan)
-        self.send_message("revoke_and_ack",
-            channel_id=chan.channel_id,
-            per_commitment_secret=rev.per_commitment_secret,
-            next_per_commitment_point=rev.next_per_commitment_point)
+        chan.revoke_current_commitment()
+        self._send_last_revoke_and_ack(chan)
         self.maybe_send_commitment(chan)
+
+    def _send_last_revoke_and_ack(self, chan: Channel) -> None:
+        ctn = chan.get_oldest_unrevoked_ctn(LOCAL)
+        self.logger.info(f'sending revoke_and_ack: {chan.short_channel_id=}, {ctn=}')
+        last_secret, _ = chan.get_secret_and_point(LOCAL, ctn - 1)
+        _, next_point = chan.get_secret_and_point(LOCAL, ctn + 1)
+        self.lnworker.save_channel(chan)
+        self.send_message(
+            "revoke_and_ack",
+            channel_id=chan.channel_id,
+            per_commitment_secret=last_secret,
+            next_per_commitment_point=next_point)
 
     def on_commitment_signed(self, chan: Channel, payload) -> None:
         self.logger.info(f'on_commitment_signed. chan {chan.short_channel_id}. ctn: {chan.get_next_ctn(LOCAL)}.')

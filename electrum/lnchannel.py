@@ -1480,7 +1480,7 @@ class Channel(AbstractChannel):
             # new_ctn is now our oldest unrevoked ctn
             self.config[LOCAL].current_per_commitment_point = cur_point
             self.config[LOCAL].next_per_commitment_point = next_point
-        return RevokeAndAck(last_secret, next_point)
+        return RevokeAndAck(last_secret, next_point)  # only used in unittests
 
     def receive_revocation(self, revocation: RevokeAndAck):
         self.logger.info("receive_revocation")
