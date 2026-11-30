@@ -15,7 +15,7 @@ from electrum.logging import get_logger
 from electrum.plugin import runs_in_hwd_thread, Device, DeviceTransport
 from electrum.network import Network
 
-from electrum.hw_wallet import HW_PluginBase, HardwareClientBase
+from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, with_paired_device, DeviceNotInitialized
 from electrum.hw_wallet.plugin import OutdatedHwFirmwareException
 
 if TYPE_CHECKING:
@@ -88,7 +88,10 @@ def _http_request(params):
     json_response = Network.send_http_on_proxy(method, url, json=json_payload)
     return {'body': json.loads(json_response)}
 
+
 class Jade_Client(HardwareClientBase):
+    """Doesn't connect when it is created: pair() connects when the device is first used."""
+    connects_without_interaction = True
 
     @staticmethod
     def _network() -> str:
@@ -110,50 +113,102 @@ class Jade_Client(HardwareClientBase):
 
     def __init__(self, device: 'Device', plugin: HW_PluginBase):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
+        # not connected yet: pair() connects when the device is first used
+        self._client_impl = None  # type: Optional[JadeAPI]
+        self.fwversion = None
+        self.efusemac = None
 
-        device_path = device.path
-        # Connect with a small timeout to test connection
-        self.jade = JadeAPI.create_serial(device_path, timeout=1)
-        self.jade.connect()
+    def client_impl(self) -> Optional['JadeAPI']:
+        return self._client_impl
 
-        verinfo = self.jade.get_version_info()
-        self.fwversion = _versiontuple(verinfo['JADE_VERSION'])
-        self.efusemac = verinfo['EFUSEMAC']
-        self.jade.disconnect()
-
-        # Reconnect with the default timeout for all subsequent calls
-        self.jade = JadeAPI.create_serial(device_path)
-        self.jade.connect()
-
-        # Push some host entropy into jade
-        self.jade.add_entropy(crandom.get_rand_bytes(32))
+    def is_paired(self) -> bool:
+        return self._client_impl is not None
 
     @runs_in_hwd_thread
+    def pair(self):
+        # Connect: open the serial port (a tcp socket for the simulator), check the firmware version and push
+        # some host entropy into the Jade. That needs no user interaction: the Jade asks for its PIN when
+        # authenticate() unlocks it.
+        if self._client_impl is not None:
+            return
+        device_path = self.device.path
+        # Connect with a small timeout to test connection
+        jade_api = JadeAPI.create_serial(device_path, timeout=1)
+        jade_api.connect()
+        try:
+            verinfo = jade_api.get_version_info()
+        finally:
+            jade_api.disconnect()
+        fwversion = _versiontuple(verinfo['JADE_VERSION'])
+        efusemac = verinfo['EFUSEMAC']
+
+        # Check minimum supported firmware version
+        if self.plugin.MIN_SUPPORTED_FW_VERSION > fwversion:
+            msg = (_('Outdated {} firmware for device labelled {}. Please '
+                     'update using a Blockstream Green companion app')
+                   .format(self.plugin.device_name, efusemac[-6:]))
+            self.plugin.logger.info(msg)
+            raise OutdatedHwFirmwareException(msg)
+
+        # Reconnect with the default timeout for all subsequent calls
+        jade_api = JadeAPI.create_serial(device_path)
+        jade_api.connect()
+        try:
+            # Push some host entropy into jade
+            jade_api.add_entropy(crandom.get_rand_bytes(32))
+        except BaseException:
+            jade_api.disconnect()
+            raise
+        self.fwversion = fwversion
+        self.efusemac = efusemac
+        self._client_impl = jade_api
+
+    @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def authenticate(self):
         # Ensure Jade unlocked - always call hw unit at least once
         # If the hw is already unlocked, this call returns immediately/no-op
         # NOTE: uses provided http/networking which respects any user proxy
         authenticated = False
         while not authenticated:
-            authenticated = self.jade.auth_user(self._network(), http_request_fn=_http_request)
+            authenticated = self._client_impl.auth_user(self._network(), http_request_fn=_http_request)
 
     def is_pairable(self):
         return True
 
     @runs_in_hwd_thread
     def close(self):
-        self.jade.disconnect()
-        self.jade = None
+        jade_api, self._client_impl = self._client_impl, None
+        if jade_api is not None:
+            jade_api.disconnect()
 
     @runs_in_hwd_thread
     def is_initialized(self):
-        verinfo = self.jade.get_version_info()
+        if not self.is_paired():
+            return True  # can't tell before connecting, which listing the devices must not do
+        verinfo = self._client_impl.get_version_info()
         return verinfo['JADE_STATE'] != 'UNINIT'
 
-    def label(self) -> Optional[str]:
+    def fail_if_not_initialized(self) -> None:
+        # the devices are listed without connecting, so an uninitialized Jade is only noticed once used,
+        # see is_initialized()
+        if not self.is_initialized():
+            raise DeviceNotInitialized(
+                _('This {} is not initialized. Use manufacturer tooling to initialize the device.')
+                .format(self.device_model_name()))
+
+    def label(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                # Not without the handler: this happens when listing the devices, which must not connect.
+                return super().label()
+            self.pair()
         return self.efusemac[-6:]
 
-    def get_soft_device_id(self):
+    def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
+            # Not without the handler: this happens when listing the devices, which must not connect.
+            return None
         return f'Jade {self.label()}'
 
     def device_model_name(self):
@@ -161,28 +216,31 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
-        if self.efusemac is None:
-            return False
+        if not self.is_paired():
+            return True  # nothing to test before connecting, and testing must not connect
 
         try:
-            verinfo = self.jade.get_version_info()
+            verinfo = self._client_impl.get_version_info()
             return verinfo['EFUSEMAC'] == self.efusemac
         except BaseException:
             return False
 
     @runs_in_hwd_thread
+    @with_paired_device
     def get_xpub(self, bip32_path, xtype):
+        self.fail_if_not_initialized()
         self.authenticate()
 
         # Jade only provides traditional xpubs ...
         path = bip32.convert_bip32_strpath_to_intpath(bip32_path)
-        xpub = self.jade.get_xpub(self._network(), path)
+        xpub = self._client_impl.get_xpub(self._network(), path)
 
         # ... so convert to relevant xtype locally
         node = bip32.BIP32Node.from_xkey(xpub)
         return node._replace(xtype=xtype).to_xkey()
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_message(self, bip32_path_prefix, sequence, message):
         self.authenticate()
 
@@ -193,35 +251,39 @@ class Jade_Client(HardwareClientBase):
             message = message.decode('utf-8')
 
         # Signature verification does not work with anti-exfil, so stick with default (rfc6979)
-        sig = self.jade.sign_message(path, message)
+        sig = self._client_impl.sign_message(path, message)
         return base64.b64decode(sig, validate=True)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def sign_psbt(self, psbt_bytes):
         self.authenticate()
 
         # Pass as PSBT to Jade for signing.  As of fw v0.1.47 Jade should handle PSBT natively.
-        return self.jade.sign_psbt(self._network(), psbt_bytes)
+        return self._client_impl.sign_psbt(self._network(), psbt_bytes)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def show_address(self, bip32_path_prefix, sequence, txin_type):
         self.authenticate()
         path = bip32.convert_bip32_strpath_to_intpath(bip32_path_prefix)
         path.extend(sequence)
         script_variant = self._convertAddrType(txin_type, multisig=False)
-        address = self.jade.get_receive_address(self._network(), path, variant=script_variant)
+        address = self._client_impl.get_receive_address(self._network(), path, variant=script_variant)
         return address
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def register_multisig(self, multisig_name, txin_type, sorted, threshold, signers):
         self.authenticate()
         variant = self._convertAddrType(txin_type, multisig=True)
-        return self.jade.register_multisig(self._network(), multisig_name, variant, sorted, threshold, signers)
+        return self._client_impl.register_multisig(self._network(), multisig_name, variant, sorted, threshold, signers)
 
     @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
     def show_address_multi(self, multisig_name, paths):
         self.authenticate()
-        return self.jade.get_receive_address(self._network(), paths, multisig_name=multisig_name)
+        return self._client_impl.get_receive_address(self._network(), paths, multisig_name=multisig_name)
 
 class Jade_KeyStore(Hardware_KeyStore):
     hw_type = 'jade'
@@ -352,7 +414,8 @@ class JadePlugin(HW_PluginBase):
                             usage_page=-1,
                             transport=DeviceTransport.NET)
             client = Jade_Client(device, plugin=self)
-            if client.jade.set_seed(self.SIMULATOR_TEST_SEED):
+            client.pair()
+            if client.client_impl().set_seed(self.SIMULATOR_TEST_SEED):
                 devices.append(device)
             client.close()
         except Exception as e:
@@ -386,21 +449,7 @@ class JadePlugin(HW_PluginBase):
 
     @runs_in_hwd_thread
     def create_client(self, device: 'Device', handler):
-        client = Jade_Client(device, plugin=self)
-
-        # Check minimum supported firmware version
-        if self.MIN_SUPPORTED_FW_VERSION > client.fwversion:
-            msg = (_('Outdated {} firmware for device labelled {}. Please '
-                     'update using a Blockstream Green companion app')
-                   .format(self.device_name, client.label()))
-            self.logger.info(msg)
-
-            if handler:
-                handler.show_error(msg)
-
-            raise OutdatedHwFirmwareException(msg)
-
-        return client
+        return Jade_Client(device, plugin=self)
 
     def show_address(self, wallet, address, keystore=None):
         if keystore is None:
