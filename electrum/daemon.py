@@ -318,6 +318,7 @@ class CommandsServer(Logger):
         if self.socktype == 'unix':
             site = web.UnixSite(self.runner, self.sockpath)
         elif self.socktype == 'tcp':
+            # FIXME limit max number of open file descriptors?
             site = web.TCPSite(self.runner, self.host, self.port)
         else:
             raise Exception(f"unknown socktype '{self.socktype!r}'")
