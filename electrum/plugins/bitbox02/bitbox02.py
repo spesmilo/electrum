@@ -222,7 +222,9 @@ class BitBox02Client(HardwareClientBase):
             )
 
     def coin_network_from_electrum_network(self) -> int:
-        if constants.net.TESTNET:
+        if constants.net is constants.BitcoinRegtest:
+            return bitbox02.btc.RBTC
+        elif constants.net.TESTNET:
             return bitbox02.btc.TBTC
         return bitbox02.btc.BTC
 
@@ -379,9 +381,6 @@ class BitBox02Client(HardwareClientBase):
             display=True,
         )
 
-    def _get_coin(self):
-        return bitbox02.btc.TBTC if constants.net.TESTNET else bitbox02.btc.BTC
-
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
     def sign_transaction(
@@ -393,7 +392,7 @@ class BitBox02Client(HardwareClientBase):
         if tx.is_complete():
             return
 
-        coin = self._get_coin()
+        coin = self.coin_network_from_electrum_network()
         tx_script_type = None
 
         # Build BTCInputType list
@@ -547,7 +546,7 @@ class BitBox02Client(HardwareClientBase):
             raise UserFacingException(_('The BitBox02 does not support signing messages for this address type: {}').format(script_type))
 
         _a, _b, signature = self._client_impl.btc_sign_msg(
-            self._get_coin(),
+            self.coin_network_from_electrum_network(),
             bitbox02.btc.BTCScriptConfigWithKeypath(
                 script_config=bitbox02.btc.BTCScriptConfig(
                     simple_type=simple_type,
@@ -578,14 +577,10 @@ class BitBox02_KeyStore(Hardware_KeyStore):
 
     def decrypt_message(self, pubkey, message, password):
         raise UserFacingException(
-            _('Message encryption, decryption and signing are currently not supported for {}').format(self.device_name)
+            _('Message encryption and decryption are currently not supported for {}').format(self.device_name)
         )
 
     def sign_message(self, sequence, message, password, *, script_type=None):
-        if constants.net.TESTNET:
-            raise UserFacingException(
-                _("The {} only supports message signing on mainnet.").format(self.device_name)
-            )
         if password:
             raise Exception("BitBox02 does not accept a password from the host")
         client = self.get_client()
