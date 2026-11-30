@@ -1621,6 +1621,7 @@ class DeviceMgr(ThreadJob):
         """Returns a list of DeviceInfo objects: one for each connected device accepted by the plugin.
         Already paired devices are also included, as it is okay to reuse them.
         New clients serve keystore, if given; without it, they have no handler.
+        On desktop, devices are connected to when that needs no user interaction, see _connect_on_scan.
         """
         if not plugin.libraries_available:
             message = plugin.get_library_not_available_message()
@@ -1635,6 +1636,7 @@ class DeviceMgr(ThreadJob):
                 client = self.create_client(device, plugin, keystore=keystore)
                 if not client:
                     continue
+                self._connect_on_scan(client)
                 # since we just enumerate devices here, avoid entering pairing flow. avoiding pairing is also
                 # implicitly done when the client has no handler, but a cached client can have one (it serves
                 # a keystore or a wizard), which would trigger pairing on a later enumeration.
@@ -1646,6 +1648,26 @@ class DeviceMgr(ThreadJob):
                 continue
 
         return infos
+
+    def _connect_on_scan(self, client: 'HardwareClientBase') -> None:
+        """On desktop, connects to a listed device if that needs no user interaction, so that the listing has its
+        id, label and state. Not on Android, where opening a usb device asks the user for permission: there, a device
+        is connected to when it is first used. A device that may need the user to pair it (BitBox02) is paired when
+        it is selected for a keystore, see select_device."""
+        if (platform.is_android() or client.is_paired()
+                or HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags):
+            return
+
+        def connect():
+            from .hw_wallet import plugin as hw_wallet_plugin  # not at the top: it imports this module
+            # a client that serves no one yet has no handler: on desktop, opening a device needs none of the GUI
+            handler = client.get_handler() or hw_wallet_plugin.HardwareHandlerBase()
+            try:
+                with client.fixed_handler(handler):
+                    client.connect()
+            except Exception as e:
+                self.logger.info(f"cannot connect to {client.device.id_} to list it: {e!r}")
+        run_in_hwd_thread(connect)
 
     def select_device(self, plugin: 'HW_PluginBase', keystore: 'Hardware_KeyStore',
                       devices: Sequence['Device'] = None,
@@ -1681,16 +1703,21 @@ class DeviceMgr(ThreadJob):
                 if info.soft_device_id == keystore.soft_device_id:
                     self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched")
                     return info
-            # devices are listed without connecting to them, so the ones not connected yet have no id:
-            # connect those that need no user interaction for it, and match their id
+            # the devices not connected to yet were listed without id (on Android, or failing to connect): connect
+            # to those that need no user interaction for it, and, if the user can be asked, pair with those that
+            # may need it (a BitBox02, unless unlocked and paired with this computer before), and match their id
             for info in infos:
                 client = self._client_by_id(info.device.id_)
-                if (info.soft_device_id is not None or client is None or client.is_paired()
-                        or HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags):
+                if info.soft_device_id is not None or client is None or client.is_paired():
+                    continue
+                if (HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags
+                        and not allow_user_interaction):
                     continue
                 client.set_keystore(keystore)  # so that it connects through the keystore's handler
                 try:
                     soft_device_id = client.get_soft_device_id()
+                except UserCancelled:  # e.g. the pairing of a BitBox02
+                    raise
                 except Exception as e:
                     self.logger.info(f"select_device. cannot connect {plugin.device_name} {info.device.id_}: {e!r}")
                     continue

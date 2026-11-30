@@ -341,13 +341,14 @@ class HardwareClientBase(ABC):
         return None
 
     @contextmanager
-    def fixed_handler(self):
+    def fixed_handler(self, handler: Optional['HardwareHandlerBase'] = None):
         """Keeps get_handler() on one handler during a flow: e.g. show_message() and the finished()
-        that closes its dialog must reach the same handler, even if another user takes over the client."""
+        that closes its dialog must reach the same handler, even if another user takes over the client.
+        handler: that one, instead of the current one."""
         if self._fixed_handler is not None:  # nested: the outer flow keeps its handler
             yield
             return
-        self._fixed_handler = self.get_handler()
+        self._fixed_handler = handler or self.get_handler()
         try:
             yield
         finally:
@@ -437,6 +438,13 @@ class HardwareClientBase(ABC):
     def pair(self) -> None:  # noqa: B027
         """Connects to the device, through the handler, and pairs with it, which may need the user, e.g. to confirm
         a pairing code. Does nothing if paired already. with_paired_device calls it for the methods that need it."""
+
+    def connect(self) -> None:
+        """Connects to the device, through the handler, if that needs no user interaction (see
+        CONNECTS_WITHOUT_INTERACTION): enough to tell its id, label and state, unless it still has to be paired.
+        Does nothing if connected already. A client whose pair() needs the user then overrides it."""
+        if HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION in self.feature_flags:
+            self.pair()
 
     def get_device_info_for_enumeration(self) -> 'DeviceInfo':
         # retrieve DeviceInfo without triggering pairing (same behaviour as without a handler)
