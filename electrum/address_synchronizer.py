@@ -38,7 +38,7 @@
 # | verified                | verified before we got the raw tx                           |
 # +-------------------------+-------------------------------------------------------------+
 # | held+unverified         | raw tx received, waiting for its proof                      |
-# | held+unconfirmed        | claim changed to 'unconfirmed': requested again             |
+# | held+unconfirmed        | lost a conflict, or claim changed to 'unconfirmed'          |
 # +-------------------------+-------------------------------------------------------------+
 
 import asyncio
@@ -123,7 +123,7 @@ class AddressSynchronizer(Logger, EventListener):
         self.future_tx = {}  # type: Dict[str, int]  # txid -> wanted (abs) height
         # Txs the server claims are mined but still pending verification:
         self.unverified_tx = defaultdict(int)  # type: Dict[str, int]  # txid -> height. Access with self.lock.
-        # Txs received from the server that it claims are mined, held until verified:
+        # Txs received from the server, held until verified (claimed mined) or until a reorg (lost a conflict):
         self._held_txs = {}  # type: Dict[str, Transaction]  # txid -> tx. Access with self.lock.
         # Txs the server claims are in the mempool:
         self.unconfirmed_tx = defaultdict(int)  # type: Dict[str, int]  # txid -> height. Access with self.lock.
@@ -563,12 +563,15 @@ class AddressSynchronizer(Logger, EventListener):
             # note: tx_height is only set by the unit tests: to inject a tx into the history
             self.add_unverified_or_unconfirmed_tx(txid, tx_height)
         elif txid in self.unverified_tx:
-            # the server claims tx is mined: add it once verified, so that its scripts need not be verified
+            # the server claims tx is mined: only add it once verified,
+            # - so that its scripts need not be verified
+            # - so it cannot kick out conflicting already verified txs while unverified
             self._held_txs[txid] = tx
             return
         self._held_txs.pop(txid, None)
         try:
-            self.add_transaction(tx, allow_unrelated=True)
+            if not self.add_transaction(tx, allow_unrelated=True):
+                self._held_txs[txid] = tx  # lost a conflict: retried in undo_verifications
         except UnverifiedTxSignature as e:
             # We stay connected: if a bug in the script interpreter is the cause, we would disconnect from
             # every server. If the tx gets mined, it is added once verified.
@@ -843,6 +846,9 @@ class AddressSynchronizer(Logger, EventListener):
                         txs.add(tx_hash)
             if txs:
                 self.invalidate_cache()
+                # txs that lost a conflict with them, see receive_tx_callback
+                for tx_hash in [h for h in self._held_txs if h not in self.unverified_tx]:
+                    self._add_held_tx(tx_hash)
 
         for tx_hash in txs:
             util.trigger_callback('adb_removed_verified_tx', self, tx_hash)

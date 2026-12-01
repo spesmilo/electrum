@@ -348,16 +348,20 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         self.adb.add_verified_tx(self.tx.txid(), mined_info(100))
         self.assertFalse(self._has(self.tx))
 
+    def _receive_verified(self, tx: Transaction, hist: Sequence[Tuple[str, int]]) -> None:
+        """We receive tx, mined in HEADER_100, the tip of our chain. hist is the history of ADDR_MINE."""
+        self.adb.network = mock.Mock()
+        self.adb.network.get_local_height.return_value = 100
+        self.adb.network.blockchain.return_value.read_header = lambda height: HEADER_100 if height == 100 else None
+        self.adb.receive_history_callback(ADDR_MINE, hist, {})
+        self.adb.receive_tx_callback(tx)
+        self.adb.add_verified_tx(tx.txid(), TxMinedInfo(_height=100, timestamp=0, txpos=1, header_hash=hash_header(HEADER_100)))
+
     def _receive_verified_payment(self) -> Transaction:
         """We receive a payment, mined in HEADER_100, the tip of our chain."""
         txin = TxInput(prevout=TxOutpoint(txid=bytes([0x11]) * 32, out_idx=0), script_sig=b'', witness=construct_witness([b'sig']))
         tx = make_tx([txin], [(ADDR_MINE, 100_000)])
-        self.adb.network = mock.Mock()
-        self.adb.network.get_local_height.return_value = 100
-        self.adb.network.blockchain.return_value.read_header = lambda height: HEADER_100 if height == 100 else None
-        self.adb.receive_history_callback(ADDR_MINE, [(tx.txid(), 100)], {})
-        self.adb.receive_tx_callback(tx)
-        self.adb.add_verified_tx(tx.txid(), TxMinedInfo(_height=100, timestamp=0, txpos=1, header_hash=hash_header(HEADER_100)))
+        self._receive_verified(tx, [(tx.txid(), 100)])
         return tx
 
     def _assert_tx_not_removable(self, tx: Transaction):
@@ -387,3 +391,18 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         blockchain.read_header.return_value = deserialize_header(bytes([1]) + bytes(79), 100)
         self.assertEqual({txid}, self.adb.undo_verifications(blockchain, above_height=99))
         self.assertEqual({txid: 101}, self.adb.get_unverified_txs())
+
+    async def test_conflicting_tx_is_added_after_reorg(self):
+        # tx is mined. After a reorg, tx2 is in the mempool instead,
+        # and we get the history and tx2 before the headers of the reorg.
+        tx2 = spend(self.funding_tx, [(ADDR_OTHER, 80_000)])
+        self._receive(self.funding_tx)
+        self._receive_verified(self.tx, [(self.funding_tx.txid(), 0), (self.tx.txid(), 100)])
+        self.adb.receive_history_callback(ADDR_MINE, [(self.funding_tx.txid(), 0), (tx2.txid(), 0)], {})
+        self.adb.receive_tx_callback(tx2)
+        self.assertFalse(self._has(tx2))  # tx is still verified
+        blockchain = mock.Mock()
+        blockchain.read_header.return_value = deserialize_header(bytes([1]) + bytes(79), 100)
+        self.adb.undo_verifications(blockchain, above_height=99)
+        self.assertTrue(self._has(tx2))
+        self.assertFalse(self._has(self.tx))
