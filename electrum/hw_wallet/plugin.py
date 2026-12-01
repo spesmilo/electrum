@@ -519,6 +519,13 @@ class HardwareHandlerBase:
         import serial
         return serial.Serial(device.path, baudrate, timeout=timeout, write_timeout=timeout)
 
+    def open_usb_device(self, device: 'Device', device_manager: 'DeviceMgr'):
+        """Gives the libusb device of a USB_VENDOR device (a usb1.USBDevice, or an object with its open()), which
+        its transport opens to talk to it: libusb cannot open a device by its path. By default the one of the device
+        manager's last scan. A frontend where using a usb device takes the user's permission (Android) gives its own.
+        None if there is none, e.g. the device was unplugged."""
+        return device_manager.get_usb_device(device)
+
     def update_status(self, paired: bool) -> None:
         pass
 
