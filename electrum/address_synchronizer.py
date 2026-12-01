@@ -21,6 +21,26 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# States of a transaction. db: raw tx in db.transactions, held: in self._held_txs,
+# verified: in db.verified_tx, unverified/unconfirmed: in self.unverified_tx/unconfirmed_tx.
+#
+# +-------------------------+-------------------------------------------------------------+
+# | State                   | Meaning                                                     |
+# +=========================+=============================================================+
+# | db                      | local (or future)                                           |
+# | db+unconfirmed          | mempool                                                     |
+# | db+unverified           | claimed mined, proof pending                                |
+# | db+verified             | verified                                                    |
+# | db+verified+unconfirmed | verified, stale mempool entry                               |
+# +-------------------------+-------------------------------------------------------------+
+# | unconfirmed             | mempool, raw tx requested                                   |
+# | unverified              | claimed mined, raw tx requested                             |
+# | verified                | verified before we got the raw tx                           |
+# +-------------------------+-------------------------------------------------------------+
+# | held+unverified         | raw tx received, waiting for its proof                      |
+# | held+unconfirmed        | claim changed to 'unconfirmed': requested again             |
+# +-------------------------+-------------------------------------------------------------+
+
 import asyncio
 import copy
 import dataclasses
