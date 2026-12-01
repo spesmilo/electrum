@@ -1135,11 +1135,15 @@ class DeviceInfo(NamedTuple):
 
     def label_for_device_select(self) -> str:
         transport = self.device.transport.ui_string() if self.device.transport else 'unknown'
+        if self.initialized is None:  # unknown until it is connected, e.g. for a KeepKey
+            maybe_init = ''
+        else:
+            maybe_init = (_("initialized") if self.initialized else _("wiped")) + ', '
         return (
-            "{label} ({maybe_model}{init}, {transport})"
+            "{label} ({maybe_model}{maybe_init}{transport})"
             .format(
                 label=self.label or _("An unnamed {}").format(self.plugin_name),
-                init=(_("initialized") if self.initialized else _("wiped")),
+                maybe_init=maybe_init,
                 transport=transport,
                 maybe_model=f"{self.model_name}, " if self.model_name else ""
             )

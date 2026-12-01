@@ -1144,13 +1144,16 @@ class WCChooseHWDevice(WalletWizardComponent, Logger):
 
         choices = []  # type: List[ChoiceItem]
         for name, info in self.devices:
-            state = _("initialized") if info.initialized else _("wiped")
+            if info.initialized is None:  # unknown until it is connected, e.g. for a KeepKey
+                state = ''
+            else:
+                state = (_("initialized") if info.initialized else _("wiped")) + ', '
             label = info.label or _("An unnamed {}").format(name)
             try:
                 transport_str = info.device.transport.ui_string()
             except Exception:
                 transport_str = 'unknown transport'
-            descr = f"{label} [{info.model_name or name}, {state}, {transport_str}]"
+            descr = f"{label} [{info.model_name or name}, {state}{transport_str}]"
             choices.append(ChoiceItem(key=(name, info), label=descr, extra_data=info.device.id_))
         msg = _('Select a device') + ':'
 
