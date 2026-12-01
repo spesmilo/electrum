@@ -324,17 +324,17 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         self.adb.add_unverified_or_unconfirmed_tx(self.tx.txid(), 100)
         sync = self._make_synchronizer()
         self.adb.receive_tx_callback(self.tx)
-        await sync._request_missing_txs([(self.tx.txid(), 100)])
-        self.assertEqual(set(), sync.requested_tx)
+        await sync._find_and_queue_missing_txs([(self.tx.txid(), 100)])
+        self.assertEqual(set(), sync.missing_txs)
 
     async def test_held_tx_is_requested_again_if_unconfirmed(self):
         self.adb.add_unverified_or_unconfirmed_tx(self.tx.txid(), 100)
         sync = self._make_synchronizer()
-        sync._get_transaction = mock.AsyncMock()
         self.adb.receive_tx_callback(self.tx)
         self.adb.add_unverified_or_unconfirmed_tx(self.tx.txid(), TX_HEIGHT_UNCONFIRMED)
-        await sync._request_missing_txs([(self.tx.txid(), TX_HEIGHT_UNCONFIRMED)])
-        sync._get_transaction.assert_called_once_with(self.tx.txid(), allow_server_not_finding_tx=False)
+        self.assertEqual(set(), sync.missing_txs)
+        await sync._find_and_queue_missing_txs([(self.tx.txid(), TX_HEIGHT_UNCONFIRMED)])
+        self.assertEqual(set([self.tx.txid()]), sync.missing_txs)
 
     async def test_held_txs_are_dropped_on_server_switch(self):
         self._receive(self.funding_tx)

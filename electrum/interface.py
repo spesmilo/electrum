@@ -610,7 +610,7 @@ class Interface(Logger):
         self.cert_path = _get_cert_path_for_host(config=network.config, host=self.host)
         self.blockchain = None  # type: Optional[Blockchain]
         self.bc_mgr = network.bc_mgr
-        self._requested_chunks = set()  # type: Set[int]
+        self.requested_chunks = set()  # type: Set[int]
         self.network = network
         self.session = None  # type: Optional[NotificationSession]
         self._ipaddr_bucket = None
@@ -961,14 +961,14 @@ class Interface(Logger):
             raise Exception(f"{repr(height)} is not a block height")
         assert height <= constants.net.max_checkpoint(), f"{height=} must be <= cp={constants.net.max_checkpoint()}"
         index = height // CHUNK_SIZE
-        if index in self._requested_chunks:
+        if index in self.requested_chunks:
             return None
         self.logger.debug(f"requesting chunk from height {height}")
         try:
-            self._requested_chunks.add(index)
+            self.requested_chunks.add(index)
             headers = await self.get_block_headers(start_height=index * CHUNK_SIZE, count=CHUNK_SIZE)
         finally:
-            self._requested_chunks.discard(index)
+            self.requested_chunks.discard(index)
         conn = self.blockchain.connect_chunk(index, data=b"".join(headers))
         if not conn:
             raise RequestCorrupted(f"chunk ({index=}, for {height=}) does not connect to blockchain")
