@@ -348,23 +348,18 @@ class Jade_KeyStore(Hardware_KeyStore):
 
     @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
-        handler = self.get_handler()
-        handler.show_message(_("Please confirm signing the message with your Jade device..."))
-        try:
-            client = self.get_client()
+        client = self.get_client()
+        with client.device_prompt(_("Please confirm signing the message with your Jade device...")):
             bip32_path_prefix = self.get_derivation_prefix()
             return client.sign_message(bip32_path_prefix, sequence, message)
-        finally:
-            handler.finished()
 
     @runs_in_hwd_thread
     def sign_transaction(self, tx, password):
-        handler = self.get_handler()
         if tx.is_complete():
             return
 
-        handler.show_message(_("Preparing to sign transaction ..."))
-        try:
+        client = self.get_client()
+        with client.device_prompt(_("Preparing to sign transaction ...")):
             wallet = self.get_wallet()
             if _is_multisig(wallet):
                 # Register multisig on Jade using any change addresses
@@ -374,8 +369,7 @@ class Jade_KeyStore(Hardware_KeyStore):
                         _register_multisig_wallet(wallet, self, txout.address)
 
             # NOTE: sign_psbt() does not use AE signatures, so sticks with default (rfc6979)
-            handler.show_message(_("Please confirm the transaction details on your Jade device..."))
-            client = self.get_client()
+            client.show_device_prompt(_("Please confirm the transaction details on your Jade device..."))
 
             psbt_bytes = tx.serialize_as_bytes()
             psbt_bytes = client.sign_psbt(psbt_bytes)
@@ -384,39 +378,24 @@ class Jade_KeyStore(Hardware_KeyStore):
             # Copy signatures into original tx
             tx.combine_with_other_psbt(signed_tx)
 
-        finally:
-            handler.finished()
-
     @runs_in_hwd_thread
     def show_address(self, sequence, txin_type):
-        handler = self.get_handler()
-        handler.show_message(_("Showing address ..."))
-        try:
-            client = self.get_client()
+        client = self.get_client()
+        with client.device_prompt(_("Showing address ...")):
             bip32_path_prefix = self.get_derivation_prefix()
             return client.show_address(bip32_path_prefix, sequence, txin_type)
-        finally:
-            handler.finished()
 
     @runs_in_hwd_thread
     def register_multisig(self, name, txin_type, sorted, threshold, signers):
-        handler = self.get_handler()
-        handler.show_message(_("Please confirm the multisig wallet details on your Jade device..."))
-        try:
-            client = self.get_client()
+        client = self.get_client()
+        with client.device_prompt(_("Please confirm the multisig wallet details on your Jade device...")):
             return client.register_multisig(name, txin_type, sorted, threshold, signers)
-        finally:
-            handler.finished()
 
     @runs_in_hwd_thread
     def show_address_multi(self, multisig_name, paths):
-        handler = self.get_handler()
-        handler.show_message(_("Showing address ..."))
-        try:
-            client = self.get_client()
+        client = self.get_client()
+        with client.device_prompt(_("Showing address ...")):
             return client.show_address_multi(multisig_name, paths)
-        finally:
-            handler.finished()
 
 
 class JadePlugin(HW_PluginBase):
