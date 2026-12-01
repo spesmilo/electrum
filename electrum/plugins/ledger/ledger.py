@@ -1464,7 +1464,7 @@ class LedgerPlugin(HW_PluginBase):
         return device
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler) -> Union[Ledger_Client, HardwareClientDummy]:
+    def create_client(self, device: 'Device') -> Union[Ledger_Client, HardwareClientDummy]:
         if self.is_hw1(device.product_key):
             return HardwareClientDummy(
                 plugin=self,

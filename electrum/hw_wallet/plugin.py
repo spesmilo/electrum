@@ -245,8 +245,7 @@ class HW_PluginBase(BasePlugin, ABC):
     def is_outdated_fw_ignored(self) -> bool:
         return self._ignore_outdated_fw
 
-    def create_client(self, device: 'Device',
-                      handler: Optional['HardwareHandlerBase']) -> Optional['HardwareClientBase']:
+    def create_client(self, device: 'Device') -> Optional['HardwareClientBase']:
         raise NotImplementedError()
 
     def create_handler(self, window) -> 'HardwareHandlerBase':

@@ -598,7 +598,7 @@ class ColdcardPlugin(HW_PluginBase):
         return []
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler):
+    def create_client(self, device: 'Device'):
         # Doesn't connect: the client opens the device through its handler when the
         # device is first used, see CKCCClient.pair.
         return CKCCClient(self, device,

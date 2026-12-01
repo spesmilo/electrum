@@ -666,7 +666,7 @@ class BitBox02Plugin(HW_PluginBase):
                                             devices.BITBOX02PLUS_MULTI, devices.BITBOX02PLUS_BTC))
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler) -> BitBox02Client:
+    def create_client(self, device: 'Device') -> BitBox02Client:
         return BitBox02Client(device, self.config, plugin=self)
 
     @runs_in_hwd_thread

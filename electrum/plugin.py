@@ -1325,7 +1325,7 @@ class DeviceMgr(ThreadJob):
         client = self._client_by_id(device.id_)
         if client:
             return client
-        client = plugin.create_client(device, keystore.get_handler() if keystore else None)
+        client = plugin.create_client(device)
         if client:
             if keystore:
                 client.set_keystore(keystore)
