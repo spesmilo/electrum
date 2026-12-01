@@ -10,7 +10,7 @@ import struct
 from electrum import bip32
 from electrum.bip32 import BIP32Node, InvalidMasterKeyVersionBytes
 from electrum.i18n import _
-from electrum.plugin import Device, hook, runs_in_hwd_thread, DeviceTransport
+from electrum.plugin import Device, hook, runs_in_hwd_thread, DeviceTransport, HardwareClientFeature
 from electrum.keystore import KeyStoreWithMPK
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction
@@ -65,7 +65,7 @@ CKCC_SIMULATED_PID = CKCC_PID ^ 0x55aa
 
 
 class CKCCClient(HardwareClientBase):
-    connects_without_interaction = True
+    feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, plugin, device: 'Device', *, is_simulator=False):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)

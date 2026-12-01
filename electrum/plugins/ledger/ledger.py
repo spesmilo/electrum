@@ -16,7 +16,7 @@ from electrum.crypto import hash_160
 from electrum.i18n import _
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
-from electrum.plugin import runs_in_hwd_thread, DeviceTransport
+from electrum.plugin import runs_in_hwd_thread, DeviceTransport, HardwareClientFeature
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
 from electrum.util import bfh, UserFacingException, versiontuple
 from electrum.wallet import Standard_Wallet
@@ -327,7 +327,7 @@ def get_chain() -> 'Chain':
 class Ledger_Client(HardwareClientBase):
     """Doesn't connect when it is created: pair() opens the device when it is first used, and
     picks the implementation that fits the version of the Bitcoin app."""
-    connects_without_interaction = True
+    feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, *, plugin: 'LedgerPlugin', device: 'Device'):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
