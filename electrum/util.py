@@ -1932,6 +1932,9 @@ class OrderedSet(typing.MutableSet[T]):
     def discard(self, value: T) -> None:
         self._d.pop(value, None)
 
+    def copy(self) -> "OrderedSet":  # shallow copy
+        return OrderedSet(self._d.copy())
+
     def __contains__(self, value: object) -> bool:
         return self._d.__contains__(value)
 

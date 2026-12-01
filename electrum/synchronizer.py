@@ -32,7 +32,7 @@ from aiorpcx import run_in_thread, RPCError
 
 from . import util
 from .transaction import Transaction, PartialTransaction
-from .util import make_aiohttp_session, NetworkJobOnDefaultServer, random_shuffled_copy, OldTaskGroup
+from .util import make_aiohttp_session, NetworkJobOnDefaultServer, random_shuffled_copy, OldTaskGroup, OrderedSet
 from .bitcoin import address_to_scripthash, is_address, neuter_bitcoin_address
 from .logging import Logger
 from .interface import GracefulDisconnect, NetworkTimeout, assert_hash256_str
@@ -153,7 +153,9 @@ class Synchronizer(SynchronizerBase):
     def _reset(self):
         super()._reset()
         self._init_done = False
-        self.missing_txs = set()  # type: Set[str]
+        # note: missing_txs is ordered to request txs approx in history-order (instead of random),
+        #       which makes it more likely (tho not guaranteed) parent txs are requested before children.
+        self.missing_txs = OrderedSet()  # type: Set[str]
         self.requested_tx = set()  # type: Set[str]
         self.requested_histories = set()
         self._stale_histories = dict()  # type: Dict[str, asyncio.Task]
