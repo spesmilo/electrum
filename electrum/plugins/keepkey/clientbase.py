@@ -107,6 +107,8 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     """Doesn't connect when it is created: pair() connects, through the handler, when the device is
     first used. Until then it has no transport and no features."""
     connects_without_interaction = True
+    # The host can cancel an operation the device waits on the user for, see cancel().
+    host_can_cancel_device_op = True
 
     def __init__(self, device, plugin, proto):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)

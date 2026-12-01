@@ -73,6 +73,20 @@ class _PromptAnswer(threading.Event):
         return answered
 
 
+class _DeviceMessageDialog(WindowModalDialog):
+    """The message shown while the device does an operation. If the operation can only be cancelled on the
+    device, the user can't close it: it closes when the operation ends (QtHandlerBase.finished)."""
+
+    def __init__(self, parent, title, *, closable: bool):
+        WindowModalDialog.__init__(self, parent, title)
+        self._closable = closable
+
+    def reject(self):
+        # Escape, and the close button of the window, as QDialog.closeEvent rejects
+        if self._closable:
+            WindowModalDialog.reject(self)
+
+
 # The trickiest thing about this handler was getting windows properly
 # parented on macOS.
 class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
@@ -80,7 +94,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
     logic for handling I/O."""
 
     passphrase_signal = pyqtSignal(object, object)
-    message_signal = pyqtSignal(object, object)
+    message_signal = pyqtSignal(object, object, bool)
     warning_signal = pyqtSignal(object, object)
     error_signal = pyqtSignal(object, object)
     word_signal = pyqtSignal(object)
@@ -107,6 +121,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.dialog = None
         self._dialog_label = None
         self._dialog_on_cancel = None
+        self._dialog_can_cancel = True
         self.done = _PromptAnswer()
 
     def close(self):
@@ -137,8 +152,8 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.done.wait()
         return self.ok
 
-    def show_message(self, msg, on_cancel=None):
-        self.message_signal.emit(msg, on_cancel)
+    def show_message(self, msg, on_cancel=None, *, can_cancel=True):
+        self.message_signal.emit(msg, on_cancel, can_cancel)
 
     def show_warning(self, msg, blocking=False):
         self.done.clear()
@@ -205,12 +220,12 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.done.set()
 
     MESSAGE_DIALOG_TITLE = None  # type: Optional[str]
-    def message_dialog(self, msg, on_cancel=None):
+    def message_dialog(self, msg, on_cancel=None, can_cancel=True):
         # If a dialog is already open, update its text instead of rebuilding it.
         # A device emits one button request per output, and rebuilding the
         # window-modal dialog each time is slow and visibly janky on macOS
         # (the modal "sheet" animates closed/open between outputs). See #10718.
-        if self.dialog is not None and self._dialog_on_cancel == on_cancel:
+        if self.dialog is not None and self._dialog_on_cancel == on_cancel and self._dialog_can_cancel == can_cancel:
             with ignore_if_destroyed(self.dialog):
                 self._dialog_label.setText(msg)
                 if not self.dialog.isVisible():  # e.g. was hidden by a user "cancel"
@@ -220,13 +235,17 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         title = self.MESSAGE_DIALOG_TITLE
         if title is None:
             title = _('Please check your {} device').format(self.device_name)
-        self.dialog = dialog = WindowModalDialog(self.top_level_window(), title)
+        self.dialog = dialog = _DeviceMessageDialog(self.top_level_window(), title, closable=can_cancel)
         self._dialog_on_cancel = on_cancel
+        self._dialog_can_cancel = can_cancel
         self._dialog_label = label = QLabel(msg)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         vbox = QVBoxLayout(dialog)
         vbox.addWidget(label)
-        if on_cancel:
+        if not can_cancel:
+            vbox.addWidget(QLabel(
+                _('This operation can only be cancelled on your {} device.').format(self.device_name)))
+        elif on_cancel:
             dialog.rejected.connect(on_cancel)
             vbox.addLayout(Buttons(CancelButton(dialog)))
         dialog.show()
@@ -248,6 +267,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
             self.dialog = None
             self._dialog_label = None
             self._dialog_on_cancel = None
+            self._dialog_can_cancel = True
 
     def win_query_choice(self, msg: str, choices: Sequence[ChoiceItem]):
         try:
