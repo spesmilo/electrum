@@ -1022,7 +1022,7 @@ class LNWallet(Logger):
             features = LNWALLET_FEATURES
             if self.config.OPEN_ZEROCONF_CHANNELS:
                 features |= LnFeatures.OPTION_ZEROCONF_OPT
-            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS:
+            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS:
                 features |= LnFeatures.OPTION_ONION_MESSAGE_OPT
             if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS and self.config.LIGHTNING_USE_GOSSIP:
                 features |= LnFeatures.GOSSIP_QUERIES_OPT  # signal we have gossip to fetch
@@ -3521,7 +3521,7 @@ class LNWallet(Logger):
     def can_get_zeroconf_channel(self) -> bool:
         if not self.config.OPEN_ZEROCONF_CHANNELS:
             return False
-        if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS:
+        if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS:
             return False
         node_id = self.trusted_zeroconf_node_id
         if not node_id:
@@ -4188,9 +4188,7 @@ class LNWallet(Logger):
             fw_payment_key: str,
     ) -> None:
 
-        forwarding_enabled = self.network.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
-        forwarding_trampoline_enabled = self.network.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS
-        if not (forwarding_enabled and forwarding_trampoline_enabled):
+        if not self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS:
             self.logger.info(f"trampoline forwarding is disabled. failing htlc.")
             raise OnionRoutingFailure(code=OnionFailureCode.PERMANENT_CHANNEL_FAILURE, data=b'')
         payload = any_trampoline_onion.hop_data.payload

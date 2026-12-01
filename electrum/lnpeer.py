@@ -105,7 +105,7 @@ class Peer(Logger, EventListener):
         self.pubkey = pubkey  # remote pubkey
         self.privkey = self.transport.privkey  # local privkey
         self.features = self.lnworker.features  # type: LnFeatures
-        forwarding = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS
+        forwarding = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
         if lnworker == lnworker.network.lngossip \
                 or self.config.ZEROCONF_TRUSTED_NODE \
                 and pubkey != lnworker.trusted_zeroconf_node_id \
@@ -1307,7 +1307,7 @@ class Peer(Logger, EventListener):
         if is_zeroconf:
             if self.pubkey != self.lnworker.trusted_zeroconf_node_id:
                 raise Exception(f"not accepting zeroconf from node {self.pubkey}")
-            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS:
+            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS:
                 raise Exception(f"not accepting zeroconf as a forwarding node")
 
         if self.lnworker.has_recoverable_channels() and not is_zeroconf:
