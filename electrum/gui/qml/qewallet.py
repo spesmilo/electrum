@@ -6,7 +6,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Optional, Any, Tuple
 from functools import partial
 
-from PyQt6.QtCore import pyqtProperty, pyqtSignal, pyqtSlot, QObject, QTimer
+from PyQt6.QtCore import pyqtProperty, pyqtSignal, pyqtSlot, QObject, QTimer, QThread, QCoreApplication
 
 from electrum.i18n import _
 from electrum.invoices import InvoiceError, PR_PAID, PR_BROADCASTING, PR_BROADCAST
@@ -38,17 +38,20 @@ if TYPE_CHECKING:
 
 
 class QEWallet(AuthMixin, QObject, QtEventListener):
-    __instances = []
+    # There is one QEWallet for each electrum.wallet that is open in the GUI.
+    # QEDaemon creates it, everything else (e.g. plugins) only looks it up.
+    __instances: dict['Abstract_Wallet', 'QEWallet'] = {}
 
-    # this factory method should be used to instantiate QEWallet
-    # so we have only one QEWallet for each electrum.wallet
     @classmethod
-    def getInstanceFor(cls, wallet):
-        for i in cls.__instances:
-            if i.wallet == wallet:
-                return i
-        i = QEWallet(wallet)
-        cls.__instances.append(i)
+    def getInstanceFor(cls, wallet: 'Abstract_Wallet') -> Optional['QEWallet']:
+        return cls.__instances.get(wallet)
+
+    @classmethod
+    def getOrCreateInstanceFor(cls, wallet: 'Abstract_Wallet') -> 'QEWallet':
+        assert QThread.currentThread() is QCoreApplication.instance().thread()
+        i = cls.__instances.get(wallet)
+        if i is None:
+            i = cls.__instances[wallet] = QEWallet(wallet)
         return i
 
     _logger = get_logger(__name__)
@@ -243,9 +246,9 @@ class QEWallet(AuthMixin, QObject, QtEventListener):
             self.paymentFailed.emit(key, reason)
 
     def on_destroy(self):
-        if self not in QEWallet.__instances:
+        if QEWallet.__instances.get(self.wallet) is not self:
             return
-        QEWallet.__instances.remove(self)
+        del QEWallet.__instances[self.wallet]
         self.unregister_callbacks()
 
     def add_tx_notification(self, tx: Transaction):
