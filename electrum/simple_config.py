@@ -371,6 +371,10 @@ class SimpleConfig(Logger):
                     f"config key {self.__class__.NETWORK_SERVERFINGERPRINT.key()!r} requires "
                     f"{self.__class__.NETWORK_SERVER.key()!r} to also be set")
             self.make_key_not_modifiable(self.__class__.NETWORK_SERVER)
+        if self.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS and not self.EXPERIMENTAL_LN_FORWARD_PAYMENTS:
+            raise Exception(
+                f"config key {self.__class__.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS.key()!r} requires "
+                f"{self.__class__.EXPERIMENTAL_LN_FORWARD_PAYMENTS.key()!r} to also be set")
 
     def requires_upgrade(self):
         return self.get_config_version() < FINAL_CONFIG_VERSION
