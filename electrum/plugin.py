@@ -35,7 +35,7 @@ import threading
 import sys
 import weakref
 import zipfile as zipfile_lib
-from enum import Enum
+from enum import Enum, Flag, auto
 from urllib.parse import urlparse
 
 from typing import (NamedTuple, Any, Union, TYPE_CHECKING, Optional, Tuple,
@@ -1113,6 +1113,21 @@ class DeviceTransport(Enum):
         }[self]
 
 
+class HardwareClientFeature(Flag):
+    """What a hardware wallet client can do, see HardwareClientBase.feature_flags."""
+    # The client can serve several roots (passphrases) at the same time, e.g. with a session per passphrase.
+    # If not, pairing it with one root unpairs the keystores of the others.
+    CONCURRENT_ROOTS = auto()
+    # Connecting to the device needs no user interaction on it (e.g. no unlock or pairing confirmation).
+    # Such a client, if it doesn't connect when it is created, is connected by select_device to tell the
+    # devices apart by their soft device id.
+    CONNECTS_WITHOUT_INTERACTION = auto()
+    # An operation on the device, e.g. one that waits for the user to confirm it on the device, can be
+    # cancelled from the host. If not, it can only be cancelled on the device, and the GUI says so when it is
+    # told (HardwareHandlerBase.show_message's can_cancel).
+    HOST_CAN_CANCEL_DEVICE_OP = auto()
+
+
 class Device(NamedTuple):
     path: Union[str, bytes]
     interface_number: int
@@ -1581,7 +1596,7 @@ class DeviceMgr(ThreadJob):
                 pairing_code = keystore.pairing_code()
                 with self.lock:
                     self.pairing_code_to_id[pairing_code] = info.device.id_
-                if not client.concurrent_roots:
+                if HardwareClientFeature.CONCURRENT_ROOTS not in client.feature_flags:
                     self._unpair_other_roots(info.device.id_, pairing_code)
                 self._pair_matching_keystores(info.device.id_, keystore)
                 return client
@@ -1671,7 +1686,7 @@ class DeviceMgr(ThreadJob):
             for info in infos:
                 client = self._client_by_id(info.device.id_)
                 if (info.soft_device_id is not None or client is None or client.is_paired()
-                        or not client.connects_without_interaction):
+                        or HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags):
                     continue
                 client.set_keystore(keystore)  # so that it connects through the keystore's handler
                 try:
