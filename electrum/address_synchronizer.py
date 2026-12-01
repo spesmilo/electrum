@@ -34,7 +34,6 @@
 # +-------------------------+-------------------------------------------------------------+
 # | unconfirmed             | mempool, raw tx requested                                   |
 # | unverified              | claimed mined, raw tx requested                             |
-# | verified                | verified before we got the raw tx                           |
 # +-------------------------+-------------------------------------------------------------+
 # | held+unverified         | raw tx received, waiting for its proof                      |
 # | held+unconfirmed        | lost a conflict, or claim changed to 'unconfirmed'          |
@@ -808,8 +807,9 @@ class AddressSynchronizer(Logger, EventListener):
 
     @with_lock
     def get_unverified_txs(self) -> Dict[str, int]:
-        '''Returns a map from tx hash to transaction height'''
-        return dict(self.unverified_tx)  # copy
+        '''Returns a map from tx hash to transaction height, for the txs we have (stored or held)'''
+        return {tx_hash: height for tx_hash, height in self.unverified_tx.items()
+                if tx_hash in self._held_txs or self.db.get_transaction(tx_hash)}
 
     def _is_verified_tx_in_chain(self, tx_hash: str) -> bool:
         """Whether tx is SPV-verified in our current chain"""

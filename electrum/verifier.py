@@ -206,7 +206,7 @@ class SPV(NetworkJobOnDefaultServer):
 
     def is_up_to_date(self):
         return (not self.requested_merkle
-                and not self.wallet.unverified_tx)
+                and not self.wallet.get_unverified_txs())
 
 
 def verify_tx_is_in_block(tx_hash: str, merkle_branch: Sequence[str],
