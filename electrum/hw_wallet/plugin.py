@@ -308,6 +308,10 @@ class HardwareClientBase(ABC):
     # Such a client, if it doesn't connect when it is created, is connected by select_device to tell the
     # devices apart by their soft device id.
     connects_without_interaction = False
+    # Whether an operation on the device, e.g. one that waits for the user to confirm it on the device, can be
+    # cancelled from the host. If not, it can only be cancelled on the device, and the GUI says so when it is
+    # told (HardwareHandlerBase.show_message's can_cancel).
+    host_can_cancel_device_op = False
 
     def __init__(self, *, plugin: 'HW_PluginBase', device: 'Device'):
         assert_runs_in_hwd_thread()
@@ -357,6 +361,25 @@ class HardwareClientBase(ABC):
         finally:
             self._fixed_handler = None
 
+    def show_device_prompt(self, msg: str) -> None:
+        """Shows msg while the device waits on the user, e.g. to confirm an operation on it, until the handler's
+        finished(): with a Cancel if the host can cancel the operation (host_can_cancel_device_op, see cancel()),
+        or else telling that it can only be cancelled on the device."""
+        can_cancel = self.host_can_cancel_device_op
+        self.get_handler().show_message(msg, on_cancel=self.cancel if can_cancel else None, can_cancel=can_cancel)
+
+    @contextmanager
+    def device_prompt(self, msg: str):
+        """Shows msg during the block, see show_device_prompt(), and closes it at the end of the block. In the
+        block, show_device_prompt() shows another message in its place, e.g. for the next step of the operation."""
+        with self.fixed_handler():
+            handler = self.get_handler()
+            self.show_device_prompt(msg)
+            try:
+                yield
+            finally:
+                handler.finished()
+
     def device_manager(self) -> 'DeviceMgr':
         return self.plugin.device_manager()
 
@@ -372,6 +395,11 @@ class HardwareClientBase(ABC):
         """abort the current operation (if any). not on hww thread, as that thread is likely blocking
            TODO: enforce running NOT on hww thread."""
         pass
+
+    def cancel(self) -> None:  # noqa: B027
+        """Cancels the operation that the device waits on the user for: the Cancel of show_device_prompt(), for a
+        client with host_can_cancel_device_op. Called from the GUI thread while the operation waits on the hwd
+        thread; the operation then fails with UserCancelled."""
 
     def timeout(self, cutoff) -> None:  # noqa: B027
         pass
@@ -535,7 +563,10 @@ class HardwareHandlerBase:
     def yes_no_question(self, msg: str) -> bool:
         raise NotImplementedError()
 
-    def show_message(self, msg: str, on_cancel=None) -> None:
+    def show_message(self, msg: str, on_cancel=None, *, can_cancel: bool = True) -> None:
+        """Shows msg while the device does an operation, until finished(). on_cancel, if given, cancels the operation.
+        can_cancel: whether the operation can be cancelled from the host (see the client's host_can_cancel_device_op).
+        If not, the user is told that it can only be cancelled on the device."""
         raise NotImplementedError()
 
     def show_warning(self, msg: str, blocking: bool = False) -> None:
