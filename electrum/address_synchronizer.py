@@ -31,7 +31,6 @@
 # | db+unconfirmed          | mempool                                                     |
 # | db+unverified           | claimed mined, proof pending                                |
 # | db+verified             | verified                                                    |
-# | db+verified+unconfirmed | verified, stale mempool entry                               |
 # +-------------------------+-------------------------------------------------------------+
 # | unconfirmed             | mempool, raw tx requested                                   |
 # | unverified              | claimed mined, raw tx requested                             |
@@ -779,9 +778,10 @@ class AddressSynchronizer(Logger, EventListener):
             self._add_held_tx(tx_hash)
 
     def add_verified_tx(self, tx_hash: str, info: TxMinedInfo):
-        # Remove from the unverified map and add to the verified map
+        # Remove from the unverified and unconfirmed maps and add to the verified map
         with self.lock:
             self.unverified_tx.pop(tx_hash, None)
+            self.unconfirmed_tx.pop(tx_hash, None)  # the claim may have changed while we requested the proof
             self.db.add_verified_tx(tx_hash, info)
             self.invalidate_cache()
             self._add_held_tx(tx_hash)
