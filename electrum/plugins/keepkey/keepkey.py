@@ -98,53 +98,16 @@ class KeepKeyPlugin(HW_PluginBase):
         return device
 
     @runs_in_hwd_thread
-    def webusb_transport(self, device: 'Device'):
-        # from the generic usb enumeration: construct the transport from the libusb device of that
-        # enumeration, as libusb cannot open a device by its path. It opens the device only while
+    def webusb_transport(self, usb_device: 'usb1.USBDevice'):
+        # keepkeylib's transport over the libusb device the handler gave. It opens the device only while
         # talking to it.
         from .transport import KeepKeyWebUsbTransport
-        usb_device = self.device_manager().get_usb_device(device)
-        return KeepKeyWebUsbTransport(usb_device) if usb_device else None
-
-    @runs_in_hwd_thread
-    def _try_webusb(self, device):
-        self.logger.info("Trying to connect over WebUSB...")
-        try:
-            return self.webusb_transport(device)
-        except BaseException as e:
-            self.logger.info(f"cannot connect at {device.path} {e}")
-            return None
+        return KeepKeyWebUsbTransport(usb_device)
 
     @runs_in_hwd_thread
     def create_client(self, device: 'Device', handler):
-        transport = self._try_webusb(device)
-        if not transport:
-            self.logger.info("cannot connect to device")
-            return
-
-        self.logger.info(f"connected to device at {device.path}")
-
-        client = self.client_class(device, transport, self)
-
-        # Try a ping for device sanity
-        try:
-            client.ping('t')
-        except BaseException as e:
-            self.logger.info(f"ping failed {e}")
-            return None
-
-        if not client.atleast_version(*self.minimum_firmware):
-            msg = (_('Outdated {} firmware for device labelled {}. Please '
-                     'download the updated firmware from {}')
-                   .format(self.device_name, client.label(), self.firmware_URL))
-            self.logger.info(msg)
-            if handler:
-                handler.show_error(msg)
-            else:
-                raise UserFacingException(msg)
-            return None
-
-        return client
+        # doesn't connect: the client does that when the device is first used, see its pair()
+        return self.client_class(device, self)
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,
@@ -388,6 +351,10 @@ class KeepKeyPlugin(HW_PluginBase):
 
     def wizard_entry_for_device(self, device_info: 'DeviceInfo', *, new_wallet=True) -> str:
         if new_wallet:
+            if device_info.initialized is None:
+                # not connected yet, as listing the devices doesn't connect: connect first, to know whether
+                # it is initialized
+                return 'keepkey_unpaired'
             return 'keepkey_start' if device_info.initialized else 'keepkey_not_initialized'
         else:
             return 'keepkey_unlock'
@@ -411,6 +378,9 @@ class KeepKeyPlugin(HW_PluginBase):
             },
             'keepkey_do_init': {
                 'next': 'keepkey_start',
+            },
+            'keepkey_unpaired': {
+                'next': lambda d: 'keepkey_start' if d['keepkey_initialized'] else 'keepkey_not_initialized',
             },
             'keepkey_unlock': {
                 'last': True
