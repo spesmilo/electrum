@@ -270,7 +270,7 @@ class TrezorPlugin(HW_PluginBase):
         return device
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler):
+    def create_client(self, device: 'Device'):
         try:
             self.logger.info(f"connecting to device at {device.path}")
             if device.transport == DeviceTransport.USB_VENDOR:

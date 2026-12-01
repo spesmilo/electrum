@@ -500,7 +500,7 @@ class JadePlugin(HW_PluginBase):
         return version
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler):
+    def create_client(self, device: 'Device'):
         return Jade_Client(device, plugin=self)
 
     def show_address(self, wallet, address, keystore=None):
