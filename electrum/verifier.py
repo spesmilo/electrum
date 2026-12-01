@@ -30,7 +30,7 @@ from .util import TxMinedInfo, NetworkJobOnDefaultServer
 from .crypto import sha256d
 from .bitcoin import hash_decode, hash_encode
 from .transaction import Transaction
-from .blockchain import hash_header
+from .blockchain import hash_header, CHUNK_SIZE
 from .interface import GracefulDisconnect
 from . import constants
 
@@ -78,6 +78,7 @@ class SPV(NetworkJobOnDefaultServer):
     async def _request_proofs(self):
         local_height = self.blockchain.height()
         unverified = self.wallet.get_unverified_txs()
+        chunks_without_headers = set()  # chunk indexes, each one is requested only once per call
 
         for tx_hash, tx_height in unverified.items():
             # do not request merkle branch if we already requested it
@@ -87,10 +88,14 @@ class SPV(NetworkJobOnDefaultServer):
             if not (0 < tx_height <= local_height):
                 continue
             # if it's in the checkpoint region, we still might not have the header
-            header = self.blockchain.read_header(tx_height)
+            chunk_idx = tx_height // CHUNK_SIZE
+            if chunk_idx in chunks_without_headers or chunk_idx in self.interface.requested_chunks:
+                continue
+            header = self.blockchain.read_header(tx_height)  # somewhat expensive, hence early returns before.
             if header is None:
                 if tx_height <= constants.net.max_checkpoint():
                     # FIXME these requests are not counted (self._requests_sent += 1)
+                    chunks_without_headers.add(chunk_idx)
                     await self.taskgroup.spawn(self.interface.request_chunk_below_max_checkpoint(height=tx_height))
                 continue
             # request now
