@@ -1,15 +1,17 @@
 import time
+from functools import wraps
 from struct import pack
+from typing import Optional
 
 import electrum_ecc as ecc
 
 from electrum.i18n import _
-from electrum.util import UserCancelled
+from electrum.util import UserCancelled, UserFacingException
 from electrum.keystore import bip39_normalize_passphrase
 from electrum.bip32 import BIP32Node, convert_bip32_strpath_to_intpath
 from electrum.logging import Logger
 from electrum.plugin import runs_in_hwd_thread
-from electrum.hw_wallet.plugin import HardwareClientBase
+from electrum.hw_wallet.plugin import HardwareClientBase, with_paired_device
 
 
 class GuiMixin(object):
@@ -102,36 +104,102 @@ class GuiMixin(object):
 
 
 class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
+    """Doesn't connect when it is created: pair() connects, through the handler, when the device is
+    first used. Until then it has no transport and no features."""
+    connects_without_interaction = True
 
     def __init__(self, device, plugin, proto):
-        assert hasattr(self, 'tx_api')  # ProtocolMixin already constructed?
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
         self.proto = proto
         self.device_name = plugin.device_name
         self.tx_api = plugin
         self.types = plugin.types
+        self.features = None
         self.msg = None
         self.creating_wallet = False
         Logger.__init__(self)
         self.used()
 
     def __str__(self):
+        if not self.is_paired():
+            return f"not paired ({self.device.path})"
         return "%s/%s" % (self.label(), self.features.device_id)
 
-    def label(self):
+    def client_impl(self) -> Optional['KeepKeyClientBase']:
+        # keepkeylib's client is mixed into this class: once connected (the features read), that is this client
+        return self if self.features is not None else None
+
+    def is_paired(self) -> bool:
+        return self.client_impl() is not None
+
+    @runs_in_hwd_thread
+    def pair(self):
+        # Connect: get the libusb device through the handler (on Android, that asks the user for permission), read
+        # the features of the device, and check its firmware. That needs no interaction with the KeepKey: it asks
+        # for its PIN when an operation needs it.
+        if self.is_paired():
+            return
+        handler = self.get_handler()
+        if handler is None:
+            self.logger.error('cannot open the device without a handler')
+            return
+        # libusb cannot open a device by its path: the handler gives the libusb device (on desktop the one of the
+        # generic usb enumeration), for keepkeylib's transport, which opens it only while talking to the device
+        usb_device = handler.open_usb_device(self.device, self.device_manager())
+        if usb_device is None:
+            raise UserFacingException(_('Could not open the {}.').format(self.device_name))
+        transport = self.plugin.webusb_transport(usb_device)
+        self.transport_handle, self.transport = usb_device, transport
+        try:
+            self.init_device()  # reads the features
+            # Try a ping for device sanity
+            self.ping('t')
+            if not self.atleast_version(*self.plugin.minimum_firmware):
+                msg = (_('Outdated {} firmware for device labelled {}. Please '
+                         'download the updated firmware from {}')
+                       .format(self.device_name, self.features.label, self.plugin.firmware_URL))
+                self.logger.info(msg)
+                raise UserFacingException(msg)
+        except BaseException:
+            self.transport = self.features = self.transport_handle = None
+            transport.close()
+            raise
+
+    def label(self, *, avoid_pairing: bool = False):
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                # Not without the handler: this happens when listing the devices, which must not connect.
+                return super().label()
+            self.pair()
         return self.features.label
 
-    def get_soft_device_id(self):
+    def get_soft_device_id(self, *, avoid_pairing: bool = False):
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                # Not without the handler: this happens when listing the devices, which must not connect.
+                return None
+            self.pair()
         return self.features.device_id
 
     def is_initialized(self):
+        if not self.is_paired():
+            return None  # can't tell before connecting, which listing the devices must not do
         return self.features.initialized
 
     def is_pairable(self):
+        if not self.is_paired():
+            return True  # can't tell before connecting
         return not self.features.bootloader_mode
 
     @runs_in_hwd_thread
+    @with_paired_device
+    def get_features(self):
+        return self.features
+
+    @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
+        if not self.is_paired():
+            return True  # nothing to test before connecting, and testing must not connect
         try:
             res = self.ping("electrum pinging device")
             assert res == "electrum pinging device"
@@ -148,7 +216,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     @runs_in_hwd_thread
     def timeout(self, cutoff):
         '''Time out the client if the last operation was before cutoff.'''
-        if self.last_operation < cutoff:
+        if self.is_paired() and self.last_operation < cutoff:
             self.logger.info("timed out")
             self.clear_session()
 
@@ -168,6 +236,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
         return pack('>I', x)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def get_xpub(self, bip32_path, xtype):
         address_n = self.expand_path(bip32_path)
         creating = False
@@ -180,6 +249,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
                          child_number=self.i4b(node.child_num)).to_xpub()
 
     @runs_in_hwd_thread
+    @with_paired_device
     def toggle_passphrase(self):
         if self.features.passphrase_protection:
             self.msg = _("Confirm on your {} device to disable passphrases")
@@ -199,6 +269,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
         self.apply_settings(homescreen=homescreen)
 
     @runs_in_hwd_thread
+    @with_paired_device
     def set_pin(self, remove):
         if remove:
             self.msg = _("Confirm on your {} device to disable PIN protection")
@@ -212,6 +283,8 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     def clear_session(self):
         '''Clear the session to force pin (and passphrase if enabled)
         re-entry.  Does not leak exceptions.'''
+        if not self.is_paired():
+            return  # no session without a connection
         self.logger.info(f"clear session: {self}")
         self.prevent_timeouts()
         try:
@@ -228,10 +301,13 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     @runs_in_hwd_thread
     def close(self):
         '''Called when Our wallet was closed or the device removed.'''
+        if not self.is_paired():
+            return
         self.logger.info("closing client")
         self.clear_session()
         # Release the device
-        self.transport.close()
+        transport, self.transport, self.features, self.transport_handle = self.transport, None, None, None
+        transport.close()
 
     def firmware_version(self):
         f = self.features
@@ -244,6 +320,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     def wrapper(func):
         '''Wrap methods to clear any message box they opened.'''
 
+        @wraps(func)
         def wrapped(self, *args, **kwargs):
             with self.fixed_handler():
                 try:
@@ -259,9 +336,11 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
 
     @staticmethod
     def wrap_methods(cls):
-        for method in ['apply_settings', 'change_pin',
-                       'get_address', 'get_public_node',
-                       'load_device_by_mnemonic', 'load_device_by_xprv',
-                       'recovery_device', 'reset_device', 'sign_message',
-                       'sign_tx', 'wipe_device']:
-            setattr(cls, method, cls.wrapper(getattr(cls, method)))
+        # do_pair: whether the method connects the device, when not connected yet. The others are used with a
+        # device that a keystore was paired with, so that is connected already.
+        for method, do_pair in [('apply_settings', True), ('change_pin', True),
+                                ('get_address', False), ('get_public_node', True),
+                                ('load_device_by_mnemonic', True), ('load_device_by_xprv', True),
+                                ('recovery_device', True), ('reset_device', True), ('sign_message', False),
+                                ('sign_tx', False), ('wipe_device', True)]:
+            setattr(cls, method, with_paired_device(cls.wrapper(getattr(cls, method)), do_pair=do_pair))

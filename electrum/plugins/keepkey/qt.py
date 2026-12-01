@@ -344,6 +344,10 @@ class Plugin(KeepKeyPlugin, QtPlugin):
                 'gui': WCKeepkeyInit,
                 'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
             },
+            'keepkey_unpaired': {
+                'gui': WCKeepkeyPair,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
             'keepkey_unlock': {
                 'gui': WCHWUnlock,
                 'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
@@ -377,9 +381,10 @@ class SettingsDialog(WindowModalDialog):
                 client.set_keystore(keystore)
                 if method:
                     getattr(client, method)(*args, **kw_args)
+                features = client.get_features()  # connects, if not yet: unpairing below closes the connection
                 if unpair_after:
                     devmgr.unpair_id(device_id)
-                return client.features
+                return features
 
             thread.add(task, on_success=update)
 
@@ -613,6 +618,42 @@ class SettingsDialog(WindowModalDialog):
 
         # Update information
         invoke_client(None)
+
+
+class WCKeepkeyPair(WalletWizardComponent, Logger):
+    """Connects to the device: listing the devices doesn't, so whether it is initialized is not known before."""
+
+    def __init__(self, parent, wizard):
+        WalletWizardComponent.__init__(self, parent, wizard, title=_('Connecting to hardware'))
+        Logger.__init__(self)
+        self.plugins = wizard.plugins
+        self._busy = True
+
+    def on_ready(self):
+        current_cosigner = self.wizard.current_cosigner(self.wizard_data)
+        device_id = current_cosigner['hardware_uid']
+        client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
+        if client is None:
+            self.error = _("Client for hardware device was unpaired.")
+            self.busy = False
+            return
+        self.wizard.claim_hw_client(client)
+
+        def connect_task(client):
+            try:
+                self.wizard_data['keepkey_initialized'] = client.get_features().initialized
+                self.wizard.requestNext.emit()  # triggers Next GUI thread from event loop
+            except Exception as e:
+                self.error = str(e)
+                self.logger.exception(repr(e))
+            finally:
+                self.busy = False
+
+        t = threading.Thread(target=connect_task, args=(client,), daemon=True)
+        t.start()
+
+    def apply(self):
+        pass
 
 
 class WCKeepkeyInitMethod(WalletWizardComponent):
