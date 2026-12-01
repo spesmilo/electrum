@@ -3,9 +3,10 @@ from .clientbase import KeepKeyClientBase
 
 
 class KeepKeyClient(KeepKeyClientBase, ProtocolMixin, BaseClient):
-    def __init__(self, device, transport, plugin):
-        BaseClient.__init__(self, transport)
-        ProtocolMixin.__init__(self, transport)
+    def __init__(self, device, plugin):
+        # Not ProtocolMixin.__init__, which talks to the device: pair() does that, with the transport it
+        # gets when the device is first used.
+        BaseClient.__init__(self, None)
         KeepKeyClientBase.__init__(self, device, plugin, proto)
 
     def recovery_device(self, *args):
