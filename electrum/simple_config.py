@@ -959,9 +959,11 @@ Warning: setting this to too low will result in lots of payment failures."""),
     # nostr
     NOSTR_RELAYS = ConfigVar(
         'nostr_relays',
-        default='wss://relay.getalby.com/v1,wss://nos.lol,wss://relay.damus.io,wss://brb.io,'
-                'wss://relay.primal.net,wss://ftp.halifax.rwth-aachen.de/nostr,'
-                'wss://eu.purplerelay.com,wss://nostr.einundzwanzig.space,wss://nostr.mom',
+        default='wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net,wss://relay.ditto.pub,'
+                'wss://relay.snort.social,wss://nostr.mom,wss://relay.mostro.network,wss://relay.angor.io,'
+                'wss://nostr.oxtr.dev,wss://purplerelay.com,'
+                'ws://ditto3gnoedy3ld6vh2l6hynla2meuszaggtblxtyhcycgb7a6o3xcad.onion,'
+                'ws://gnostr2jnapk72mnagq3cuykfon73temzp77hcbncn4silgt77boruid.onion',
         type_=str,
         short_desc=lambda: _("Nostr relays"),
         long_desc=lambda: ' '.join([
