@@ -1,6 +1,7 @@
 #
 # BitBox02 Electrum plugin code.
 #
+from functools import wraps
 from typing import TYPE_CHECKING, Dict, Tuple, Optional, List, Any, Callable
 
 import electrum_ecc as ecc
@@ -40,6 +41,31 @@ except ImportError as e:
     requirements_ok = False
 
 
+def map_exceptions(func):
+    """Decorator for the BitBox02Client methods that wait on the user to confirm on the device. Raises UserCancelled
+    if the user cancels the operation:
+    - on the device: the device answers with error code 104 (ERR_USER_ABORT), on which the library raises
+      UserAbortException.
+    - from the host, see BitBox02Client.cancel(): the device cancels the operation, but answers the cancel with NACK,
+      on which the library raises a generic exception. The operation is marked as cancelled, and whatever it raises
+      is taken as the cancel."""
+    @wraps(func)
+    def wrapper(self: 'BitBox02Client', *args, **kwargs):
+        self._cancel_requested = False
+        try:
+            return func(self, *args, **kwargs)
+        except UserCancelled:
+            raise
+        except bitbox_api_protocol.UserAbortException as e:
+            raise UserCancelled() from e
+        except Exception as e:
+            if not self._cancel_requested:
+                raise
+            _logger.info(f'operation cancelled from the host: {e!r}')
+            raise UserCancelled() from e
+    return wrapper
+
+
 class BitBox02Client(HardwareClientBase):
     # The host can cancel an operation the device waits on the user for, see cancel().
     feature_flags = HardwareClientFeature.HOST_CAN_CANCEL_DEVICE_OP
@@ -47,6 +73,7 @@ class BitBox02Client(HardwareClientBase):
     def __init__(self, device: 'Device', config: SimpleConfig, *, plugin: HW_PluginBase):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
         self._client_impl = None  # type: Optional[bitbox02.BitBox02]
+        self._cancel_requested = False  # the operation in progress was cancelled from the host, see map_exceptions
         self.config = config
         if self.config.get("bitbox02") is None:
             bitbox02_config: dict = {
@@ -95,9 +122,11 @@ class BitBox02Client(HardwareClientBase):
     def cancel(self) -> None:
         """Cancels the request that the device waits on the user for, e.g. to confirm a transaction. From any
         thread: while the request waits, on the hwd thread, the library polls the device, and sends the cancel with
-        the next poll. The device cancels it, but answers the cancel with NACK, on which the library raises."""
+        the next poll. The device cancels it, but answers the cancel with NACK, on which the library raises: the
+        operation is marked as cancelled, so that map_exceptions raises UserCancelled instead."""
         if (bitbox02_device := self._client_impl) is not None:
             bitbox02_device.cancel_outstanding_request()
+            self._cancel_requested = True
 
     def has_usable_connection_with_device(self) -> bool:
         if self.bitbox_hid_info is None:
@@ -249,6 +278,7 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device
+    @map_exceptions
     def get_xpub(self, bip32_path: str, xtype: str, *, display: bool = False) -> str:
         self.fail_if_not_initialized()
 
@@ -309,6 +339,7 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def btc_multisig_config(
         self, coin, bip32_path: List[int], wallet: Multisig_Wallet, xtype: str,
     ):
@@ -348,7 +379,7 @@ class BitBox02Client(HardwareClientBase):
                     keypath=account_keypath,
                     name=name,
                 )
-            except bitbox02.DuplicateEntryException:
+            except (bitbox02.DuplicateEntryException, bitbox_api_protocol.UserAbortException):
                 raise
             except Exception:
                 raise UserFacingException(_('Failed to register multisig\naccount configuration on BitBox02'))
@@ -356,6 +387,7 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def show_address(
         self, bip32_path: str, address_type: str, wallet: Deterministic_Wallet
     ) -> str:
@@ -393,6 +425,7 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_transaction(
         self,
         keystore: Hardware_KeyStore,
@@ -547,6 +580,7 @@ class BitBox02Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_message(self, keypath: str, message: bytes, script_type: str) -> bytes:
         try:
             simple_type = {
@@ -556,19 +590,16 @@ class BitBox02Client(HardwareClientBase):
         except KeyError:
             raise UserFacingException(_('The BitBox02 does not support signing messages for this address type: {}').format(script_type))
 
-        try:
-            _a, _b, signature = self._client_impl.btc_sign_msg(
-                self.coin_network_from_electrum_network(),
-                bitbox02.btc.BTCScriptConfigWithKeypath(
-                    script_config=bitbox02.btc.BTCScriptConfig(
-                        simple_type=simple_type,
-                    ),
-                    keypath=bip32.convert_bip32_strpath_to_intpath(keypath),
+        _a, _b, signature = self._client_impl.btc_sign_msg(
+            self.coin_network_from_electrum_network(),
+            bitbox02.btc.BTCScriptConfigWithKeypath(
+                script_config=bitbox02.btc.BTCScriptConfig(
+                    simple_type=simple_type,
                 ),
-                message,
-            )
-        except bitbox_api_protocol.UserAbortException:
-            raise UserCancelled() from None  # rejected on the device
+                keypath=bip32.convert_bip32_strpath_to_intpath(keypath),
+            ),
+            message,
+        )
         return signature
 
 
@@ -614,6 +645,8 @@ class BitBox02_KeyStore(Hardware_KeyStore):
         try:
             with client.device_prompt("Authorize Transaction..."):
                 client.sign_transaction(self, tx, self.get_wallet())
+        except UserCancelled:
+            raise
         except Exception as e:
             self.logger.exception("")
             self.give_error(e)
@@ -631,6 +664,8 @@ class BitBox02_KeyStore(Hardware_KeyStore):
         try:
             with client.device_prompt(_("Showing address ...")):
                 dev_addr = client.show_address(address_path, txin_type, wallet)
+        except UserCancelled:
+            raise
         except Exception as e:
             self.logger.exception("")
             handler.show_error(str(e))
