@@ -29,6 +29,14 @@ except (ImportError, FileNotFoundError) as e:
     logger.warning(e)
     logger.warning('BLE scanning/connectivity will not be available')
 
+# libjade in-process software emulation is optional.
+# It relies on the libjade.so shared library being in LD_LIBRARY_PATH.
+try:
+    from .jade_sw import JadeSoftwareImpl
+except (ImportError, FileNotFoundError) as e:
+    logger.debug(e)
+    logger.debug('libjade Software Jade emulation will not be available')
+
 
 # Default serial connection
 DEFAULT_BAUD_RATE = 115200
@@ -38,6 +46,9 @@ DEFAULT_SERIAL_TIMEOUT = 120
 DEFAULT_BLE_DEVICE_NAME = 'Jade'
 DEFAULT_BLE_SERIAL_NUMBER = None
 DEFAULT_BLE_SCAN_TIMEOUT = 60
+
+# Default libjade connection
+DEFAULT_LIBJADE_TIMEOUT = 5
 
 
 def _hexlify(data):
@@ -64,6 +75,7 @@ def _hexlify(data):
     else:
         return data
 
+
 # NOTE: Removed entirely for electrum - so it is not used silently as a fallback.
 # (hard error preferred in that case)
 # Jade repo api will be improved to make enabling this function more explicit
@@ -87,10 +99,12 @@ def _hexlify(data):
 #         Returns
 #         -------
 #         dict
-#             with single key 'body', whose value is the json returned from the call
-#
+#             with single key 'body', whose value is the data returned from the call
+#             NOTE: if 'accept' is 'json' this will be nested json, otherwise a single
+#             text/bytes field.
 #         """
-#         logger.debug('_http_request: {}'.format(params))
+#         logger.debug(f'_http_request: {params}')
+#         use_json = params.get('accept') in ['json', 'application/json']
 #
 #         # Use the first non-onion url
 #         url = [url for url in params['urls'] if not url.endswith('.onion')][0]
@@ -99,21 +113,21 @@ def _hexlify(data):
 #             assert 'data' not in params, 'Cannot pass body to requests.get'
 #             def http_call_fn(): return requests.get(url)
 #         elif params['method'] == 'POST':
-#             data = json.dumps(params['data'])
+#             data = json.dumps(params['data']) if use_json else params['data']
 #             def http_call_fn(): return requests.post(url, data)
 #         else:
-#             raise JadeError(1, "Only GET and POST methods supported", params['method'])
+#             raise JadeError(1, 'Only GET and POST methods supported', params['method'])
 #
 #         try:
 #             f = http_call_fn()
-#             logger.debug("http_request received reply: {}".format(f.text))
+#             logger.debug(f'http_request received reply length {len(f.content)}'
+#                          f' and encoding {f.encoding}')
 #
 #             if f.status_code != 200:
-#                 logger.error("http error {} : {}".format(f.status_code, f.text))
+#                 logger.error(f'http error {f.status_code}')
 #                 raise ValueError(f.status_code)
 #
-#             assert params['accept'] == 'json'
-#             f = f.json()
+#             f = f.json() if use_json else f.text if f.encoding else f.content
 #         except Exception as e:
 #             logging.error(e)
 #             f = None
@@ -123,31 +137,6 @@ def _hexlify(data):
 # except ImportError as e:
 #     logger.info(e)
 #     logger.info('Default _http_requests() function will not be available')
-
-def generate_dump():
-    while True:
-        try:
-            with socket.create_connection(("localhost", 4444)) as s:
-                output = b""
-                while b"Open On-Chip Debugger" not in output:
-                    data = s.recv(1024)
-                    if not data:
-                        continue
-                    output += data
-
-                s.sendall(b"esp gcov dump\n")
-
-                output = b""
-                while b"Targets disconnected." not in output:
-                    data = s.recv(1024)
-                    if not data:
-                        continue
-                    output += data
-                s.sendall(b"resume\n")
-                time.sleep(1)
-            return
-        except ConnectionRefusedError:
-            pass
 
 
 class JadeAPI:
@@ -177,7 +166,7 @@ class JadeAPI:
 
     def __exit__(self, exc_type, exc, tb):
         if (exc_type):
-            logger.info("Exception causing JadeAPI context exit.")
+            logger.info('Exception causing JadeAPI context exit.')
             logger.info(exc_type)
             logger.info(exc)
             traceback.print_tb(tb)
@@ -254,6 +243,31 @@ class JadeAPI:
                                         scan_timeout, loop)
         return JadeAPI(impl)
 
+    @staticmethod
+    def create_libjade(timeout=None):
+        """
+        Create a JadeAPI object using libjade (in-process software emulation).
+        WARNING: libjade is BETA and should not be used with real funds.
+        NOTE: raises JadeError if libjade dependencies not installed.
+
+        Parameters
+        ----------
+        timeout : int, optional
+            The read timeout when awaiting messages (Uses 5s if not given).
+
+        Returns
+        -------
+        JadeAPI
+            API object configured to use libjade.
+            NOTE: The caller must call 'connect()' before using the instance.
+
+        Raises
+        ------
+        JadeError if libjade is not available (libjade.so not installed)
+        """
+        impl = JadeInterface.create_libjade(timeout)
+        return JadeAPI(impl)
+
     def connect(self):
         """
         Try to connect the underlying transport interface (eg. serial, ble, etc.)
@@ -313,8 +327,9 @@ class JadeAPI:
         NOTE: interface must be 'connected'.
 
         If the call returns an 'http_request' structure, this is handled here and the http
-        call is made, and the result is passed into the rpc method given in 'on reply', by
-        calling this function recursively.
+        call is made, and the result is passed into the rpc method given in 'on reply'.
+        (This is repeated as many times as necessary, until a result other than an 'http_request'
+        is returned.)
 
         Parameters
         ----------
@@ -345,33 +360,41 @@ class JadeAPI:
         dict
             The reply from the rpc call.
             NOTE: will return the last/final reply after a sequence of calls, where 'http_request'
-            was returned and remote data was fetched and passed into s subsequent call.
+            was returned and remote data was fetched and passed into a subsequent call.
         """
-        newid = inputid if inputid else str(random.randint(100000, 999999))
-        request = self.jade.build_request(newid, method, params)
-        reply = self.jade.make_rpc_call(request, long_timeout)
-        result = self._get_result_or_raise_error(reply)
+        make_http_request = http_request_fn
+        while True:
+            newid = inputid if inputid else str(random.randint(100000, 999999))
+            request = self.jade.build_request(newid, method, params)
+            reply = self.jade.make_rpc_call(request, long_timeout)
+            result = self._get_result_or_raise_error(reply)
 
-        # The Jade can respond with a request for interaction with a remote
-        # http server. This is used for interaction with the pinserver but the
-        # code below acts as a dumb proxy and simply makes the http request and
-        # forwards the response back to the Jade.
-        # Note: the function called to make the http-request can be passed in,
-        # or it can default to the simple _http_request() function above, if available.
-        if isinstance(result, collections.abc.Mapping) and 'http_request' in result:
-            this_module = sys.modules[__name__]
-            make_http_request = http_request_fn or getattr(this_module, '_http_request', None)
-            assert make_http_request, 'Default _http_request() function not available'
+            # Return most results immediately
+            if not isinstance(result, collections.abc.Mapping) or 'http_request' not in result:
+                return result
 
+            # The Jade can respond with a request for interaction with a remote
+            # http server. This is used for example in the interaction with the pinserver
+            # but the code here acts as a dumb proxy and simply makes the http request and
+            # forwards the response back to the Jade.
+            # Note: the function called to make the http-request can be passed in,
+            # or it can default to the simple _http_request() function above, if available.
+
+            # Find default http_request fn if needed
+            if not make_http_request:
+                this_module = sys.modules[__name__]
+                make_http_request = getattr(this_module, '_http_request', None)
+                assert make_http_request, 'Default _http_request() function not available'
+
+            # Make the http request
             http_request = result['http_request']
             http_response = make_http_request(http_request['params'])
-            return self._jadeRpc(
-                http_request['on-reply'],
-                http_response['body'],
-                http_request_fn=make_http_request,
-                long_timeout=long_timeout)
 
-        return result
+            # Loop and call Jade with the result
+            method = http_request['on-reply']
+            # If an error occurs, typically the 'error' key will be populated
+            assert 'body' in http_response, http_response
+            params = http_response['body']
 
     def ping(self):
         """
@@ -459,7 +482,7 @@ class JadeAPI:
         return self._jadeRpc('logout')
 
     def ota_update(self, fwcmp, fwlen, chunksize, fwhash=None, patchlen=None, cb=None,
-                   gcov_dump=False):
+                   extended_replies=False, gcov_dump=False):
         """
         RPC call to attempt to update the unit's firmware.
 
@@ -489,9 +512,15 @@ class JadeAPI:
         cb : function, optional
             Callback function accepting two integers - the amount of compressed firmware sent thus
             far, and the total length of the compressed firmware to send.
+            If 'extended_replies' was set, this callback is also passed the extended data included
+            in the replies, if not this is None.
             If passed, this function is invoked each time a fw chunk is successfully uploaded and
             ack'd by the hw, to notify of upload progress.
             Defaults to None, and nothing is called to report upload progress.
+        extended_replies: bool, optional
+            If set Jade may return additional progress data with each data chunk uploaded, which is
+            then passed to any progress callback as above.  If not no additional data is returned
+            or passed.
 
         Returns
         -------
@@ -510,7 +539,8 @@ class JadeAPI:
         ota_method = 'ota'
         params = {'fwsize': fwlen,
                   'cmpsize': cmplen,
-                  'cmphash': cmphash}
+                  'cmphash': cmphash,
+                  'extended_replies': extended_replies}
 
         if fwhash is not None:
             params['fwhash'] = fwhash
@@ -529,14 +559,13 @@ class JadeAPI:
             length = min(remaining, chunksize)
             chunk = bytes(fwcmp[written:written + length])
             result = self._jadeRpc('ota_data', chunk)
-            assert result is True
             written += length
 
-            if (cb):
-                cb(written, cmplen)
+            have_extended_reply = isinstance(result, dict)
+            assert result is True or (extended_replies and have_extended_reply)
 
-        if gcov_dump:
-            self.run_remote_gcov_dump()
+            if (cb):
+                cb(written, cmplen, result if have_extended_reply else None)
 
         # All binary data uploaded
         return self._jadeRpc('ota_complete')
@@ -556,19 +585,14 @@ class JadeAPI:
 
     def run_remote_gcov_dump(self):
         """
-        RPC call to run in-built gcov-dump.
-        NOTE: Only available in a DEBUG build of the firmware.
+        Deprecated, has no effect.
 
         Returns
         -------
         bool
             Always True.
         """
-        result = self._jadeRpc('debug_gcov_dump', long_timeout=True)
-        time.sleep(0.5)
-        generate_dump()
-        time.sleep(2)
-        return result
+        return True
 
     def capture_image_data(self, check_qr=False):
         """
@@ -596,7 +620,7 @@ class JadeAPI:
         RPC call to scan a passed image and return any data extracted from any qr image.
         Exercises the camera image capture, but ignores result and uses passed image instead.
         See also capture_image_data() above.
-        NOTE: Only available in a DEBUG build of the firmware.
+        NOTE: Only available in custom-configured DEBUG builds of the firmware.
 
         Parameters
         ----------
@@ -702,6 +726,64 @@ class JadeAPI:
                   'index': index,
                   'pubkey': pubkey}
         return self._jadeRpc('get_bip85_bip39_entropy', params)
+
+    def show_bip85_bip39_entropy(self, num_words, index, pubkey):
+        """
+        RPC call to show bip85-bip39 entropy as a qr code.
+
+        Parameters
+        ----------
+        num_words : int
+            The number of words the entropy is required to produce.
+
+        index : int
+            The index to use in the bip32 path to calculate the entropy.
+
+        pubkey: 33-bytes
+            The host ephemeral pubkey to use to generate a shared ecdh secret to use as an AES key
+            to encrypt the returned entropy.
+
+        Returns
+        -------
+        bool
+            True on success.
+        """
+        params = {'num_words': num_words,
+                  'index': index,
+                  'pubkey': pubkey}
+        return self._jadeRpc('show_bip85_bip39_entropy', params)
+
+    def get_bip85_rsa_entropy(self, key_bits, index, pubkey):
+        """
+        RPC call to fetch encrypted bip85-rsa entropy.
+        NOTE: Only available in a DEBUG build of the firmware.
+
+        Parameters
+        ----------
+        key_bits: int
+            The size of the RSA key.
+
+        index : int
+            The index to use in the bip32 path to calculate the entropy.
+
+        pubkey: 33-bytes
+            The host ephemeral pubkey to use to generate a shared ecdh secret to use as an AES key
+            to encrypt the returned entropy.
+
+        Returns
+        -------
+        dict
+            pubkey - 33-bytes, Jade's ephemeral pubkey used to generate a shared ecdh secret used as
+            an AES key to encrypt the returned entropy
+            encrypted - bytes, the requested bip85 rsa entropy, AES encrypted with the first key
+            derived from the ecdh shared secret, prefixed with the iv
+            hmac - 32-bytes, the hmac of the encrypted buffer, using the second key derived from the
+            ecdh shared secret
+        """
+        params = {'key_bits': key_bits,
+                  'index': index,
+                  'pubkey': pubkey}
+        return self._jadeRpc('get_bip85_rsa_entropy', params)
 
     def set_pinserver(self, urlA=None, urlB=None, pubkey=None, cert=None):
         """
@@ -1048,6 +1130,14 @@ class JadeAPI:
             Name to use to identify this descriptor wallet registration record.
             If a registration record exists with the name given, that record is overwritten.
 
+        descriptor_script : string
+            The text of the output descriptor as a BIP 388 wallet policy.
+
+        datavalues : dict
+            A dict of BIP 388 key placeholders (e.g. "@1") to key expressions. For
+            Liquid confidential descriptors, the blinding key placeholder used
+            in the "ct()" wrapper must be named "@B".
+
         Returns
         -------
         bool
@@ -1148,7 +1238,7 @@ class JadeAPI:
                      ae_host_commitment=None, ae_host_entropy=None):
         """
         RPC call to format and sign the given message, using the given bip32 path.
-        Supports RFC6979 and anti-exfil signatures.
+        Supports RFC6979 and Anti-Exfil signatures.
 
         Parameters
         ----------
@@ -1208,6 +1298,70 @@ class JadeAPI:
         """
         params = {'message_file': message_file}
         return self._jadeRpc('sign_message', params)
+
+    def get_bip85_pubkey(self, key_type, key_bits, index):
+        """
+        RPC call to fetch a bip85-derived pubkey.
+
+        Parameters
+        ----------
+        key_type : string
+            The type of key to be derived.
+            At this time only 'RSA' is supported.
+
+        key_bits : int
+            The number of bits in the desired key.  Must be valid for the key type.
+            At this time must be 1024, 2048, 3096 or 4092
+
+        index : int
+            The index to use in the bip32 path to calculate the entropy to generate the key.
+
+        Returns
+        -------
+        string
+            PEM file of the public key derived.
+        """
+        params = {'key_type': key_type,
+                  'key_bits': key_bits,
+                  'index': index}
+        return self._jadeRpc('get_bip85_pubkey', params)
+
+    def sign_bip85_digests(self, key_type, key_bits, index, digests):
+        """
+        RPC call to sign digests with a bip85-derived key.
+
+        Parameters
+        ----------
+        key_type : string
+            The type of key to be derived.
+            At this time only 'RSA' is supported.
+
+        key_bits : int
+            The number of bits in the desired key.  Must be valid for the key type.
+            At this time must be 1024, 2048, 3096 or 4092
+
+        index : int
+            The index to use in the bip32 path to calculate the entropy to generate the key.
+
+        digests : [bytes]
+            An array of digests to sign.  The maximum number of digests that can be signed in a
+            single call depends upon the key (and hence signature) size.
+            key_bits    max digests
+             1024        8
+             2048        8
+             3072        6
+             4096        4
+
+        Returns
+        -------
+        [bytes]
+            Array of signatures, same size as input digests array
+        """
+        params = {'key_type': key_type,
+                  'key_bits': key_bits,
+                  'index': index,
+                  'digests': digests}
+        return self._jadeRpc('sign_bip85_digests', params)
 
     def get_identity_pubkey(self, identity, curve, key_type, index=0):
         """
@@ -1499,10 +1653,9 @@ class JadeAPI:
                   'multisig_name': multisig_name}
         return self._jadeRpc('get_commitments', params)
 
-    def _send_tx_inputs(self, base_id, inputs, use_ae_signatures):
+    def _send_tx_inputs(self, base_id, inputs, use_ae_signatures=False, use_legacy=False):
         """
         Helper call to send the tx inputs to Jade for signing.
-        Handles legacy RFC6979 signatures, as well as the Anti-Exfil protocol.
 
         Parameters
         ----------
@@ -1512,24 +1665,34 @@ class JadeAPI:
         inputs : [dict]
             The tx inputs - see `sign_tx()` / `sign_liquid_tx()` for details.
 
-        use_ae_signatures : bool
-            Whether to use the anti-exfil protocol to generate the signatures
+        use_ae_signatures : bool, optional
+            Whether to use the Anti-Exfil protocol to generate the signatures. Anti-Exfil
+            is enabled per-input by the presence of ae_host_commitment/ae_host_entropy.
+            Defaults to False.
+
+        use_legacy : bool, optional
+            Whether to use the legacy signing protocol to generate the signatures.
+            This protocol is deprecated and will be removed in a future firmware release.
+            This must be False to sign taproot inputs.
+            Defaults to False.
 
         Returns
         -------
         1. if use_ae_signatures is False
-        [bytes]
-            An array of signatures corresponding to the array of inputs passed.
-            The signatures are in DER format with the sighash appended.
-            'None' placeholder elements are used for inputs not requiring a signature.
+        [bytes,]
+            A list of signatures for each input given.
+            'None' is returned for any input that does not require a signature.
 
         2. if use_ae_signatures is True
-        [(32-bytes, bytes)]
-            An array of pairs of signer-commitments and signatures corresponding to the inputs.
-            The signatures are in DER format with the sighash appended.
-            (None, None) placeholder elements are used for inputs not requiring a signature.
+        [(bytes, bytes),]
+            A list of (32 byte signer-commitment, signature) tuples for each input given.
+            '(None, sig)' is returned for any input where Anti-Exfil was not requested.
+            '(None, None)' is returned for any input that does not require a signature.
+
+        The signatures are either in DER format with the sighash appended, or
+        (for taproot inputs) 64/65 byte BIP 0341 Schnorr signatures.
         """
-        if use_ae_signatures:
+        if not use_legacy:
             # Anti-exfil protocol:
             # We send one message per input (which includes host-commitment *but
             # not* the host entropy) and receive the signer-commitment in reply.
@@ -1542,7 +1705,12 @@ class JadeAPI:
             for txinput in inputs:
                 # ae-protocol - do not send the host entropy immediately
                 txinput = txinput.copy() if txinput else {}  # shallow copy
-                host_ae_entropy_values.append(txinput.pop('ae_host_entropy', None))
+                ae_host_entropy = txinput.pop('ae_host_entropy', None)
+                if not use_ae_signatures:
+                    if ae_host_entropy or txinput.get('ae_host_commitment', None):
+                        msg = 'Anti-Exfil host data present but use_ae_signatures=false'
+                        raise JadeError(1, msg, 'tx_input')
+                host_ae_entropy_values.append(ae_host_entropy)
 
                 base_id += 1
                 input_id = str(base_id)
@@ -1559,7 +1727,12 @@ class JadeAPI:
                 signatures.append(reply)
 
             assert len(signatures) == len(inputs)
-            return list(zip(signer_commitments, signatures))
+            if use_ae_signatures:
+                return list(zip(signer_commitments, signatures))
+            # Since AE host data was not allowed, we should not have
+            # received any signer commitments
+            assert all(not sc for sc in signer_commitments)
+            return signatures
         else:
             # Legacy protocol:
             # We send one message per input - without expecting replies.
@@ -1568,7 +1741,8 @@ class JadeAPI:
             # Then receive all n replies for the n signatures.
             # NOTE: *NOT* a sequence of n blocking rpc calls.
             # NOTE: at some point this flow should be removed in favour of the one
-            # above, albeit without passing anti-exfil entropy or commitment data.
+            # above.
+            assert not use_ae_signatures, 'Can not use Anti-Exfil with legacy sign_tx'
 
             # Send all n inputs
             requests = []
@@ -1595,7 +1769,7 @@ class JadeAPI:
             return signatures
 
     def sign_liquid_tx(self, network, txn, inputs, commitments, change, use_ae_signatures=False,
-                       asset_info=None, additional_info=None):
+                       asset_info=None, additional_info=None, use_legacy=False):
         """
         RPC call to sign a liquid transaction.
 
@@ -1610,28 +1784,37 @@ class JadeAPI:
         inputs : [dict]
             The tx inputs.
                 If signing this input, should contain keys:
-                is_witness, bool - whether this is a segwit input
-                script, bytes- the redeem script
-                path, [int] - the bip32 path to sign with
+                is_witness, bool - Whether this is a segwit input
+                script, bytes - The redeem script
+                path, [int] - The bip32 path to sign with
                 value_commitment, 33-bytes - The value commitment of the input
 
-                This is optional if signing this input:
-                sighash, int - The sighash to use, defaults to 0x01 (SIGHASH_ALL)
+                This is optional:
+                sighash, int - The sighash to use, defaults to 0x0 (SIGHASH_DEFAULT) for
+                               taproot inputs, or 0x01 (SIGHASH_ALL) for other input types.
+
+                This is required for all inputs if any taproot input is being signed,
+                otherwise it can be ommmitted:
+                scriptpubkey, bytes - The scriptpubkey
 
                 These are only required for Anti-Exfil signatures:
                 ae_host_commitment, 32-bytes - The host-commitment for Anti-Exfil signatures
                 ae_host_entropy, 32-bytes - The host-entropy for Anti-Exfil signatures
+                Note that ae_host_commitment/ae_host_entropy must be empty for taproot inputs.
 
                 These are only required for advanced transactions, eg. swaps, and only when the
                 inputs need unblinding.
                 Not needed for vanilla send-payment/redeposit etc:
-                abf, 32-bytes - asset blinding factor
-                asset_id, 32-bytes - the unblinded asset-id
-                asset_generator, 33-bytes - the (blinded) asset-generator
-                vbf, 32-bytes - the value blinding factor
+                abf, 32-bytes - Asset blinding factor
+                asset_id, 32-bytes - The unblinded asset-id
+                asset_generator, 33-bytes - The (blinded) asset-generator (asset commitment)
+                vbf, 32-bytes - The value blinding factor
                 value, int - the unblinded sats value of the input
 
-                If not signing this input a null or an empty dict can be passed.
+                If not signing this input a null or an empty dict can be passed,
+                except in the case that any input being signed is taproot. For taproot
+                signing, 'scriptpubkey', 'value_commitment' and 'asset_generator' are
+                required for all inputs.
 
         commitments : [dict]
             An array sized for the number of outputs.
@@ -1650,7 +1833,8 @@ class JadeAPI:
             See `get_receive_address()`
 
         use_ae_signatures : bool, optional
-            Whether to use the anti-exfil protocol to generate the signatures.
+            Whether to use the Anti-Exfil protocol to generate the signatures. Anti-Exfil
+            is enabled per-input by the presence of ae_host_commitment/ae_host_entropy.
             Defaults to False.
 
         asset_info : [dict], optional
@@ -1672,19 +1856,27 @@ class JadeAPI:
             'satoshi' (int) showing net movement of assets into the wallet (ie. sum of wallet
             outputs per asset, excluding any change outputs).
 
+        use_legacy : bool, optional
+            Whether to use the legacy signing protocol to generate the signatures.
+            This protocol is deprecated and will be removed in a future firmware release.
+            This must be False to sign taproot inputs.
+            Defaults to False.
+
         Returns
         -------
         1. if use_ae_signatures is False
-        [bytes]
-            An array of signatures corresponding to the array of inputs passed.
-            The signatures are in DER format with the sighash appended.
-            'None' placeholder elements are used for inputs not requiring a signature.
+        [bytes,]
+            A list of signatures for each input given.
+            'None' is returned for any input that does not require a signature.
 
         2. if use_ae_signatures is True
-        [(32-bytes, bytes)]
-            An array of pairs of signer-commitments and signatures corresponding to the inputs.
-            The signatures are in DER format with the sighash appended.
-            (None, None) placeholder elements are used for inputs not requiring a signature.
+        [(bytes, bytes),]
+            A list of (32 byte signer-commitment, signature) tuples for each input given.
+            '(None, sig)' is returned for any inputs where Anti-Exfil was not requested.
+            '(None, None)' is returned for any input that does not require a signature.
+
+        The signatures are either in DER format with the sighash appended, or
+        (for taproot inputs) 64/65 byte BIP 0341 Schnorr signatures.
         """
         # 1st message contains txn and number of inputs we are going to send.
         # Reply ok if that corresponds to the expected number of inputs (n).
@@ -1693,7 +1885,7 @@ class JadeAPI:
                   'txn': txn,
                   'num_inputs': len(inputs),
                   'trusted_commitments': commitments,
-                  'use_ae_signatures': use_ae_signatures,
+                  'use_ae_signatures': not use_legacy,
                   'change': change,
                   'asset_info': asset_info,
                   'additional_info': additional_info}
@@ -1702,9 +1894,9 @@ class JadeAPI:
         assert reply
 
         # Send inputs and receive signatures
-        return self._send_tx_inputs(base_id, inputs, use_ae_signatures)
+        return self._send_tx_inputs(base_id, inputs, use_ae_signatures, use_legacy)
 
-    def sign_tx(self, network, txn, inputs, change, use_ae_signatures=False):
+    def sign_tx(self, network, txn, inputs, change, use_ae_signatures=False, use_legacy=False):
         """
         RPC call to sign a btc transaction.
 
@@ -1729,11 +1921,13 @@ class JadeAPI:
                 path, [int] - the bip32 path to sign with
 
                 This is optional if signing this input:
-                sighash, int - The sighash to use, defaults to 0x01 (SIGHASH_ALL)
+                sighash, int - The sighash to use, defaults to 0x0 (SIGHASH_DEFAULT) for
+                               p2tr inputs, or 0x01 (SIGHASH_ALL) for other input types.
 
                 These are only required for Anti-Exfil signatures:
                 ae_host_commitment, 32-bytes - The host-commitment for Anti-Exfil signatures
                 ae_host_entropy, 32-bytes - The host-entropy for Anti-Exfil signatures
+                Note that ae_host_commitment/ae_host_entropy must be empty for taproot inputs.
 
         change : [dict]
             An array sized for the number of outputs.
@@ -1744,22 +1938,32 @@ class JadeAPI:
             Populated elements should contain sufficient data to generate the wallet address.
             See `get_receive_address()`
 
-        use_ae_signatures : bool
-            Whether to use the anti-exfil protocol to generate the signatures
+        use_ae_signatures : bool, optional
+            Whether to use the Anti-Exfil protocol to generate the signatures. Anti-Exfil
+            is enabled per-input by the presence of ae_host_commitment/ae_host_entropy.
+            Defaults to False.
+
+        use_legacy : bool, optional
+            Whether to use the legacy signing protocol to generate the signatures.
+            This protocol is deprecated and will be removed in a future firmware release.
+            This must be False to sign taproot inputs.
+            Defaults to False.
 
         Returns
         -------
         1. if use_ae_signatures is False
-        [bytes]
-            An array of signatures corresponding to the array of inputs passed.
-            The signatures are in DER format with the sighash appended.
-            'None' placeholder elements are used for inputs not requiring a signature.
+        [bytes,]
+            A list of signatures for each input given.
+            'None' is returned for any input that does not require a signature.
 
         2. if use_ae_signatures is True
-        [(32-bytes, bytes)]
-            An array of pairs of signer-commitments and signatures corresponding to the inputs.
-            The signatures are in DER format with the sighash appended.
-            (None, None) placeholder elements are used for inputs not requiring a signature.
+        [(bytes, bytes),]
+            A list of (32 byte signer-commitment, signature) tuples for each input given.
+            '(None, sig)' is returned for any input where Anti-Exfil was not requested.
+            '(None, None)' is returned for any input that does not require a signature.
+
+        The signatures are either in DER format with the sighash appended, or
+        (for taproot inputs) 64/65 byte BIP 0341 Schnorr signatures.
         """
         # 1st message contains txn and number of inputs we are going to send.
         # Reply ok if that corresponds to the expected number of inputs (n).
@@ -1767,16 +1971,16 @@ class JadeAPI:
         params = {'network': network,
                   'txn': txn,
                   'num_inputs': len(inputs),
-                  'use_ae_signatures': use_ae_signatures,
+                  'use_ae_signatures': not use_legacy,
                   'change': change}
 
         reply = self._jadeRpc('sign_tx', params, str(base_id))
         assert reply
 
         # Send inputs and receive signatures
-        return self._send_tx_inputs(base_id, inputs, use_ae_signatures)
+        return self._send_tx_inputs(base_id, inputs, use_ae_signatures, use_legacy)
 
-    def sign_psbt(self, network, psbt):
+    def sign_psbt(self, network, psbt, additional_info=None):
         """
         RPC call to sign a passed psbt as required
 
@@ -1788,6 +1992,9 @@ class JadeAPI:
         psbt : bytes
             The psbt formatted as bytes
 
+        additional_info: dict, optional
+            Extra data about the transaction.  See sign_liquid_tx for details.
+
         Returns
         -------
         bytes
@@ -1795,6 +2002,8 @@ class JadeAPI:
         """
         # Send PSBT message
         params = {'network': network, 'psbt': psbt}
+        if additional_info:
+            params['additional_info'] = additional_info
         msgid = str(random.randint(100000, 999999))
         request = self.jade.build_request(msgid, 'sign_psbt', params)
         self.jade.write_request(request)
@@ -1823,18 +2032,18 @@ class JadeAPI:
 
 class JadeInterface:
     """
-    Mid-level interface to Jade
-    Wraps either a serial or a ble connection
+    Mid-level interface to Jade.
+    Wraps either a serial or ble connection, or an in-process libjade instance.
     Calls to send and receive bytes and cbor messages over the interface.
 
     Either:
      a) use wrapped with JadeAPI
     (recommended)
     or:
-     b) use with JadeInterface.create_[serial|ble]() as jade:
+     b) use with JadeInterface.create_[serial|ble|libjade]() as jade:
           ...
     or:
-     c) use JadeInterface.create_[serial|ble], then call connect() before
+     c) use JadeInterface.create_[serial|ble|libjade], then call connect() before
         using, and disconnect() when finished
     (caveat cranium)
     or:
@@ -1852,7 +2061,7 @@ class JadeInterface:
 
     def __exit__(self, exc_type, exc, tb):
         if (exc_type):
-            logger.info("Exception causing JadeInterface context exit.")
+            logger.info('Exception causing JadeInterface context exit.')
             logger.info(exc_type)
             logger.info(exc)
             traceback.print_tb(tb)
@@ -1931,13 +2140,38 @@ class JadeInterface:
         JadeError if BLE backend not available (ie. BLE dependencies not installed)
         """
         this_module = sys.modules[__name__]
-        if not hasattr(this_module, "JadeBleImpl"):
-            raise JadeError(1, "BLE support not installed", None)
+        if not hasattr(this_module, 'JadeBleImpl'):
+            raise JadeError(1, 'BLE support not installed', None)
 
         impl = JadeBleImpl(device_name or DEFAULT_BLE_DEVICE_NAME,
                            serial_number or DEFAULT_BLE_SERIAL_NUMBER,
                            scan_timeout or DEFAULT_BLE_SCAN_TIMEOUT,
                            loop=loop)
+        return JadeInterface(impl)
+
+    @staticmethod
+    def create_libjade(timeout=None):
+        """
+        Create a JadeInterface object object using libjade (in-process software emulation).
+        WARNING: libjade is BETA and should not be used with real funds.
+        NOTE: raises JadeError if libjade dependencies not installed.
+
+        Parameters
+        ----------
+        timeout : int, optional
+            The read timeout when awaiting messages (Uses 5s if not given).
+
+        Returns
+        -------
+        JadeInterface
+            Interface object configured to use the libjade.
+            NOTE: The caller must call 'connect()' before using the instance.
+        """
+        this_module = sys.modules[__name__]
+        if not hasattr(this_module, "JadeSoftwareImpl"):
+            raise JadeError(1, "libjade support not installed", None)
+
+        impl = JadeSoftwareImpl(timeout or DEFAULT_LIBJADE_TIMEOUT)
         return JadeInterface(impl)
 
     def connect(self):
@@ -1968,7 +2202,7 @@ class JadeInterface:
         Log any/all outstanding messages/data.
         NOTE: can run indefinitely if data is arriving constantly.
         """
-        logger.warning("Draining interface...")
+        logger.warning('Draining interface...')
         drained = bytearray()
         finished = False
 
@@ -1980,12 +2214,12 @@ class JadeInterface:
             if finished or byte_ == b'\n' or len(drained) > 256:
                 try:
                     device_logger.warning(drained.decode('utf-8'))
-                except Exception as e:
+                except Exception as _:
                     # Dump the bytes raw and as hex if decoding as utf-8 failed
-                    device_logger.warning("Raw:")
+                    device_logger.warning('Raw:')
                     device_logger.warning(drained)
-                    device_logger.warning("----")
-                    device_logger.warning("Hex dump:")
+                    device_logger.warning('----')
+                    device_logger.warning('Hex dump:')
                     device_logger.warning(drained.hex())
 
                 # Clear and loop to continue collecting
@@ -2013,9 +2247,9 @@ class JadeInterface:
         dict
             The request object as a dict
         """
-        request = {"method": method, "id": input_id}
+        request = {'method': method, 'id': input_id}
         if params is not None:
-            request["params"] = params
+            request['params'] = params
         return request
 
     @staticmethod
@@ -2034,12 +2268,9 @@ class JadeInterface:
             The request formatted as cbor message bytes
         """
         dump = cbor.dumps(request)
-        len_dump = len(dump)
-        if 'method' in request and 'ota_data' in request['method']:
-            msg = 'Sending ota_data message {} as cbor of size {}'.format(request['id'], len_dump)
-            logger.info(msg)
-        else:
-            logger.info('Sending: {} as cbor of size {}'.format(_hexlify(request), len_dump))
+        logger.info(f'Sending {request["method"]} request {request["id"]} length {len(dump)}')
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(f'Sending: {_hexlify(request)}')
         return dump
 
     def write(self, bytes_):
@@ -2056,9 +2287,9 @@ class JadeInterface:
         int
             The number of bytes written
         """
-        logger.debug("Sending: {} bytes".format(len(bytes_)))
+        # logger.debug(f'Sending: {len(bytes_)} bytes')
         wrote = self.impl.write(bytes_)
-        logger.debug("Sent: {} bytes".format(len(bytes_)))
+        # logger.debug(f'Sent: {len(bytes_)} bytes')
         return wrote
 
     def write_request(self, request):
@@ -2084,9 +2315,9 @@ class JadeInterface:
         bytes
             The bytes received
         """
-        logger.debug("Reading {} bytes...".format(n))
-        bytes_ = self.impl.read(n)
-        logger.debug("Received: {} bytes".format(len(bytes_)))
+        # logger.debug(f'Reading {n} bytes...')
+        bytes_ = self.impl.read(n) if n else bytes()
+        # logger.debug(f'Received: {len(bytes_)} bytes')
         return bytes_
 
     def readable(self):
@@ -2122,7 +2353,9 @@ class JadeInterface:
             if isinstance(message, collections.abc.Mapping):
                 # A message response (to a prior request)
                 if 'id' in message:
-                    logger.info("Received msg: {}".format(_hexlify(message)))
+                    logger.info(f'Received reply {message["id"]}')
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(f'Received: {_hexlify(message)}')
                     return message
 
                 # A log message - handle as normal
@@ -2130,7 +2363,7 @@ class JadeInterface:
                     response = message['log']
                     log_method = device_logger.error
                     try:
-                        response = message['log'].decode("utf-8")
+                        response = message['log'].decode('utf-8')
                         log_methods = {
                             'E': device_logger.error,
                             'W': device_logger.warning,
@@ -2142,12 +2375,12 @@ class JadeInterface:
                             lvl = response[0]
                             log_method = log_methods.get(lvl, device_logger.error)
                     except Exception as e:
-                        logger.error('Error processing log message: {}'.format(e))
-                    log_method('>> {}'.format(response))
+                        logger.error(f'Error processing log message: {e}')
+                    log_method(f'>> {response}')
                     continue
 
             # Unknown/unhandled/unexpected message
-            logger.error("Unhandled message received")
+            logger.error('Unhandled message received')
             device_logger.error(message)
 
     def read_response(self, long_timeout=False):
@@ -2171,7 +2404,7 @@ class JadeInterface:
         while True:
             try:
                 return self.read_cbor_message()
-            except EOFError as e:
+            except EOFError as _:
                 if not long_timeout:
                     raise
 
