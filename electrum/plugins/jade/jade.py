@@ -12,7 +12,7 @@ from electrum.transaction import PartialTransaction, Transaction
 from electrum.wallet import Multisig_Wallet
 from electrum.util import UserFacingException
 from electrum.logging import get_logger
-from electrum.plugin import runs_in_hwd_thread, Device, DeviceTransport
+from electrum.plugin import runs_in_hwd_thread, Device, DeviceTransport, HardwareClientFeature
 from electrum.network import Network
 
 from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, with_paired_device, DeviceNotInitialized
@@ -131,7 +131,7 @@ def _http_request(params):
 class Jade_Client(HardwareClientBase):
     """Doesn't connect when it is created: pair() connects, through the handler, when the device is
     first used."""
-    connects_without_interaction = True
+    feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     @staticmethod
     def _network() -> str:

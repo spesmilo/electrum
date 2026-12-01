@@ -12,7 +12,8 @@ from electrum import util
 from electrum import plugin as plugin_module
 from electrum.crypto import sha256
 from electrum.plugin import (Plugins, IncorrectPluginHash, PluginMetadata, DeviceMgr, _hwd_comms_executor,
-                             runs_in_hwd_thread, run_in_hwd_thread, DeviceUnpairableError, CannotAutoSelectDevice)
+                             runs_in_hwd_thread, run_in_hwd_thread, DeviceUnpairableError, CannotAutoSelectDevice,
+                             HardwareClientFeature)
 from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase, constant_handler_delegate
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.zip_importer import MemoryZipImporter
@@ -231,7 +232,7 @@ class FakeClient(HardwareClientBase):
 class FakeLazyClient(FakeClient):
     """Like a Ledger or Coldcard client: doesn't connect when it is created, and connecting needs no user
     interaction. The device reports device_soft_device_id once connected."""
-    connects_without_interaction = True
+    feature_flags = FakeClient.feature_flags | HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, plugin: FakePlugin, id_: str, device_soft_device_id: str, *, connect_error: Exception = None):
         FakeClient.__init__(self, plugin, id_)
@@ -551,7 +552,7 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertIsNone(self.devmgr.get_bound_client(unknown_root))
 
     def test_client_with_concurrent_roots_keeps_the_other_roots(self):
-        self.client.concurrent_roots = True  # e.g. a session per passphrase
+        self.client.feature_flags |= HardwareClientFeature.CONCURRENT_ROOTS  # e.g. a session per passphrase
         self._force_pair(self.keystore, XPUB_A)
         new_root = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_B, xpub=XPUB_B)
         self._force_pair(new_root, XPUB_B)
@@ -655,7 +656,7 @@ class DeviceMgrTestCase(ElectrumTestCase):
     def test_select_device_does_not_connect_a_device_that_needs_interaction(self):
         # e.g. a BitBox02, which has to be unlocked and its pairing confirmed
         client = self._add_lazy_client('dev2', 'feed')
-        client.connects_without_interaction = False
+        client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
         keystore = FakeKeystore(self.plugin, 'feed', self.handler)
         with self.assertRaises(CannotAutoSelectDevice):
             self._select(keystore, 'dev2')

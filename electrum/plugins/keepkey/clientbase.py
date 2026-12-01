@@ -10,7 +10,7 @@ from electrum.util import UserCancelled, UserFacingException
 from electrum.keystore import bip39_normalize_passphrase
 from electrum.bip32 import BIP32Node, convert_bip32_strpath_to_intpath
 from electrum.logging import Logger
-from electrum.plugin import runs_in_hwd_thread
+from electrum.plugin import runs_in_hwd_thread, HardwareClientFeature
 from electrum.hw_wallet.plugin import HardwareClientBase, with_paired_device
 
 
@@ -106,9 +106,9 @@ class GuiMixin(object):
 class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
     """Doesn't connect when it is created: pair() connects, through the handler, when the device is
     first used. Until then it has no transport and no features."""
-    connects_without_interaction = True
     # The host can cancel an operation the device waits on the user for, see cancel().
-    host_can_cancel_device_op = True
+    feature_flags = (HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+                     | HardwareClientFeature.HOST_CAN_CANCEL_DEVICE_OP)
 
     def __init__(self, device, plugin, proto):
         HardwareClientBase.__init__(self, plugin=plugin, device=device)
