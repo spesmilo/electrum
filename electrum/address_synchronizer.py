@@ -36,7 +36,7 @@
 # | unverified              | claimed mined, raw tx requested                             |
 # +-------------------------+-------------------------------------------------------------+
 # | held+unverified         | raw tx received, waiting for its proof                      |
-# | held+unconfirmed        | lost a conflict, or claim changed to 'unconfirmed'          |
+# | held+unconfirmed        | lost a conflict: waiting for undo_verifications             |
 # +-------------------------+-------------------------------------------------------------+
 
 import asyncio
@@ -764,8 +764,10 @@ class AddressSynchronizer(Logger, EventListener):
                 self.unconfirmed_tx.pop(tx_hash, None)
                 self.unverified_tx[tx_hash] = tx_height
             else:
-                self.unverified_tx.pop(tx_hash, None)
+                claimed_mined = self.unverified_tx.pop(tx_hash, None) is not None
                 self.unconfirmed_tx[tx_hash] = tx_height
+                if claimed_mined and (tx := self._held_txs.get(tx_hash)):
+                    self.receive_tx_callback(tx)  # no proof to wait for anymore
             self.invalidate_cache()
 
     @with_lock
@@ -798,8 +800,7 @@ class AddressSynchronizer(Logger, EventListener):
 
     @with_lock
     def is_held_tx(self, tx_hash: str) -> bool:
-        # not if the server no longer claims it is mined
-        return tx_hash in self._held_txs and tx_hash in self.unverified_tx
+        return tx_hash in self._held_txs
 
     @with_lock
     def clear_held_txs(self) -> None:
