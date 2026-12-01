@@ -105,7 +105,7 @@ class KeepKeyPlugin(HW_PluginBase):
         return KeepKeyWebUsbTransport(usb_device)
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler):
+    def create_client(self, device: 'Device'):
         # doesn't connect: the client does that when the device is first used, see its pair()
         return self.client_class(device, self)
 
