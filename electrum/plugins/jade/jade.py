@@ -456,20 +456,32 @@ class JadePlugin(HW_PluginBase):
         if self.SIMULATOR_PATH is None or self.SIMULATOR_TEST_SEED is None:
             return []
 
+        device = Device(path=self.SIMULATOR_PATH,
+                        interface_number=-1,
+                        id_='Jade Qemu Simulator',
+                        product_key=self.DEVICE_IDS[0],
+                        usage_page=-1,
+                        transport=DeviceTransport.NET)
+        # The simulator serves one connection at a time: while a client is connected to it, a new connection
+        # waits, and probing it would time out. Keep listing it then: the device manager checks that client's
+        # connection (has_usable_connection_with_device).
+        for client in self.device_manager().clients:
+            if isinstance(client, Jade_Client) and client.device.id_ == device.id_ and client.is_paired():
+                return [device]
+
         devices = []
         try:
-            # If we can connect to a simulator and poke a seed in, add that too
-            device = Device(path=self.SIMULATOR_PATH,
-                            interface_number=-1,
-                            id_='Jade Qemu Simulator',
-                            product_key=self.DEVICE_IDS[0],
-                            usage_page=-1,
-                            transport=DeviceTransport.NET)
+            # If we can connect to a simulator, and it has a wallet or we can poke a seed in, add that too
             client = Jade_Client(device, plugin=self)
             client.pair()
-            if client.client_impl().set_seed(self.SIMULATOR_TEST_SEED):
-                devices.append(device)
-            client.close()
+            try:
+                # Setting the seed shows a warning on the simulator, which waits for it to be dismissed unless it
+                # runs unattended: so only when it has no wallet yet
+                if (client.client_impl().get_version_info()['JADE_STATE'] != 'UNINIT'
+                        or client.client_impl().set_seed(self.SIMULATOR_TEST_SEED)):
+                    devices.append(device)
+            finally:
+                client.close()
         except Exception as e:
             # If we get any sort of error do not add the simulator
             _logger.debug("Failed to connect to Jade simulator at {}".format(self.SIMULATOR_PATH))
