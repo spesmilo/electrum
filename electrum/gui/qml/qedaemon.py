@@ -213,7 +213,7 @@ class QEDaemon(AuthMixin, QObject):
 
         wallet_already_open = self.daemon.get_wallet(self._path)
         if wallet_already_open is not None:
-            password = QEWallet.getInstanceFor(wallet_already_open).password
+            password = wallet_already_open.get_unlocked_password()
 
         def load_wallet_task():
             success = False
@@ -275,7 +275,7 @@ class QEDaemon(AuthMixin, QObject):
         self._logger.debug('_on_backend_wallet_loaded')
         wallet = self.daemon.get_wallet(self._path)
         assert wallet is not None
-        self._current_wallet = QEWallet.getInstanceFor(wallet)
+        self._current_wallet = QEWallet.getOrCreateInstanceFor(wallet)
         self.availableWallets.updateWallet(self._path)
         wallet.unlock(password or None)  # not conditional on wallet.requires_unlock in qml, as
         # the auth wrapper doesn't pass the entered password, but instead we rely on the password in memory
