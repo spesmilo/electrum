@@ -30,6 +30,11 @@
 #  https://github.com/rthalley/dnspython/blob/master/tests/test_dnssec.py
 
 import logging
+import warnings
+
+# dnspython imports its DSA module unconditionally, and cryptography>=51 deprecates DSA.
+# FIXME: we don't use DSA but once cryptography removes it our current pinned dnspython breaks.
+warnings.filterwarnings('ignore', message='DSA is deprecated', module=r'dns\.dnssecalgs\.dsa')
 
 import dns
 import dns.name
