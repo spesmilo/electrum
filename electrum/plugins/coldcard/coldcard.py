@@ -67,7 +67,7 @@ CKCC_SIMULATED_PID = CKCC_PID ^ 0x55aa
 class CKCCClient(HardwareClientBase):
     def __init__(self, plugin, handler, dev_path, *, is_simulator=False):
         HardwareClientBase.__init__(self, plugin=plugin)
-        self.device = plugin.device
+        self.device_name = plugin.device_name
         self.handler = handler
 
         # if we know what the (xfp, xpub) "should be" then track it here
@@ -165,7 +165,7 @@ class CKCCClient(HardwareClientBase):
                 node = BIP32Node.from_xkey(master_xpub)
             except InvalidMasterKeyVersionBytes:
                 raise UserFacingException(
-                    _('Invalid xpub magic. Make sure your {} device is set to the correct chain.').format(self.device) + ' ' +
+                    _('Invalid xpub magic. Make sure your {} device is set to the correct chain.').format(self.device_name) + ' ' +
                     _('You might have to unplug and plug it in again.')
                 ) from None
             return master_xpub
@@ -190,7 +190,7 @@ class CKCCClient(HardwareClientBase):
             node = BIP32Node.from_xkey(xpub)
         except InvalidMasterKeyVersionBytes:
             raise UserFacingException(_('Invalid xpub magic. Make sure your {} device is set to the correct chain.')
-                                      .format(self.device)) from None
+                                      .format(self.device_name)) from None
         if xtype != 'standard':
             xpub = node._replace(xtype=xtype).to_xpub()
         return xpub
@@ -261,7 +261,7 @@ class CKCCClient(HardwareClientBase):
 
 class Coldcard_KeyStore(Hardware_KeyStore):
     hw_type = 'coldcard'
-    device = 'Coldcard'
+    device_name = 'Coldcard'
 
     plugin: 'ColdcardPlugin'
 
@@ -321,7 +321,8 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         return wrapper
 
     def decrypt_message(self, pubkey, message, password):
-        raise UserFacingException(_('Encryption and decryption are currently not supported for {}').format(self.device))
+        raise UserFacingException(
+            _('Encryption and decryption are currently not supported for {}').format(self.device_name))
 
     @wrap_busy
     def sign_message(self, sequence, message, password, *, script_type=None):
@@ -621,7 +622,7 @@ class ColdcardPlugin(HW_PluginBase):
             keystore.show_p2sh_address(wallet.m, script, xfp_paths, txin_type)
 
         else:
-            keystore.handler.show_error(_('This function is only available for standard wallets when using {}.').format(self.device))
+            keystore.handler.show_error(_('This function is only available for standard wallets when using {}.').format(self.device_name))
             return
 
     def wizard_entry_for_device(self, device_info: 'DeviceInfo', *, new_wallet=True) -> str:

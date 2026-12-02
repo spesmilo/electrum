@@ -57,7 +57,7 @@ class HW_PluginBase(BasePlugin, ABC):
 
     def __init__(self, parent, config, name):
         BasePlugin.__init__(self, parent, config, name)
-        self.device = self.keystore_class.device
+        self.device_name = self.keystore_class.device_name
         self.keystore_class.plugin = self
         self._ignore_outdated_fw = False
 
@@ -313,7 +313,7 @@ class HardwareClientDummy(HardwareClientBase):
 class HardwareHandlerBase:
     """An interface between the GUI and the device handling logic for handling I/O."""
     win = None
-    device: str
+    device_name: str
 
     def get_wallet(self) -> Optional['Abstract_Wallet']:
         if self.win is not None:

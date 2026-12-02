@@ -560,7 +560,7 @@ class BitBox02Client(HardwareClientBase):
 
 class BitBox02_KeyStore(Hardware_KeyStore):
     hw_type = "bitbox02"
-    device = "BitBox02"
+    device_name = "BitBox02"
     plugin: "BitBox02Plugin"
 
     def __init__(self, d: dict):
@@ -577,13 +577,13 @@ class BitBox02_KeyStore(Hardware_KeyStore):
 
     def decrypt_message(self, pubkey, message, password):
         raise UserFacingException(
-            _('Message encryption, decryption and signing are currently not supported for {}').format(self.device)
+            _('Message encryption, decryption and signing are currently not supported for {}').format(self.device_name)
         )
 
     def sign_message(self, sequence, message, password, *, script_type=None):
         if constants.net.TESTNET:
             raise UserFacingException(
-                _("The {} only supports message signing on mainnet.").format(self.device)
+                _("The {} only supports message signing on mainnet.").format(self.device_name)
             )
         if password:
             raise Exception("BitBox02 does not accept a password from the host")

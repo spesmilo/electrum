@@ -82,7 +82,7 @@ class Plugin(ColdcardPlugin, QtPluginBase):
         from ckcc.protocol import CCProtocolPacker
 
         index = main_window.query_choice(
-            _("Please select which {} device to use:").format(self.device),
+            _("Please select which {} device to use:").format(self.device_name),
             [ChoiceItem(key=i, label=ks.label) for i, ks in enumerate(coldcard_keystores)]
         )
         if index is not None:
@@ -146,7 +146,7 @@ class Coldcard_Handler(QtHandlerBase):
 class CKCCSettingsDialog(WindowModalDialog):
 
     def __init__(self, window: ElectrumWindow, plugin, keystore):
-        title = _("{} Settings").format(plugin.device)
+        title = _("{} Settings").format(plugin.device_name)
         super(CKCCSettingsDialog, self).__init__(window, title)
         self.setMaximumWidth(540)
 

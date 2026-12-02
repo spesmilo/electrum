@@ -70,7 +70,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
     yes_no_signal = pyqtSignal(object)
     status_signal = pyqtSignal(object)
 
-    def __init__(self, win: Union['ElectrumWindow', 'QENewWalletWizard'], device: str):
+    def __init__(self, win: Union['ElectrumWindow', 'QENewWalletWizard'], device_name: str):
         QObject.__init__(self)
         Logger.__init__(self)
         assert win.gui_thread == threading.current_thread(), 'must be called from GUI thread'
@@ -84,7 +84,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.yes_no_signal.connect(self.win_yes_no_question)
         self.status_signal.connect(self._update_status)
         self.win = win
-        self.device = device
+        self.device_name = device_name
         self.dialog = None
         self._dialog_label = None
         self._dialog_on_cancel = None
@@ -197,7 +197,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.clear_dialog()
         title = self.MESSAGE_DIALOG_TITLE
         if title is None:
-            title = _('Please check your {} device').format(self.device)
+            title = _('Please check your {} device').format(self.device_name)
         self.dialog = dialog = WindowModalDialog(self.top_level_window(), title)
         self._dialog_on_cancel = on_cancel
         self._dialog_label = label = QLabel(msg)
@@ -252,7 +252,7 @@ class QtPluginBase(object):
                 message = keystore.plugin.get_library_not_available_message()
                 window.show_error(message)
                 return
-            tooltip = self.device + '\n' + (keystore.label or 'unnamed')
+            tooltip = self.device_name + '\n' + (keystore.label or 'unnamed')
             cb = partial(self._on_status_bar_button_click, window=window, keystore=keystore)
             sb = window.statusBar()
             icon = read_QIcon_from_bytes(self.read_file(self.icon_unpaired))
@@ -331,7 +331,7 @@ class QtPluginBase(object):
             addr = str(receive_tab.addr)
             keystore.thread.add(partial(plugin.show_address, wallet, addr, keystore))
 
-        dev_name = f"{plugin.device} ({keystore.label})"
+        dev_name = f"{plugin.device_name} ({keystore.label})"
         receive_tab.toolbar_menu.addAction(read_QIcon("eye1.png"), _("Show address on {}").format(dev_name), show_address)
 
     def create_handler(self, window: Union['ElectrumWindow', 'QENewWalletWizard']) -> 'QtHandlerBase':
@@ -346,5 +346,5 @@ class QtPluginBase(object):
                 def show_address(keystore=keystore):
                     keystore.thread.add(partial(self.show_address, wallet, address, keystore=keystore))
 
-                device_name = "{} ({})".format(self.device, keystore.label)
+                device_name = "{} ({})".format(self.device_name, keystore.label)
                 menu.addAction(read_QIcon("eye1.png"), _("Show address on {}").format(device_name), show_address)

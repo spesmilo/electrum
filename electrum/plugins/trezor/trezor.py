@@ -74,12 +74,12 @@ TREZOR_PRODUCT_KEY = 'Trezor'
 
 class TrezorKeyStore(Hardware_KeyStore):
     hw_type = 'trezor'
-    device = TREZOR_PRODUCT_KEY
+    device_name = TREZOR_PRODUCT_KEY
 
     plugin: 'TrezorPlugin'
 
     def decrypt_message(self, sequence, message, password):
-        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device))
+        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
     def sign_message(self, sequence, message, password, *, script_type=None):
         client = self.get_client()
