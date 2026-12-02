@@ -822,6 +822,7 @@ class AddressSynchronizer(Logger, EventListener):
         return header is None or hash_header(header) == info.header_hash  # None: e.g. below checkpoint
 
     def _get_height_in_server_history(self, tx_hash: str) -> Optional[int]:
+        # note: this assumes add_transaction() was already called for tx_hash
         for addr in self.db.get_txi_addresses(tx_hash) + self.db.get_txo_addresses(tx_hash):
             for txid, height in self.db.get_addr_history(addr):
                 if txid == tx_hash:

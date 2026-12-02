@@ -397,8 +397,8 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         # and we get the history and tx2 before the headers of the reorg.
         tx2 = spend(self.funding_tx, [(ADDR_OTHER, 80_000)])
         self._receive(self.funding_tx)
-        self._receive_verified(self.tx, [(self.funding_tx.txid(), 0), (self.tx.txid(), 100)])
-        self.adb.receive_history_callback(ADDR_MINE, [(self.funding_tx.txid(), 0), (tx2.txid(), 0)], {})
+        self._receive_verified(self.tx, [(self.funding_tx.txid(), 50), (self.tx.txid(), 100)])
+        self.adb.receive_history_callback(ADDR_MINE, [(self.funding_tx.txid(), 50), (tx2.txid(), 0)], {})
         self.adb.receive_tx_callback(tx2)
         self.assertFalse(self._has(tx2))  # tx is still verified
         blockchain = mock.Mock()

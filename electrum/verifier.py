@@ -112,6 +112,8 @@ class SPV(NetworkJobOnDefaultServer):
                 merkle = await self.interface.get_merkle_for_transaction(tx_hash, tx_height)
         except aiorpcx.jsonrpc.RPCError:
             self.logger.info(f'tx {tx_hash} not at height {tx_height}')
+            # This can happen if e.g. adb.undo_verifications() incorrectly guessed the height
+            # after a reorg; or if there was a reorg just now, after we received the height.
             self.wallet.remove_unverified_tx(tx_hash, tx_height)
             self.requested_merkle.discard(tx_hash)
             return
