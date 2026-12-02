@@ -1485,6 +1485,8 @@ class Channel(AbstractChannel):
     def receive_revocation(self, revocation: RevokeAndAck):
         self.logger.info("receive_revocation")
         assert not self.is_closed(), self.get_state()
+        assert self.hm.is_revack_pending(REMOTE)
+        assert self.revocation_store.last_ctn() == self.get_oldest_unrevoked_ctn(REMOTE) - 1
         new_ctn = self.get_latest_ctn(REMOTE)
         cur_point = self.config[REMOTE].current_per_commitment_point
         derived_point = ecc.ECPrivkey(revocation.per_commitment_secret).get_public_key_bytes(compressed=True)
@@ -1752,7 +1754,7 @@ class Channel(AbstractChannel):
                 secret = None
                 point = conf.current_per_commitment_point
             else:
-                secret = self.revocation_store.retrieve_secret(RevocationStore.START_INDEX - ctn)
+                secret = self.revocation_store.get_secret(ctn)
                 point = secret_to_pubkey(int.from_bytes(secret, 'big'))
         else:
             secret = self.keys.per_commitment_secret(ctn)

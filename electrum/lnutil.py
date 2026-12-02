@@ -767,7 +767,12 @@ class RevocationStore:
         self.buckets[bucket] = new_element
         self.storage['index'] = new_index
 
-    def retrieve_secret(self, index: int) -> bytes:
+    def last_ctn(self) -> int:
+        """ctn of the last added secret, -1 if none"""
+        return self.START_INDEX - self.storage['index'] - 1
+
+    def get_secret(self, ctn: int) -> bytes:
+        index = self.START_INDEX - ctn
         assert 0 < index <= self.START_INDEX, index
         for i in range(0, self.NUM_BITS + 1):
             bucket = self.buckets.get(i)
