@@ -1212,7 +1212,7 @@ class Ledger_KeyStore(Hardware_KeyStore):
     """Ledger keystore. Targets all versions, will have different behavior with different clients."""
 
     hw_type = 'ledger'
-    device = 'Ledger'
+    device_name = 'Ledger'
 
     plugin: 'LedgerPlugin'
 
@@ -1231,7 +1231,8 @@ class Ledger_KeyStore(Hardware_KeyStore):
         return client
 
     def decrypt_message(self, pubkey, message, password):
-        raise UserFacingException(_('Encryption and decryption are currently not supported for {}').format(self.device))
+        raise UserFacingException(
+            _('Encryption and decryption are currently not supported for {}').format(self.device_name))
 
     def sign_message(self, sequence, *args, **kwargs):
         address_path = self.get_derivation_prefix() + "/%d/%d" % sequence
@@ -1375,7 +1376,7 @@ class LedgerPlugin(HW_PluginBase):
         if not self.show_address_helper(wallet, address, keystore):
             return
         if type(wallet) is not Standard_Wallet:
-            keystore.handler.show_error(_('This function is only available for standard wallets when using {}.').format(self.device))
+            keystore.handler.show_error(_('This function is only available for standard wallets when using {}.').format(self.device_name))
             return
         sequence = wallet.get_address_index(address)
         txin_type = wallet.get_txin_type(address)

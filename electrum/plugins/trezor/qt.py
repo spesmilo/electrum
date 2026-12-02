@@ -121,8 +121,8 @@ class QtHandler(QtHandlerBase):
     matrix_signal = pyqtSignal(object)
     close_matrix_dialog_signal = pyqtSignal()
 
-    def __init__(self, win, pin_matrix_widget_class, device):
-        super(QtHandler, self).__init__(win, device)
+    def __init__(self, win, pin_matrix_widget_class, device_name):
+        super(QtHandler, self).__init__(win, device_name)
         self.pin_signal.connect(self.pin_dialog)
         self.matrix_signal.connect(self.matrix_recovery_dialog)
         self.close_matrix_dialog_signal.connect(self._close_matrix_dialog)
@@ -460,7 +460,7 @@ class Plugin(TrezorPlugin, QtPlugin):
     icon_paired = "trezor.png"
 
     def create_handler(self, window):
-        return QtHandler(window, self.pin_matrix_widget_class(), self.device)
+        return QtHandler(window, self.pin_matrix_widget_class(), self.device_name)
 
     @classmethod
     def pin_matrix_widget_class(self):
@@ -487,7 +487,7 @@ class SettingsDialog(WindowModalDialog):
     their PIN.'''
 
     def __init__(self, window, plugin, keystore, device_id):
-        title = _("{} Settings").format(plugin.device)
+        title = _("{} Settings").format(plugin.device_name)
         super(SettingsDialog, self).__init__(window, title)
         self.setMaximumWidth(540)
 
@@ -670,7 +670,7 @@ class SettingsDialog(WindowModalDialog):
         # Settings tab - Label
         label_msg = QLabel(_("Name this {}.  If you have multiple devices "
                              "their labels help distinguish them.")
-                           .format(plugin.device))
+                           .format(plugin.device_name))
         label_msg.setWordWrap(True)
         label_label = QLabel(_("Device Label"))
         label_edit = QLineEdit()
@@ -693,7 +693,7 @@ class SettingsDialog(WindowModalDialog):
         pin_msg = QLabel(_("PIN protection is strongly recommended.  "
                            "A PIN is your only protection against someone "
                            "stealing your bitcoins if they obtain physical "
-                           "access to your {}.").format(plugin.device))
+                           "access to your {}.").format(plugin.device_name))
         pin_msg.setWordWrap(True)
         pin_msg.setStyleSheet("color: red")
         settings_glayout.addWidget(pin_msg, 3, 1, 1, -1)
@@ -757,7 +757,7 @@ class SettingsDialog(WindowModalDialog):
         clear_pin_button.clicked.connect(clear_pin)
         clear_pin_warning = QLabel(
             _("If you disable your PIN, anyone with physical access to your "
-              "{} device can spend your bitcoins.").format(plugin.device))
+              "{} device can spend your bitcoins.").format(plugin.device_name))
         clear_pin_warning.setWordWrap(True)
         clear_pin_warning.setStyleSheet("color: red")
         advanced_glayout.addWidget(clear_pin_button, 0, 2)

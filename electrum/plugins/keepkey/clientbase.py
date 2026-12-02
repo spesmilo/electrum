@@ -14,7 +14,7 @@ from electrum.hw_wallet.plugin import HardwareClientBase, HardwareHandlerBase
 
 
 class GuiMixin(object):
-    # Requires: self.proto, self.device
+    # Requires: self.proto, self.device_name
     handler: Optional[HardwareHandlerBase]
 
     messages = {
@@ -45,7 +45,7 @@ class GuiMixin(object):
         message = self.msg
         if not message:
             message = self.messages.get(msg.code, self.messages['default'])
-        self.handler.show_message(message.format(self.device), self.cancel)
+        self.handler.show_message(message.format(self.device_name), self.cancel)
         return self.proto.ButtonAck()
 
     def callback_PinMatrixRequest(self, msg):
@@ -58,7 +58,7 @@ class GuiMixin(object):
         else:
             msg = _("Enter your current {} PIN:")
             show_strength = False
-        pin = self.handler.get_pin(msg.format(self.device), show_strength=show_strength)
+        pin = self.handler.get_pin(msg.format(self.device_name), show_strength=show_strength)
         if len(pin) > 9:
             self.handler.show_error(_('The PIN cannot be longer than 9 characters.'))
             pin = ''  # to cancel below
@@ -71,7 +71,7 @@ class GuiMixin(object):
             msg = _("Enter a passphrase to generate this wallet.  Each time "
                     "you use this wallet your {} will prompt you for the "
                     "passphrase.  If you forget the passphrase you cannot "
-                    "access the bitcoins in the wallet.").format(self.device)
+                    "access the bitcoins in the wallet.").format(self.device_name)
         else:
             msg = _("Enter the passphrase to unlock this wallet:")
         passphrase = self.handler.get_passphrase(msg, self.creating_wallet)
@@ -89,7 +89,7 @@ class GuiMixin(object):
     def callback_WordRequest(self, msg):
         self.step += 1
         msg = _("Step {}/24.  Enter seed word as explained on "
-                "your {}:").format(self.step, self.device)
+                "your {}:").format(self.step, self.device_name)
         word = self.handler.get_word(msg)
         # Unfortunately the device can't handle self.proto.Cancel()
         return self.proto.WordAck(word=word)
@@ -107,7 +107,7 @@ class KeepKeyClientBase(HardwareClientBase, GuiMixin, Logger):
         assert hasattr(self, 'tx_api')  # ProtocolMixin already constructed?
         HardwareClientBase.__init__(self, plugin=plugin)
         self.proto = proto
-        self.device = plugin.device
+        self.device_name = plugin.device_name
         self.handler = handler
         self.tx_api = plugin
         self.types = plugin.types

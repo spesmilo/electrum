@@ -51,7 +51,7 @@ class Plugin(BitBox02Plugin, QtPluginBase):
                 partial(self.show_xpub, keystore=keystore)
             )
 
-        device_name = "{} ({})".format(self.device, keystore.label)
+        device_name = "{} ({})".format(self.device_name, keystore.label)
         mpk_text.addButton(read_QIcon("eye1.png"), on_button_click, _("Show on {}").format(device_name))
 
     # insert bitbox02 pages in new wallet wizard

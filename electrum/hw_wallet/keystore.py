@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 class Hardware_KeyStore(Xpub, KeyStore):
     hw_type: str
-    device: str
+    device_name: str
     plugin: 'HW_PluginBase'
     thread: Optional['TaskThread'] = None
 

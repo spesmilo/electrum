@@ -1409,7 +1409,7 @@ class DeviceMgr(ThreadJob):
               'Before you request bitcoins to be sent to addresses in this '
               'wallet, ensure you can pair with your device, or that you have '
               'its seed (and passphrase, if any).  Otherwise all bitcoins you '
-              'receive will be unspendable.').format(plugin.device))
+              'receive will be unspendable.').format(plugin.device_name))
 
     def list_pairable_device_infos(
         self,
@@ -1465,7 +1465,7 @@ class DeviceMgr(ThreadJob):
                 break
             if not allow_user_interaction:
                 raise CannotAutoSelectDevice()
-            msg = _('Please insert your {}').format(plugin.device)
+            msg = _('Please insert your {}').format(plugin.device_name)
             msg += " ("
             if keystore.label and keystore.label not in PLACEHOLDER_HW_CLIENT_LABELS:
                 msg += f"label: {keystore.label}, "
@@ -1484,7 +1484,7 @@ class DeviceMgr(ThreadJob):
         if keystore.soft_device_id:
             for info in infos:
                 if info.soft_device_id == keystore.soft_device_id:
-                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device}: soft_device_id matched")
+                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched")
                     return info
         # method 2: select device by label
         #           but only if not a placeholder label and only if there is no collision
@@ -1493,17 +1493,17 @@ class DeviceMgr(ThreadJob):
                 and device_labels.count(keystore.label) == 1):
             for info in infos:
                 if info.label == keystore.label:
-                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device}: label recognised")
+                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device_name}: label recognised")
                     return info
         # method 3: if there is only one device connected, and we don't have useful label/soft_device_id
         #           saved for keystore anyway, select it
         if (len(infos) == 1
                 and keystore.label in PLACEHOLDER_HW_CLIENT_LABELS
                 and keystore.soft_device_id is None):
-            self.logger.debug(f"select_device. auto-selected(3) {plugin.device}: only one device")
+            self.logger.debug(f"select_device. auto-selected(3) {plugin.device_name}: only one device")
             return infos[0]
 
-        self.logger.debug(f"select_device. auto-select failed for {plugin.device}. {allow_user_interaction=}")
+        self.logger.debug(f"select_device. auto-select failed for {plugin.device_name}. {allow_user_interaction=}")
         if not allow_user_interaction:
             raise CannotAutoSelectDevice()
         # ask user to select device manually
@@ -1511,17 +1511,17 @@ class DeviceMgr(ThreadJob):
                 _("Could not automatically pair with device for given keystore.") + "\n"
                 + f"(keystore label: {keystore.label!r}, "
                 + f"bip32 root fingerprint: {keystore.get_root_fingerprint()!r})\n\n")
-        msg += _("Please select which {} device to use:").format(plugin.device)
+        msg += _("Please select which {} device to use:").format(plugin.device_name)
         msg += "\n(" + _("Or click cancel to skip this keystore instead.") + ")"
         choices = [ChoiceItem(key=idx, label=info.label_for_device_select())
                    for (idx, info) in enumerate(infos)]
-        self.logger.debug(f"select_device. prompting user for manual selection of {plugin.device}. "
+        self.logger.debug(f"select_device. prompting user for manual selection of {plugin.device_name}. "
                           f"num options: {len(infos)}. options: {infos}")
         c = handler.query_choice(msg, choices)
         if c is None:
             raise UserCancelled()
         info = infos[c]
-        self.logger.debug(f"select_device. user manually selected {plugin.device}. device info: {info}")
+        self.logger.debug(f"select_device. user manually selected {plugin.device_name}. device info: {info}")
         # note: updated label/soft_device_id will be saved after pairing succeeds
         return info
 

@@ -25,12 +25,12 @@ TIM_NEW, TIM_RECOVER, TIM_MNEMONIC, TIM_PRIVKEY = range(0, 4)
 
 class KeepKey_KeyStore(Hardware_KeyStore):
     hw_type = 'keepkey'
-    device = 'KeepKey'
+    device_name = 'KeepKey'
 
     plugin: 'KeepKeyPlugin'
 
     def decrypt_message(self, sequence, message, password):
-        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device))
+        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
     @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
@@ -171,7 +171,7 @@ class KeepKeyPlugin(HW_PluginBase):
         if not client.atleast_version(*self.minimum_firmware):
             msg = (_('Outdated {} firmware for device labelled {}. Please '
                      'download the updated firmware from {}')
-                   .format(self.device, client.label(), self.firmware_URL))
+                   .format(self.device_name, client.label(), self.firmware_URL))
             self.logger.info(msg)
             if handler:
                 handler.show_error(msg)

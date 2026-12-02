@@ -57,7 +57,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
             TrezorClient.is_outdated = lambda *args, **kwargs: False
 
         self._session = None
-        self.device = plugin.device
+        self.device_name = plugin.device_name
         self.handler = handler
 
         self.transport = transport
@@ -379,7 +379,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
     def button_request(self, br):
         message = self.msg or MESSAGES.get(br.code) or MESSAGES['default']
         on_cancel = self.client.cancel if self.client.model in CANCEL_SUPPORTED else None
-        self.handler.show_message(message.format(self.device), on_cancel)
+        self.handler.show_message(message.format(self.device_name), on_cancel)
 
     def get_pin(self, code=None):
         show_strength = True
@@ -391,7 +391,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         else:
             msg = _("Enter your current {} PIN:")
             show_strength = False
-        pin = self.handler.get_pin(msg.format(self.device), show_strength=show_strength)
+        pin = self.handler.get_pin(msg.format(self.device_name), show_strength=show_strength)
         if not pin:
             raise Cancelled
         # check PIN length. Depends on model and firmware version
@@ -413,7 +413,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
             msg = _("Enter a passphrase to generate this wallet.  Each time "
                     "you use this wallet your {} will prompt you for the "
                     "passphrase.  If you forget the passphrase you cannot "
-                    "access the bitcoins in the wallet.").format(self.device)
+                    "access the bitcoins in the wallet.").format(self.device_name)
         else:
             msg = _("Enter the passphrase to unlock this wallet:")
 
@@ -448,7 +448,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         def word_callback(_ignored):
             nonlocal step
             step += 1
-            msg = _("Step {}/24.  Enter seed word as explained on your {}:").format(step, self.device)
+            msg = _("Step {}/24.  Enter seed word as explained on your {}:").format(step, self.device_name)
             word = self.handler.get_word(msg)
             if not word:
                 raise Cancelled
