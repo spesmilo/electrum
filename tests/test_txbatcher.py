@@ -130,7 +130,7 @@ SWAP_SWEEP_INFO = SweepInfo(
     our_cltv_abs=locktime,
     txout=None,
     name='swap claim',
-    can_be_batched=True,
+    can_be_contested=False,
     dust_override=False,
 )
 anchor_chan_ctx = Transaction(
@@ -153,7 +153,7 @@ ANCHOR_SWEEP_INFO = SweepInfo(
     our_cltv_abs=None,
     txin=anchor_txin,
     txout=None,
-    can_be_batched=True,
+    can_be_contested=False,
     dust_override=True,
 )
 
