@@ -293,11 +293,6 @@ def sweep_our_ctx(
                 txin=htlc_tx.inputs()[0],
                 txout=htlc_tx.outputs()[0],
                 can_be_contested=True,
-                # - actually, we might want to batch depending on the context
-                #   f(amount in htlc, remaining_time, number of available utxos for anchors)
-                #   - in particular, it would be safe to batch htlcs where
-                #        htlc_direction, htlc.payment_hash, htlc.cltv_abs
-                #     all match. That is, MPP htlcs for the same payment.
                 dust_override=False,
             )
         else:
@@ -681,7 +676,6 @@ def sweep_their_ctx(
                 txin=txin,
                 txout=None,
                 can_be_contested=True,
-                # (still, in some cases we could batch, see comment in sweep_our_ctx)
                 dust_override=False,
             )
     # received HTLCs, in their ctx --> "timeout"

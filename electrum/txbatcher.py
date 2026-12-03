@@ -131,9 +131,15 @@ class TxBatcher(Logger):
                 return
         fee_policy_name = key
         sweeps_only = sweep_info.can_be_contested or sweep_info.is_anchor()
-        if sweeps_only:
-            # create a batch only for that input. an anchor spends an unconfirmed ctx: a replacement cannot add it (BIP 125 rule 2)
+        if sweep_info.is_anchor():
+            # create a batch only for that input: it spends an unconfirmed ctx, a replacement cannot add it (BIP 125 rule 2)
             key = sweep_info.txin.prevout.to_str()
+        elif sweep_info.can_be_contested:
+            # another party can spend the input: batched apart from the other sweeps and from payments
+            key = f'{key}_contested'
+            if sweep_info.txout:
+                # an htlc tx is signed with its locktime, which our tx must have
+                key += f'_{sweep_info.our_cltv_abs}'
         # the batch whose tx spends the input needs it to sign replacements, whatever its key, e.g. from an older version
         batch = next((b for b in list(self.tx_batches.values()) if b.spends(sweep_info.txin.prevout)), None)
         if batch is None:
@@ -510,6 +516,11 @@ class TxBatch(Logger):
             self.logger.info(f'removing {txid}, which replaced our base tx and is local')
             self.wallet.adb.remove_transaction(txid)
             return None
+        elif self.is_contested():
+            # another party spent an input: sweep the others without waiting, nothing can be paid twice
+            self.logger.info(f'base tx was replaced by {txid}, which spends a contested input')
+            self._start_new_batch(tx)
+            return await self.find_base_tx()
         elif not tx.has_change():
             # our next tx would not conflict with the tx it replaced
             self.logger.info(f'base tx was replaced by {txid}, which has no change. waiting until it is mined', only_once=True)
