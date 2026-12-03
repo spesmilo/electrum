@@ -11,7 +11,8 @@ from electrum import bip32
 from electrum.bip32 import BIP32Node, InvalidMasterKeyVersionBytes
 from electrum.i18n import _
 from electrum.plugin import Device, hook, runs_in_hwd_thread
-from electrum.keystore import Hardware_KeyStore, KeyStoreWithMPK
+from electrum.keystore import KeyStoreWithMPK
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction
 from electrum.wallet import Standard_Wallet, Multisig_Wallet, Abstract_Wallet
 from electrum.util import bfh, versiontuple, UserFacingException

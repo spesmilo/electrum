@@ -6,7 +6,7 @@ from electrum import descriptor
 from electrum import constants
 from electrum.i18n import _
 from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, Sighash
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.plugin import Device, runs_in_hwd_thread
 
 from electrum.hw_wallet import HW_PluginBase

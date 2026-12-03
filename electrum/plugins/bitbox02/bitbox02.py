@@ -10,7 +10,7 @@ import electrum_ecc as ecc
 
 from electrum import bip32, constants
 from electrum.i18n import _
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction, Sighash
 from electrum.wallet import Multisig_Wallet, Deterministic_Wallet
 from electrum.util import UserFacingException

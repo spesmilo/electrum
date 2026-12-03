@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import QPushButton, QLabel, QVBoxLayout, QWidget, QGridLayo
 from electrum.i18n import _
 from electrum.plugin import hook
 from electrum.wallet import Multisig_Wallet
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.util import ChoiceItem
 
 from electrum.hw_wallet.qt import QtHandlerBase, QtPluginBase

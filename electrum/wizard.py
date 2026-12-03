@@ -7,7 +7,7 @@ from electrum.gui.messages import TERMS_OF_USE_LATEST_VERSION
 
 from electrum.i18n import _
 from electrum.interface import ServerAddr
-from electrum.keystore import hardware_keystore
+from electrum.hw_wallet.keystore import hardware_keystore
 from electrum.logging import get_logger
 from electrum.network import ProxySettings
 from electrum.plugin import run_hook
@@ -23,7 +23,7 @@ from electrum.util import multisig_type
 if TYPE_CHECKING:
     from electrum.daemon import Daemon
     from electrum.plugin import Plugins
-    from electrum.keystore import Hardware_KeyStore
+    from electrum.hw_wallet.keystore import Hardware_KeyStore
     from electrum.simple_config import SimpleConfig
 
 
