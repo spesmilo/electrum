@@ -230,7 +230,9 @@ class QtEventListener(EventListener):
 
     def on_qt_callback_signal(self, args):
         func = args[0]
-        return func(self, *args[1:])
+        # A Qt parent can be collected even while its child's callback is running.
+        with ignore_if_destroyed(self):
+            return func(self, *args[1:])
 
 
 # decorator for members of the QtEventListener class
@@ -239,7 +241,9 @@ def qt_event_listener(func):
 
     @wraps(func)
     def decorator(self, *args):
-        self.qt_callback_signal.emit((func,) + args)
+        # A backend callback may already be scheduled when we unregister it.
+        with ignore_if_destroyed(self):
+            self.qt_callback_signal.emit((func,) + args)
     return decorator
 
 
