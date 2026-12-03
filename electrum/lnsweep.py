@@ -57,6 +57,16 @@ class SweepInfo(NamedTuple):
         """
         return self.expiry_height is not None and local_height >= self.expiry_height
 
+    def must_be_swept_alone(self, local_height: int) -> bool:
+        """Whether the other party can evict or hold back a tx that sweeps the input with others."""
+        if not self.can_be_contested:
+            return False
+        if not self.csv_delay:
+            # swept while its parent is unconfirmed: they could keep the parent out of the chain
+            return True
+        # without a timeout, they can spend it at any time
+        return not self.their_cltv_abs or local_height >= self.their_cltv_abs
+
     @property
     def csv_delay(self):
         return self.txin.get_block_based_relative_locktime() or 0

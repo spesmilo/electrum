@@ -1134,6 +1134,149 @@ class TestTxBatcher(ElectrumTestCase):
 
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_sweeps_are_batched_until_they_can_be_timed_out(self, mock_save_db):
+        # the other party can only time out s1 and s2, later: they are swept together.
+        # it can time out s3 now, and spend s4 at any time: they have a batch each
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        await self._fund_wallet(wallet)
+        height = self.network.local_height
+        s1, s2, s3, s4 = [add_contested_sweep(wallet, their_cltv_abs=h) for h in (height + 1, height + 2, height, 0)]
+        for sweep_info in (s1, s2, s3, s4):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        self.assertEqual(['default_contested', s3.txin.prevout.to_str(), s4.txin.prevout.to_str()], list(wallet.txbatcher.tx_batches))
+        await wallet.txbatcher.tx_batches['default_contested'].run_iteration()
+        tx1 = await self.network.next_tx()
+        self.assertEqual([s1.txin.prevout, s2.txin.prevout], [txin.prevout for txin in tx1.inputs()])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_pairs_are_batched_by_locktime(self, mock_save_db):
+        # an htlc tx is signed with its locktime: p1 and p3 are swept together, p2 apart
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batches manually
+        await self._fund_wallet(wallet)
+        mine_tx(wallet, fund(wallet.get_receiving_address(), 1_000_000, coinbase=False))  # a coin for each batch
+        height = self.network.local_height
+        txout = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, SWAP_SWEEP_INFO.txin.value_sats())
+        p1, p2, p3 = [add_contested_sweep(wallet, txout=txout, our_cltv_abs=h, their_cltv_abs=height + 100) for h in (height - 1, height, height - 1)]
+        for sweep_info in (p1, p2, p3):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        self.assertEqual({f'default_contested_{height - 1}', f'default_contested_{height}'}, set(wallet.txbatcher.tx_batches))
+        for locktime, pairs in [(height - 1, [p1, p3]), (height, [p2])]:
+            await wallet.txbatcher.tx_batches[f'default_contested_{locktime}'].run_iteration()
+            tx = await self.network.next_tx()
+            self.assertEqual(locktime, tx.locktime)
+            self.assertEqual([p.txin.prevout for p in pairs], [txin.prevout for txin in tx.inputs()][:len(pairs)])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_batch_sweeps_the_others_without_waiting(self, mock_save_db):
+        # tx1 sweeps s1 and s2, and the other party times out s1, its first input: tx2 sweeps s2 at once
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        await self._fund_wallet(wallet)
+        height = self.network.local_height
+        s1, s2 = [add_contested_sweep(wallet, their_cltv_abs=h) for h in (height + 1, height + 100)]
+        for sweep_info in (s1, s2):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        batch = wallet.txbatcher.tx_batches['default_contested']
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        self.assertEqual(s1.txin.prevout.to_str(), batch.storage['prevout'])
+        self.network.local_height += 1
+        their_txin = TxInput(prevout=s1.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
+        their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s1.txin.value_sats() - 1000)])  # related, so that adb stores it
+        wallet.adb.receive_tx_callback(their_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
+        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        await batch.run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertEqual([s2.txin.prevout], [txin.prevout for txin in tx2.inputs()])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_sweep_is_dropped_once_it_can_be_timed_out(self, mock_save_db):
+        # tx1 sweeps s1 and s2. at the next block, the other party can time out s1, and evicts tx1 with a tx that
+        # we do not see: tx1 is not broadcast again, tx2 sweeps s2 without s1, and s1 gets a batch of its own
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batches manually
+        await self._fund_wallet(wallet)
+        height = self.network.local_height
+        s1, s2 = [add_contested_sweep(wallet, their_cltv_abs=h) for h in (height + 1, height + 100)]
+        for sweep_info in (s1, s2):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        batch = wallet.txbatcher.tx_batches['default_contested']
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        self.assertEqual([s1.txin.prevout, s2.txin.prevout], [txin.prevout for txin in tx1.inputs()])
+        self.network.local_height += 1
+        await batch.run_iteration()
+        self.assertTrue(self.network._tx_queue.empty())  # tx1 is in the mempool
+        # what receive_history_callback does when the server drops a tx
+        wallet.adb.unconfirmed_tx.pop(tx1.txid())
+        wallet.adb.invalidate_cache()
+        n = len(self.network.broadcasts)
+        await batch.run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertEqual([tx2.txid()], self.network.broadcasts[n:])
+        self.assertEqual([s2.txin.prevout], [txin.prevout for txin in tx2.inputs()])
+        # s1 is added again
+        wallet.txbatcher.add_sweep_input('default', s1)
+        await wallet.txbatcher.tx_batches[s1.txin.prevout.to_str()].run_iteration()
+        tx3 = await self.network.next_tx()
+        self.assertEqual([s1.txin.prevout], [txin.prevout for txin in tx3.inputs()])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_replacement_is_kept_until_the_server_reports_it(self, mock_save_db):
+        # the other party can time out s1, which tx1 sweeps with s2. fees rise: the replacement of tx1 is local
+        # until the server reports it. it is broadcast again, and it is not removed
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        await self._fund_wallet(wallet)
+        height = self.network.local_height
+        s1, s2 = [add_contested_sweep(wallet, their_cltv_abs=h) for h in (height + 1, height + 100)]
+        for sweep_info in (s1, s2):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        batch = wallet.txbatcher.tx_batches['default_contested']
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        self.network.local_height += 1
+        self.network.sync_delay = True
+        wallet.config.FEE_POLICY = 'feerate:20000'
+        await batch.run_iteration()
+        tx1_bumped = await self.network.next_tx()
+        self.assertEqual([txin.prevout for txin in tx1.inputs()], [txin.prevout for txin in tx1_bumped.inputs()])
+        self.assertEqual(TX_HEIGHT_LOCAL, wallet.adb.get_tx_height(tx1_bumped.txid()).height())
+        n = len(self.network.broadcasts)
+        await batch.run_iteration()
+        self.assertEqual([tx1_bumped.txid()], self.network.broadcasts[n:])
+        self.assertIsNotNone(wallet.adb.get_transaction(tx1_bumped.txid()))
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_batch_forgets_a_dropped_prevout(self, mock_save_db):
+        # tx1 sweeps s1, its _prevout, and s2. the other party can time out both, and its spend of s2 evicts tx1:
+        # s1 is dropped, and the batch must not take the tx that sweeps it apart for its own
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batches manually
+        await self._fund_wallet(wallet)
+        height = self.network.local_height
+        s1, s2 = [add_contested_sweep(wallet, their_cltv_abs=height + 1) for _ in range(2)]
+        for sweep_info in (s1, s2):
+            wallet.txbatcher.add_sweep_input('default', sweep_info)
+        batch = wallet.txbatcher.tx_batches['default_contested']
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        self.assertEqual(s1.txin.prevout.to_str(), batch.storage['prevout'])
+        self.network.local_height += 1
+        their_txin = TxInput(prevout=s2.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
+        their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s2.txin.value_sats() - 1000)])  # related, so that adb stores it
+        wallet.adb.receive_tx_callback(their_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
+        await batch.run_iteration()
+        self.assertTrue(self.network._tx_queue.empty())
+        wallet.txbatcher.add_sweep_input('default', s1)
+        await wallet.txbatcher.tx_batches[s1.txin.prevout.to_str()].run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertEqual([s1.txin.prevout], [txin.prevout for txin in tx2.inputs()])
+        self.assertIsNone(await batch.find_base_tx())
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_contested_sweep_is_funded_by_a_confirmed_coin(self, mock_save_db):
         # s needs a coin of ours: it waits for a confirmed one, which becomes _prevout. the other party
         # spends s, and its tx vanishes later: tx2 sweeps s again, and spends that coin again

@@ -136,9 +136,15 @@ class TxBatcher(Logger):
                 return
         fee_policy_name = key
         sweeps_only = sweep_info.can_be_contested or sweep_info.is_anchor()
-        if sweeps_only:
+        if sweep_info.is_anchor() or sweep_info.must_be_swept_alone(self.wallet.adb.get_local_height()):
             # create a batch only for that input. an anchor spends an unconfirmed ctx: a replacement cannot add it (BIP 125 rule 2)
             key = sweep_info.txin.prevout.to_str()
+        elif sweep_info.can_be_contested:
+            # batched until the other party can time it out
+            key = f'{key}_contested'
+            if sweep_info.txout:
+                # an htlc tx is signed with its locktime, which our tx must have
+                key += f'_{sweep_info.our_cltv_abs}'
         # the batch whose tx spends the input needs it to sign replacements, whatever its key, e.g. from an older version
         batch = next((b for b in list(self.tx_batches.values()) if b.spends(sweep_info.txin.prevout)), None)
         if batch is None:
@@ -314,6 +320,10 @@ class TxBatch(Logger):
         """Whether another party can spend an input of the batch."""
         return any(s.can_be_contested for s in list(self.batch_inputs.values()))
 
+    def _should_be_dropped(self, sweep_info: SweepInfo) -> bool:
+        """Whether the other party can time out sweep_info, and thus evict a tx that sweeps it with our other inputs."""
+        return len(self.batch_inputs) > 1 and sweep_info.must_be_swept_alone(self.wallet.adb.get_local_height())
+
     @locked
     def add_payment_output(self, output: 'PartialTxOutput') -> None:
         # todo: maybe we should raise NotEnoughFunds here
@@ -408,6 +418,11 @@ class TxBatch(Logger):
                 self.logger.info(f"sweep expired, giving up on {sweep_info.name} {prevout}")
                 self.batch_inputs.pop(prevout)
                 continue
+            if self._should_be_dropped(sweep_info):
+                # it is added again, to a batch of its own
+                self.logger.info(f"the other party can spend {sweep_info.name} {prevout}: sweeping it apart")
+                self.batch_inputs.pop(prevout)
+                continue
             prev_txid, index = prevout.to_str().split(':')
             if not (prev_tx := self.wallet.adb.db.get_transaction(prev_txid)):
                 continue
@@ -481,6 +496,10 @@ class TxBatch(Logger):
             return False  # a payment added again after a restart must spend its change
         return len(self.batch_inputs) == 0 and len(self.batch_payments) == 0 and len(self._batch_txids) == 0
 
+    def can_sign_inputs(self, tx) -> bool:
+        # Fixme: on restart, may return False until self.batch_inputs is populated
+        return all(self.wallet.is_mine(txin.address) or txin.prevout in self.batch_inputs for txin in tx.inputs())
+
     async def find_base_tx(self) -> Optional[PartialTransaction]:
         if not self._prevout:
             return None
@@ -488,8 +507,8 @@ class TxBatch(Logger):
         txid = self.wallet.adb.db.get_spent_outpoint(prev_txid, int(index))
         wallet_tx = self.wallet.adb.get_transaction(txid) if txid else None
         if not wallet_tx:
-            if self._sweeps_only and not self.batch_inputs:
-                # our last tx is gone and nothing is left to sweep, e.g. the other party's spend was mined
+            if self._sweeps_only and (not self.batch_inputs or any(self._should_be_dropped(s) for s in list(self.batch_inputs.values()))):
+                # our last tx is gone, and nothing is left to sweep, e.g. the other party's spend was mined, or an input leaves the batch
                 self._start_new_batch(None)
             return None
         tx = PartialTransaction.from_tx(wallet_tx)  # strips witness (hence rebroadcasting wallet_tx below)
@@ -510,11 +529,11 @@ class TxBatch(Logger):
             self.logger.info(f'removing {txid}, which replaced our base tx and is local')
             self.wallet.adb.remove_transaction(txid)
             return None
-        elif conf == 0 and tx.has_change() and self.has_only_batch_outputs(tx):
+        elif conf == 0 and tx.has_change() and self.has_only_batch_outputs(tx) and self.can_sign_inputs(tx):
             self.logger.info(f'base tx was replaced by {tx.txid()}')
             self._batch_txids.append(txid)
             self._new_base_tx(tx)
-        elif conf < NUM_CONF and not tx.has_change():
+        elif conf < NUM_CONF and not tx.has_change() and not self.is_contested():
             # our next tx would not conflict with the tx it replaced
             self.logger.info(f'base tx was replaced by {txid}, which has no change. waiting until it is mined', only_once=True)
             return tx
@@ -524,11 +543,18 @@ class TxBatch(Logger):
             return tx
         else:
             # it is mined, or another spender took _prevout, e.g. the GUI or another batch, and replacing its tx would pay its outputs.
-            # chain onto it: like it, our next tx conflicts with our previous txs, so nothing is paid twice
+            # chain onto it: like it, our next tx conflicts with our previous txs, so nothing is paid twice.
+            # in a contested batch, another party spent an input: sweep the others without waiting
             self.logger.info(f'base tx was replaced by {txid}: starting new batch')
             self._start_new_batch(tx)
             return await self.find_base_tx()  # the change of tx might be spent
         if tx_mined_status.height() in [TX_HEIGHT_LOCAL]:
+            sweeps = [s for txin in tx.inputs() if (s := self.batch_inputs.get(txin.prevout))]
+            if self._broadcast_heights.get(txid) != self.wallet.adb.get_local_height() and any(self._should_be_dropped(s) for s in sweeps):
+                # the other party may have evicted it, and could do it again: the next tx sweeps the others
+                self.logger.info(f'removing {txid}: the other party can spend one of its inputs')
+                self.wallet.adb.remove_transaction(txid)
+                return await self.find_base_tx()
             # this may happen if our Electrum server is unresponsive
             # server could also be lying to us. Rebroadcasting might
             # help, if we have switched to another server.
@@ -553,7 +579,7 @@ class TxBatch(Logger):
             return
         if self.wallet.adb.get_local_height() < self._retry_height:
             return
-        if base_tx and not all(self.wallet.is_mine(txin.address) or txin.prevout in self.batch_inputs for txin in base_tx.inputs()):
+        if base_tx and not self.can_sign_inputs(base_tx):
             # e.g. after a restart, before the sweep inputs are added again
             self.logger.info(f'cannot sign all inputs of {base_tx.txid()}: not replacing it', only_once=True)
             return
@@ -605,8 +631,8 @@ class TxBatch(Logger):
         return await self.wallet.network.try_broadcasting(tx, 'batch')
 
     async def _rebroadcast(self, tx: Transaction) -> None:
-        """Broadcasts tx at most once per block."""
-        if tx.is_complete() and self._broadcast_heights.get(tx.txid()) != self.wallet.adb.get_local_height():
+        """Broadcasts tx at most once per block, or at each call if another party can spend an input of the batch."""
+        if tx.is_complete() and (self.is_contested() or self._broadcast_heights.get(tx.txid()) != self.wallet.adb.get_local_height()):
             await self._broadcast(tx)
 
     async def _rebroadcast_with_ancestors(self, txid: str) -> None:
