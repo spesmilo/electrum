@@ -135,20 +135,21 @@ class TxBatcher(Logger):
                     self._legacy_htlcs[sweep_info.txin.prevout] = sweep_info
                 return
         fee_policy_name = key
-        if sweep_info.can_be_contested or sweep_info.is_anchor():
+        sweeps_only = sweep_info.can_be_contested or sweep_info.is_anchor()
+        if sweeps_only:
             # create a batch only for that input. an anchor spends an unconfirmed ctx: a replacement cannot add it (BIP 125 rule 2)
             key = sweep_info.txin.prevout.to_str()
         # the batch whose tx spends the input needs it to sign replacements, whatever its key, e.g. from an older version
         batch = next((b for b in list(self.tx_batches.values()) if b.spends(sweep_info.txin.prevout)), None)
         if batch is None:
-            batch = self._maybe_create_new_batch(key, fee_policy_name)
+            batch = self._maybe_create_new_batch(key, fee_policy_name, sweeps_only=sweeps_only)
         batch.add_sweep_input(sweep_info)
 
-    def _maybe_create_new_batch(self, key: str, fee_policy_name: str) -> 'TxBatch':
+    def _maybe_create_new_batch(self, key: str, fee_policy_name: str, *, sweeps_only: bool = False) -> 'TxBatch':
         assert util.get_running_loop() == util.get_asyncio_loop(), f"this must be run on the asyncio thread!"
         if key not in self.storage:
             self.logger.info(f'creating new batch: {key}')
-            self.storage[key] = { 'fee_policy_name': fee_policy_name, 'txids': [], 'prevout': None }
+            self.storage[key] = { 'fee_policy_name': fee_policy_name, 'txids': [], 'prevout': None, 'sweeps_only': sweeps_only }
             self.tx_batches[key] = batch = TxBatch(self.wallet, self.storage[key])
             if self.taskgroup:
                 asyncio.ensure_future(self.taskgroup.spawn(self.run_batch(key, batch)))
@@ -266,6 +267,7 @@ class TxBatch(Logger):
         self._batch_txids = storage['txids']  # type: List[str]
         self._fee_policy_name = storage.get('fee_policy_name', 'default')  # type: str
         self._base_tx = None  # type: Optional[PartialTransaction]   # current batch tx. last element of batch_txids
+        self._sweeps_only = storage.get('sweeps_only', False)  # for an anchor or contested inputs: never has payments
         self._broadcast_heights = {}  # type: Dict[str, int]  # txid -> height of our last broadcast
         self._retry_height = 0  # do not create a tx before that height
 
@@ -298,6 +300,14 @@ class TxBatch(Logger):
         """Whether one of our txs spends prevout."""
         spender_txid = self.wallet.adb.db.get_spent_outpoint(prevout.txid.hex(), prevout.out_idx)
         return bool(spender_txid) and self.is_mine(spender_txid)
+
+    def _is_prevout_ours(self) -> bool:
+        """Whether _prevout is an unspent coin of ours."""
+        return self._prevout is not None and self.wallet.get_prevout_utxo(TxOutpoint.from_str(self._prevout)) is not None
+
+    def is_contested(self) -> bool:
+        """Whether another party can spend an input of the batch."""
+        return any(s.can_be_contested for s in list(self.batch_inputs.values()))
 
     @locked
     def add_payment_output(self, output: 'PartialTxOutput') -> None:
@@ -468,6 +478,9 @@ class TxBatch(Logger):
         txid = self.wallet.adb.db.get_spent_outpoint(prev_txid, int(index))
         wallet_tx = self.wallet.adb.get_transaction(txid) if txid else None
         if not wallet_tx:
+            if self._sweeps_only and not self.batch_inputs:
+                # our last tx is gone and nothing is left to sweep, e.g. the other party's spend was mined
+                self._start_new_batch(None)
             return None
         tx = PartialTransaction.from_tx(wallet_tx)  # strips witness (hence rebroadcasting wallet_tx below)
         tx.add_info_from_wallet(self.wallet)  # this sets is_change
@@ -687,9 +700,13 @@ class TxBatch(Logger):
         num_pairs = len(outputs)  # so far, the txouts of the pairs
         outputs += to_pay
         # create tx
-        # a replacement that adds an unconfirmed coin is rejected by Bitcoin Core v30 and older (BIP125 rule 2)
-        coins = self.wallet.get_spendable_coins(nonlocal_only=True, confirmed_only=True if base_tx else None)
-        inputs += [self._create_input_from_prevout(coins)] if self._get_parent_txid() or (base_tx is None and self.batch_payments) else []
+        contested = self.is_contested()
+        # a replacement that adds an unconfirmed coin is rejected by Bitcoin Core v30 and older (BIP125 rule 2).
+        # in a contested batch or a CPFP of a ctx, the other party could make a coin vanish that it sent us unconfirmed, and evict our tx
+        confirmed_only = base_tx or contested or any(s.is_anchor() for s in to_sweep)
+        coins = self.wallet.get_spendable_coins(nonlocal_only=True, confirmed_only=True if confirmed_only else None)
+        respend = self._get_parent_txid() or (base_tx is None and (self.batch_payments or (contested and self._is_prevout_ours())))
+        inputs += [self._create_input_from_prevout(coins)] if respend else []
         tx = self.wallet.make_unsigned_transaction(
             coins=coins,
             fee_policy=self.fee_policy,
@@ -734,9 +751,11 @@ class TxBatch(Logger):
 
     def _choose_prevout(self, tx: PartialTransaction) -> TxOutpoint:
         """The input that all txs of the batch spend. find_base_tx looks for its spender."""
-        # with payments, a confirmed coin of ours: it cannot vanish.
-        # our next tx spends it again, so that nothing is paid twice
-        confirmed = [txin.prevout for txin in tx.inputs() if self.batch_payments and (txin.block_height or 0) > 0 and self.wallet.is_mine(txin.address)]
+        # with payments, or in a contested batch, a confirmed coin of ours: it cannot vanish, and no other party can spend it.
+        # with payments, our next tx spends it again, so that nothing is paid twice.
+        # in a contested batch, the tx of the other party is not taken for a replacement of our base tx
+        ours = self.batch_payments or self.is_contested()
+        confirmed = [txin.prevout for txin in tx.inputs() if ours and (txin.block_height or 0) > 0 and self.wallet.is_mine(txin.address)]
         return confirmed[0] if confirmed else tx.inputs()[0].prevout  # a sweep input
 
     def _create_input_from_prevout(self, coins: Sequence[PartialTxInput]) -> PartialTxInput:
