@@ -11,14 +11,15 @@ from electrum import keystore, wallet, lnutil
 from electrum import SimpleConfig
 from electrum import util
 from electrum.address_synchronizer import TX_HEIGHT_UNCONFIRMED, TX_HEIGHT_LOCAL
-from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint
+from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint, TxInput
+from electrum.bitcoin import construct_witness
 from electrum.logging import console_stderr_handler, Logger
 from electrum.interface import TxBroadcastServerReturnedError, RequestTimedOut
 from electrum.submarine_swaps import SwapManager, SwapData
 from electrum.lnsweep import SweepInfo, sweep_ctx_anchor
 from electrum.fee_policy import FeeTimeEstimates, FeePolicy
 from electrum.script_interpreter import MEMPOOL_FLAGS, PrecomputedTransactionData, verify_input
-from electrum.txbatcher import TxBatch
+from electrum.txbatcher import TxBatch, TxBatcher
 
 from . import ElectrumTestCase
 from .test_wallet_vertical import WalletIntegrityHelper, read_test_vector
@@ -172,6 +173,16 @@ def add_swap_funding_tx(wallet) -> None:
     """Adds the swap funding tx, mined: SWAP_SWEEP_INFO spends it."""
     wallet.adb.db.transactions[SWAPDATA.funding_txid] = tx = Transaction(SWAP_FUNDING_TX)
     mine_tx(wallet, tx)
+
+
+def add_contested_sweep(wallet, **kwargs) -> SweepInfo:
+    """A sweep like SWAP_SWEEP_INFO that another party can spend, of a mined parent of its own."""
+    parent = fund(Transaction(SWAP_FUNDING_TX).outputs()[0].address, SWAP_SWEEP_INFO.txin.value_sats(), coinbase=False)
+    wallet.adb.db.transactions[parent.txid()] = parent
+    mine_tx(wallet, parent)
+    txin = copy.deepcopy(SWAP_SWEEP_INFO.txin)
+    txin.prevout = TxOutpoint(bytes.fromhex(parent.txid()), 0)
+    return SWAP_SWEEP_INFO._replace(txin=txin, can_be_contested=True, **kwargs)
 
 
 class TestTxBatcher(ElectrumTestCase):
@@ -1093,6 +1104,86 @@ class TestTxBatcher(ElectrumTestCase):
         wallet.adb.receive_tx_callback(tx1_bumped, tx_height=TX_HEIGHT_UNCONFIRMED)
         self.assertEqual(tx1_bumped.txid(), (await batch.find_base_tx()).txid())
 
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_sweep_is_funded_by_a_confirmed_coin(self, mock_save_db):
+        # s needs a coin of ours: it waits for a confirmed one, which becomes _prevout. the other party
+        # spends s, and its tx vanishes later: tx2 sweeps s again, and spends that coin again
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        unconfirmed_tx = fund(wallet.get_receiving_address(), 1_000_000, coinbase=False)
+        wallet.adb.receive_tx_callback(unconfirmed_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
+        txout = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, SWAP_SWEEP_INFO.txin.value_sats())
+        s = add_contested_sweep(wallet, txout=txout)
+        wallet.txbatcher.add_sweep_input('default', s)
+        batch, = wallet.txbatcher.tx_batches.values()
+        await batch.run_iteration()
+        self.assertTrue(self.network._tx_queue.empty())
+        funding_tx = await self._fund_wallet(wallet)
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        coin = next(txin.prevout for txin in tx1.inputs() if txin.prevout.txid.hex() == funding_tx.txid())
+        self.assertEqual(coin.to_str(), batch.storage['prevout'])
+        their_txin = TxInput(prevout=s.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
+        their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s.txin.value_sats() - 1000)])  # related, so that adb stores it
+        wallet.adb.receive_tx_callback(their_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
+        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        wallet.adb.remove_transaction(their_tx.txid())
+        await batch.run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertEqual([s.txin.prevout, coin], [txin.prevout for txin in tx2.inputs()])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_contested_batch_ends_when_their_spend_is_mined(self, mock_save_db):
+        # tx1 sweeps s with our coin, _prevout. the other party's spend of s is mined, while we run or after a restart:
+        # tx1 is gone, nothing spends _prevout, nothing is left to sweep, and the batch ends
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                wallet = self._create_wallet()
+                wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+                await self._fund_wallet(wallet)
+                txout = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, SWAP_SWEEP_INFO.txin.value_sats())
+                s = add_contested_sweep(wallet, txout=txout)
+                wallet.txbatcher.add_sweep_input('default', s)
+                (key, batch), = wallet.txbatcher.tx_batches.items()
+                await batch.run_iteration()
+                tx1 = await self.network.next_tx()
+                if restart:
+                    batch = TxBatcher(wallet).tx_batches[key]  # the sweep is resolved: it is not added again
+                their_txin = TxInput(prevout=s.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
+                their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s.txin.value_sats() - 1000)])  # related, so that adb stores it
+                mine_tx(wallet, their_tx)
+                self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+                for _ in range(2):
+                    await batch.run_iteration()
+                self.assertTrue(batch.is_done())
+                self.assertTrue(self.network._tx_queue.empty())
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_payment_batch_does_not_end_before_its_payments_are_added_again(self, mock_save_db):
+        # tx1 = [c, u] pays o1, and u vanishes with tx1. payments are not persisted: after a restart, the batch has
+        # none until o1 is added again, and must not end meanwhile, so that the tx paying o1 again conflicts with tx1
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        await self._fund_wallet(wallet)
+        confirmed_balance = sum(c.value_sats() for c in wallet.get_spendable_coins())
+        funding_tx2 = fund(wallet.get_receiving_address(), 200_000, coinbase=False)
+        wallet.adb.receive_tx_callback(funding_tx2, tx_height=TX_HEIGHT_UNCONFIRMED)
+        output1 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, confirmed_balance + 50_000)
+        wallet.txbatcher.add_payment_output('default', output1)
+        await wallet.txbatcher.tx_batches['default'].run_iteration()
+        tx1 = await self.network.next_tx()
+        prevout = tx1.inputs()[0].prevout
+        funding_tx2_replacement = make_tx(funding_tx2.inputs(), [(wallet.get_receiving_addresses()[1], 199_000)])
+        wallet.adb.receive_tx_callback(funding_tx2_replacement, tx_height=TX_HEIGHT_UNCONFIRMED)
+        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        batch = TxBatcher(wallet).tx_batches['default']
+        await batch.run_iteration()
+        self.assertFalse(batch.is_done())
+        batch.add_payment_output(output1)
+        await batch.run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertEqual(prevout, tx2.inputs()[0].prevout)
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_txin_txout_pairs_are_aligned(self, mock_save_db):
