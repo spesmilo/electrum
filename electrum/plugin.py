@@ -57,7 +57,8 @@ from .zip_importer import MemoryZipImporter
 
 if TYPE_CHECKING:
     from .hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase
-    from .keystore import Hardware_KeyStore, KeyStore
+    from .keystore import KeyStore
+    from .hw_wallet.keystore import Hardware_KeyStore
     from .wallet import Abstract_Wallet
 
 
@@ -931,7 +932,7 @@ class Plugins(DaemonThread):
         plugin_loaders[wallet_type] = loader
 
     def register_keystore(self, name, details):
-        from .keystore import register_keystore
+        from .hw_wallet.keystore import register_keystore
 
         def dynamic_constructor(d):
             return self.get_plugin(name).keystore_class(d)
@@ -1633,7 +1634,7 @@ class DeviceMgr(ThreadJob):
         2. instead, if using this method, we would auto-pair ks2-d2 and ks3-d3 first,
            and then tell the user ks1 could not be paired (and there are no devices left to try)
         """
-        from .keystore import Hardware_KeyStore
+        from .hw_wallet.keystore import Hardware_KeyStore
         keystores = [ks for ks in keystores if isinstance(ks, Hardware_KeyStore)]
         if not keystores:
             return

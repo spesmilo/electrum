@@ -49,7 +49,7 @@ from .plugin import OutdatedHwFirmwareException, HW_PluginBase, HardwareHandlerB
 
 if TYPE_CHECKING:
     from electrum.wallet import Abstract_Wallet
-    from electrum.keystore import Hardware_KeyStore
+    from .keystore import Hardware_KeyStore
     from electrum.gui.qt import ElectrumWindow
     from electrum.gui.qt.wizard.wallet import QENewWalletWizard
 

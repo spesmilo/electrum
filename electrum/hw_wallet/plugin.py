@@ -33,7 +33,9 @@ from electrum.util import versiontuple, UserFacingException, ChoiceItem
 from electrum.transaction import TxOutput, PartialTransaction
 from electrum.bip32 import BIP32Node
 from electrum.storage import get_derivation_used_for_hw_device_encryption
-from electrum.keystore import Xpub, Hardware_KeyStore
+from electrum.keystore import Xpub
+
+from .keystore import Hardware_KeyStore
 
 if TYPE_CHECKING:
     import threading

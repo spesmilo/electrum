@@ -7,7 +7,7 @@ from electrum import bip32, constants
 from electrum import crandom
 from electrum.crypto import sha256
 from electrum.i18n import _
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction, Transaction
 from electrum.wallet import Multisig_Wallet
 from electrum.util import UserFacingException
