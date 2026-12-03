@@ -21,6 +21,24 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# States of a transaction. db: raw tx in db.transactions, held: in self._held_txs,
+# verified: in db.verified_tx, unverified/unconfirmed: in self.unverified_tx/unconfirmed_tx.
+#
+# +-------------------------+-------------------------------------------------------------+
+# | State                   | Meaning                                                     |
+# +=========================+=============================================================+
+# | db                      | local (or future)                                           |
+# | db+unconfirmed          | mempool                                                     |
+# | db+unverified           | claimed mined, proof pending                                |
+# | db+verified             | verified                                                    |
+# +-------------------------+-------------------------------------------------------------+
+# | unconfirmed             | mempool, raw tx requested                                   |
+# | unverified              | claimed mined, raw tx requested                             |
+# +-------------------------+-------------------------------------------------------------+
+# | held+unverified         | raw tx received, waiting for its proof                      |
+# | held+unconfirmed        | lost a conflict, or claim changed to 'unconfirmed'          |
+# +-------------------------+-------------------------------------------------------------+
+
 import asyncio
 import copy
 import dataclasses
@@ -103,7 +121,7 @@ class AddressSynchronizer(Logger, EventListener):
         self.future_tx = {}  # type: Dict[str, int]  # txid -> wanted (abs) height
         # Txs the server claims are mined but still pending verification:
         self.unverified_tx = defaultdict(int)  # type: Dict[str, int]  # txid -> height. Access with self.lock.
-        # Txs received from the server that it claims are mined, held until verified:
+        # Txs received from the server, held until verified (claimed mined) or until a reorg (lost a conflict):
         self._held_txs = {}  # type: Dict[str, Transaction]  # txid -> tx. Access with self.lock.
         # Txs the server claims are in the mempool:
         self.unconfirmed_tx = defaultdict(int)  # type: Dict[str, int]  # txid -> height. Access with self.lock.
@@ -543,12 +561,15 @@ class AddressSynchronizer(Logger, EventListener):
             # note: tx_height is only set by the unit tests: to inject a tx into the history
             self.add_unverified_or_unconfirmed_tx(txid, tx_height)
         elif txid in self.unverified_tx:
-            # the server claims tx is mined: add it once verified, so that its scripts need not be verified
+            # the server claims tx is mined: only add it once verified,
+            # - so that its scripts need not be verified
+            # - so it cannot kick out conflicting already verified txs while unverified
             self._held_txs[txid] = tx
             return
         self._held_txs.pop(txid, None)
         try:
-            self.add_transaction(tx, allow_unrelated=True)
+            if not self.add_transaction(tx, allow_unrelated=True):
+                self._held_txs[txid] = tx  # lost a conflict: retried in undo_verifications
         except UnverifiedTxSignature as e:
             # We stay connected: if a bug in the script interpreter is the cause, we would disconnect from
             # every server. If the tx gets mined, it is added once verified.
@@ -560,6 +581,8 @@ class AddressSynchronizer(Logger, EventListener):
         hist_set = set(hist)
         for tx_hash, height in old_hist.items():
             if (tx_hash, height) not in hist_set:
+                if self._is_verified_tx_in_chain(tx_hash):
+                    continue  # only a reorg can undo an SPV proof, see undo_verifications
                 # make tx local
                 self.unverified_tx.pop(tx_hash, None)
                 self.unconfirmed_tx.pop(tx_hash, None)
@@ -729,7 +752,7 @@ class AddressSynchronizer(Logger, EventListener):
     def add_unverified_or_unconfirmed_tx(self, tx_hash: str, tx_height: int) -> None:
         assert tx_height >= TX_HEIGHT_UNCONF_PARENT, f"got {tx_height=} for {tx_hash=}"  # forbid local/future txs here
         if self.db.is_in_verified_tx(tx_hash):
-            if tx_height <= 0:
+            if tx_height <= 0 and not self._is_verified_tx_in_chain(tx_hash):
                 # tx was previously SPV-verified but now in mempool (probably reorg)
                 self.db.remove_verified_tx(tx_hash)
                 self.unconfirmed_tx[tx_hash] = tx_height
@@ -754,9 +777,10 @@ class AddressSynchronizer(Logger, EventListener):
             self._add_held_tx(tx_hash)
 
     def add_verified_tx(self, tx_hash: str, info: TxMinedInfo):
-        # Remove from the unverified map and add to the verified map
+        # Remove from the unverified and unconfirmed maps and add to the verified map
         with self.lock:
             self.unverified_tx.pop(tx_hash, None)
+            self.unconfirmed_tx.pop(tx_hash, None)  # the claim may have changed while we requested the proof
             self.db.add_verified_tx(tx_hash, info)
             self.invalidate_cache()
             self._add_held_tx(tx_hash)
@@ -783,8 +807,27 @@ class AddressSynchronizer(Logger, EventListener):
 
     @with_lock
     def get_unverified_txs(self) -> Dict[str, int]:
-        '''Returns a map from tx hash to transaction height'''
-        return dict(self.unverified_tx)  # copy
+        '''Returns a map from tx hash to transaction height, for the txs we have (stored or held)'''
+        return {tx_hash: height for tx_hash, height in self.unverified_tx.items()
+                if tx_hash in self._held_txs or self.db.get_transaction(tx_hash)}
+
+    def _is_verified_tx_in_chain(self, tx_hash: str) -> bool:
+        """Whether tx is SPV-verified in our current chain"""
+        info = self.db.get_verified_tx(tx_hash)
+        if info is None:
+            return False
+        if self.network is None:
+            return True
+        header = self.network.blockchain().read_header(info._height)
+        return header is None or hash_header(header) == info.header_hash  # None: e.g. below checkpoint
+
+    def _get_height_in_server_history(self, tx_hash: str) -> Optional[int]:
+        # note: this assumes add_transaction() was already called for tx_hash
+        for addr in self.db.get_txi_addresses(tx_hash) + self.db.get_txo_addresses(tx_hash):
+            for txid, height in self.db.get_addr_history(addr):
+                if txid == tx_hash:
+                    return height
+        return None
 
     def undo_verifications(self, blockchain: Blockchain, above_height: int) -> Set[str]:
         '''Used by the verifier when a reorg has happened'''
@@ -797,19 +840,16 @@ class AddressSynchronizer(Logger, EventListener):
                     header = blockchain.read_header(tx_height)
                     if not header or hash_header(header) != info.header_hash:
                         self.db.remove_verified_tx(tx_hash)
-                        # NOTE: we should add these txns to self.unverified_tx,
-                        # but with what height?
-                        # If on the new fork after the reorg, the txn is at the
-                        # same height, we will not get a status update for the
-                        # address. If the txn is not mined or at a diff height,
-                        # we should get a status update. Unless we put tx into
-                        # unverified_tx, it will turn into local. So we put it
-                        # into unverified_tx with the old height, and if we get
-                        # a status update, that will overwrite it.
-                        self.unverified_tx[tx_hash] = tx_height
+                        # use the height in the server history: the status update may have
+                        # come before the reorg headers, or not at all (same height on the new fork)
+                        server_height = self._get_height_in_server_history(tx_hash)
+                        self.add_unverified_or_unconfirmed_tx(tx_hash, tx_height if server_height is None else server_height)
                         txs.add(tx_hash)
             if txs:
                 self.invalidate_cache()
+                # txs that lost a conflict with them, see receive_tx_callback
+                for tx_hash in [h for h in self._held_txs if h not in self.unverified_tx]:
+                    self._add_held_tx(tx_hash)
 
         for tx_hash in txs:
             util.trigger_callback('adb_removed_verified_tx', self, tx_hash)

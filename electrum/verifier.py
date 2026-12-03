@@ -53,6 +53,7 @@ class SPV(NetworkJobOnDefaultServer):
 
     def __init__(self, network: 'Network', wallet: 'AddressSynchronizer'):
         self.wallet = wallet
+        self.blockchain = network.blockchain()  # not reset on server switch, so that we undo verifications
         NetworkJobOnDefaultServer.__init__(self, network)
 
     def _reset(self):
@@ -69,7 +70,6 @@ class SPV(NetworkJobOnDefaultServer):
         return self.wallet.diagnostic_name()
 
     async def main(self):
-        self.blockchain = self.network.blockchain()
         while True:
             await self._maybe_undo_verifications()
             await self._request_proofs()
@@ -112,6 +112,8 @@ class SPV(NetworkJobOnDefaultServer):
                 merkle = await self.interface.get_merkle_for_transaction(tx_hash, tx_height)
         except aiorpcx.jsonrpc.RPCError:
             self.logger.info(f'tx {tx_hash} not at height {tx_height}')
+            # This can happen if e.g. adb.undo_verifications() incorrectly guessed the height
+            # after a reorg; or if there was a reorg just now, after we received the height.
             self.wallet.remove_unverified_tx(tx_hash, tx_height)
             self.requested_merkle.discard(tx_hash)
             return
@@ -206,7 +208,7 @@ class SPV(NetworkJobOnDefaultServer):
 
     def is_up_to_date(self):
         return (not self.requested_merkle
-                and not self.wallet.unverified_tx)
+                and not self.wallet.get_unverified_txs())
 
 
 def verify_tx_is_in_block(tx_hash: str, merkle_branch: Sequence[str],
