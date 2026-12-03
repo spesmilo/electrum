@@ -665,8 +665,9 @@ if [[ $1 == "breach_with_spent_htlc" ]]; then
     echo "alice spends to_local and htlc outputs"
     if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
         # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
-        # htlc: 2, to_local: 3
+        # htlcs: 2 and 3 (alice uses mpp), to_local: 4
         wait_until_spent $ctx_id 2
+        new_blocks 1  # each htlc tx needs a confirmed coin: the second one spends the change of the first one
         wait_until_spent $ctx_id 3
     else  # srk
         # htlc: 0, to_local: 1
