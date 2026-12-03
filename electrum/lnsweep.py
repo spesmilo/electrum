@@ -43,7 +43,7 @@ class SweepInfo(NamedTuple):
     # TODO add asserts that our_cltv_abs is block-based (see NLOCKTIME_BLOCKHEIGHT_MAX)
     txin: PartialTxInput
     txout: Optional[PartialTxOutput]  # only for first-stage htlc tx
-    can_be_batched: bool # todo: this could be more fine-grained
+    can_be_contested: bool # both parties can spend
     dust_override: bool
     expiry_height: Optional[int] = None  # first height at which we will not start sweeping this utxo
     their_cltv_abs: Optional[int] = None  # counterparties timeout spend height, at this height sweeping becomes a race
@@ -156,7 +156,7 @@ def sweep_their_htlctx_justice(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=False,
+                can_be_contested=True,
                 dust_override=False,
             )
     return index_to_sweepinfo
@@ -233,7 +233,7 @@ def sweep_our_ctx(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=True,
+                can_be_contested=False,
                 dust_override=True,
             )
 
@@ -255,7 +255,7 @@ def sweep_our_ctx(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=True,
+                can_be_contested=False,
                 dust_override=False,
             )
     we_breached = ctn < chan.get_oldest_unrevoked_ctn(LOCAL)
@@ -292,7 +292,7 @@ def sweep_our_ctx(
                 their_cltv_abs=htlc.cltv_abs if htlc_direction == RECEIVED else 0,
                 txin=htlc_tx.inputs()[0],
                 txout=htlc_tx.outputs()[0],
-                can_be_batched=False,  # both parties can spend
+                can_be_contested=True,
                 # - actually, we might want to batch depending on the context
                 #   f(amount in htlc, remaining_time, number of available utxos for anchors)
                 #   - in particular, it would be safe to batch htlcs where
@@ -319,9 +319,9 @@ def sweep_our_ctx(
                         our_cltv_abs=0,
                         txin=sweep_txin,
                         txout=None,
-                        # this is safe to batch, we are the only ones who can spend
+                        # we are the only ones who can spend
                         # (assuming we did not broadcast a revoked state)
-                        can_be_batched=True,
+                        can_be_contested=False,
                         dust_override=False,
                     )
 
@@ -517,7 +517,7 @@ def sweep_their_ctx_to_remote_backup(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=True,
+                can_be_contested=False,
                 dust_override=True,
             )
 
@@ -538,7 +538,7 @@ def sweep_their_ctx_to_remote_backup(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=True,
+                can_be_contested=False,
                 dust_override=False,
             )
     return txs
@@ -596,7 +596,7 @@ def sweep_their_ctx(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=True,
+                can_be_contested=False,
                 dust_override=True,
             )
 
@@ -609,7 +609,7 @@ def sweep_their_ctx(
                 our_cltv_abs=None,
                 txin=txin,
                 txout=None,
-                can_be_batched=False,
+                can_be_contested=True,
                 dust_override=False,
             )
 
@@ -640,7 +640,7 @@ def sweep_their_ctx(
                     our_cltv_abs=None,
                     txin=txin,
                     txout=None,
-                    can_be_batched=True,
+                    can_be_contested=False,
                     dust_override=False,
                 )
 
@@ -680,7 +680,7 @@ def sweep_their_ctx(
                 their_cltv_abs=0 if is_received_htlc else htlc.cltv_abs,
                 txin=txin,
                 txout=None,
-                can_be_batched=False,   # both parties can spend
+                can_be_contested=True,
                 # (still, in some cases we could batch, see comment in sweep_our_ctx)
                 dust_override=False,
             )

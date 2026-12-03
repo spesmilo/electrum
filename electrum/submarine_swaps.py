@@ -696,7 +696,7 @@ class SwapManager(Logger):
             their_cltv_abs=swap.locktime if swap.is_reverse else 0,
             txout=None,
             name=name,
-            can_be_batched=False,  # both parties can spend
+            can_be_contested=True,
             dust_override=False,
             expiry_height=expiry,
         )
