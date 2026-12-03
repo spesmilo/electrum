@@ -40,7 +40,7 @@ from .lnchannel import Channel, RevokeAndAck, ChannelState, PeerState, ChanClose
 from . import lnutil
 from .lnutil import (Outpoint, RECEIVED, UpdateAddHtlc,
                      ChannelConfig, ChannelKeys, LnFeatureContexts,
-                     OnlyPubkeyKeypair, ChannelConstraints, RevocationStore,
+                     OnlyPubkeyKeypair, ChannelConstraints,
                      funding_output_script, PaymentFailure, LnFeatures,
                      LOCAL, REMOTE, HTLCOwner,
                      ln_compare_features, MIN_FINAL_CLTV_DELTA_ACCEPTED,
@@ -1676,8 +1676,7 @@ class Peer(Logger, EventListener):
         if oldest_unrevoked_remote_ctn == 0:
             last_rev_secret = 0
         else:
-            last_rev_index = oldest_unrevoked_remote_ctn - 1
-            last_rev_secret = chan.revocation_store.retrieve_secret(RevocationStore.START_INDEX - last_rev_index)
+            last_rev_secret = chan.revocation_store.get_secret(oldest_unrevoked_remote_ctn - 1)
         self.send_message(
             "channel_reestablish",
             channel_id=chan_id,
@@ -2466,6 +2465,8 @@ class Peer(Logger, EventListener):
                 f"on_revoke_and_ack. illegal action. "
                 f"chan={chan.get_id_for_log()}. {chan.get_state()=!r}. {chan.peer_state=!r}")
             raise RemoteMisbehaving("received revack when not allowed")
+        if not chan.hm.is_revack_pending(REMOTE):
+            raise RemoteMisbehaving('received revoke_and_ack without pending commitment_signed')
         rev = RevokeAndAck(payload["per_commitment_secret"], payload["next_per_commitment_point"])
         chan.receive_revocation(rev)
         self.lnworker.save_channel(chan)
