@@ -611,7 +611,7 @@ class Interface(Logger):
         Logger.__init__(self)
         assert network.config.path
         self.cert_path = _get_cert_path_for_host(config=network.config, host=self.host)
-        self.blockchain = None  # type: Optional[Blockchain]
+        self._blockchain = None  # type: Optional[Blockchain]
         self.bc_mgr = network.bc_mgr
         self.requested_chunks = set()  # type: Set[int]
         self.network = network
@@ -806,12 +806,12 @@ class Interface(Logger):
         assert self.tip_header
         chain = self.bc_mgr.check_header(self.tip_header)
         if not chain:
-            self.blockchain = self.bc_mgr.get_best_chain()
+            self._blockchain = self.bc_mgr.get_best_chain()
         else:
-            self.blockchain = chain
-        assert self.blockchain is not None
+            self._blockchain = chain
+        assert self._blockchain is not None
 
-        self.logger.info(f"set blockchain with height {self.blockchain.height()}")
+        self.logger.info(f"set blockchain with height {self._blockchain.height()}")
 
         self.ready.set_result(1)
 
@@ -985,7 +985,7 @@ class Interface(Logger):
             headers = await self.get_block_headers(start_height=index * CHUNK_SIZE, count=CHUNK_SIZE)
         finally:
             self.requested_chunks.discard(index)
-        conn = self.blockchain.connect_chunk(index, data=b"".join(headers))
+        conn = self._blockchain.connect_chunk(index, data=b"".join(headers))
         if not conn:
             raise RequestCorrupted(f"chunk ({index=}, for {height=}) does not connect to blockchain")
         return None
@@ -1028,7 +1028,7 @@ class Interface(Logger):
         num_headers = 0
         for index, task in tasks:
             headers = task.result()
-            conn = self.blockchain.connect_chunk(index, data=b"".join(headers))
+            conn = self._blockchain.connect_chunk(index, data=b"".join(headers))
             if not conn:
                 break
             num_headers += len(headers)
@@ -1209,7 +1209,7 @@ class Interface(Logger):
         try:
             async with self.network.bhi_lock(priority=priority):
                 self._bhi_lock_taken_time = time.monotonic()
-                if self.blockchain.height() >= height and self.blockchain.check_header(header):
+                if self._blockchain.height() >= height and self._blockchain.check_header(header):
                     # another interface amended the blockchain
                     return False
                 await self.sync_until(height)
@@ -1268,7 +1268,7 @@ class Interface(Logger):
 
         chain = self.bc_mgr.check_header(header)
         if chain:
-            self.blockchain = chain
+            self._blockchain = chain
             # note: there is an edge case here that is not handled.
             # we might know the blockhash (enough for check_header) but
             # not have the header itself. e.g. regtest chain with only genesis.
@@ -1284,8 +1284,8 @@ class Interface(Logger):
             assert chain or can_connect
         if can_connect:
             height += 1
-            self.blockchain = can_connect
-            self.blockchain.save_header(header)
+            self._blockchain = can_connect
+            self._blockchain.save_header(header)
             return ChainResolutionMode.CATCHUP, height
 
         good, bad, bad_header = await self._search_headers_binary(height, bad, bad_header, chain)
@@ -1301,7 +1301,7 @@ class Interface(Logger):
         assert bad == bad_header['block_height']
         self._assert_header_does_not_check_against_any_chain(bad_header)
 
-        self.blockchain = chain
+        self._blockchain = chain
         good = height
         while True:
             assert 0 <= good < bad, (good, bad)
@@ -1313,7 +1313,7 @@ class Interface(Logger):
             header = await self.get_block_header(height, mode=ChainResolutionMode.BINARY)
             chain = self.bc_mgr.check_header(header)
             if chain:
-                self.blockchain = chain
+                self._blockchain = chain
                 good = height
             else:
                 bad = height
@@ -1321,7 +1321,7 @@ class Interface(Logger):
             if good + 1 == bad:
                 break
 
-        if not self.blockchain.can_connect(bad_header, check_height=False):
+        if not self._blockchain.can_connect(bad_header, check_height=False):
             raise Exception('unexpected bad header during binary: {}'.format(bad_header))
         self._assert_header_does_not_check_against_any_chain(bad_header)
 
@@ -1340,7 +1340,7 @@ class Interface(Logger):
         # 'good' is the height of a block 'good_header', somewhere in self.blockchain.
         # bad_header connects to good_header; bad_header itself is NOT in self.blockchain.
 
-        bh = self.blockchain.height()
+        bh = self._blockchain.height()
         assert bh >= good, (bh, good)
         if bh == good:
             height = good + 1
@@ -1350,8 +1350,8 @@ class Interface(Logger):
         # this is a new fork we don't yet have
         height = bad + 1
         self.logger.info(f"new fork at bad height {bad}")
-        b = self.blockchain.fork(bad_header)  # type: Blockchain
-        self.blockchain = b
+        b = self._blockchain.fork(bad_header)  # type: Blockchain
+        self._blockchain = b
         assert b.forkpoint == bad
         return ChainResolutionMode.FORK, height
 
@@ -1396,6 +1396,9 @@ class Interface(Logger):
         self._assert_header_does_not_check_against_any_chain(bad_header)
         self.logger.info(f"exiting backward mode at {height}")
         return height, header, bad, bad_header
+
+    def blockchain(self) -> Optional[Blockchain]:
+        return self._blockchain
 
     @classmethod
     def client_name(cls) -> str:
