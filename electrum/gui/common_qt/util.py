@@ -239,7 +239,10 @@ def qt_event_listener(func):
 
     @wraps(func)
     def decorator(self, *args):
-        self.qt_callback_signal.emit((func,) + args)
+        # runs in the asyncio thread. The GUI thread might have destroyed us after
+        # trigger_callback picked up this callback, even if we got unregistered first.
+        with ignore_if_destroyed(self):
+            self.qt_callback_signal.emit((func,) + args)
     return decorator
 
 
