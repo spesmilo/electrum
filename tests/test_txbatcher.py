@@ -424,6 +424,22 @@ class TestTxBatcher(ElectrumTestCase):
             await batch.run_iteration()
         self.assertEqual(coins, [c.prevout for c in wallet.get_spendable_coins()])
 
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_remove_payment_output(self, mock_save_db):
+        # o2 is removed before tx1 is made, and is not paid
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batch manually
+        await self._fund_wallet(wallet)
+        output1 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 10_000)
+        output2 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 20_000)
+        wallet.txbatcher.add_payment_output('default', output1)
+        wallet.txbatcher.add_payment_output('default', output2)
+        wallet.txbatcher.remove_payment_output('default', output2)
+        await wallet.txbatcher.tx_batches['default'].run_iteration()
+        tx1 = await self.network.next_tx()
+        self.assertIn(output1, tx1.outputs())
+        self.assertNotIn(output2, tx1.outputs())
+
     async def _make_replacement_without_change(self):
         """tx1(s,o1,o2) is replaced by F(s,o1), which we did not create and which has no change.
         Returns the wallet, its batch, tx1, F, o1 and o2. The batch is driven manually."""

@@ -111,6 +111,14 @@ class TxBatcher(Logger):
         batch.add_payment_output(output)
 
     @locked
+    def remove_payment_output(self, key: str, output: 'PartialTxOutput') -> None:
+        """Removes output from the payments of batch key. Only guarantees that the output will not be tried again.
+        A tx that already pays it keeps it, and so do its replacements.
+        """
+        if batch := self.tx_batches.get(key):
+            batch.remove_payment_output(output)
+
+    @locked
     def add_sweep_input(self, key: str, sweep_info: 'SweepInfo') -> None:
         """Can raise BelowDustLimit or NoDynamicFeeEstimates."""
         if sweep_info.txin and sweep_info.txout:
@@ -280,6 +288,11 @@ class TxBatch(Logger):
     def add_payment_output(self, output: 'PartialTxOutput') -> None:
         # todo: maybe we should raise NotEnoughFunds here
         self.batch_payments.append(output)
+
+    @locked
+    def remove_payment_output(self, output: 'PartialTxOutput') -> None:
+        if output in self.batch_payments:
+            self.batch_payments.remove(output)
 
     def is_dust(self, sweep_info: SweepInfo) -> bool:
         """Can raise NoDynamicFeeEstimates."""
@@ -509,6 +522,7 @@ class TxBatch(Logger):
         self.wallet.set_reserved_state_of_coins(prevouts, True)
         try:
             # await password
+            # Note: A payment removed while we wait for the password is still broadcast
             if not await self.sign_transaction(tx):
                 return
             # save the signed tx, so that find_base_tx can rebroadcast it

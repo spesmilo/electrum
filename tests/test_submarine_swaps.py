@@ -323,6 +323,22 @@ class TestSwapClaim(ToyServerTestCase):
         self.assertEqual(swap.onchain_amount, txin.value_sats())
         self.assertEqual(swap.funding_txid, swap._funding_prevout.txid.hex())
 
+    async def test_forward_swap_drops_queued_funding_when_failing_the_swap(self):
+        """The htlcs arrived, but the funding output was still queued when the swap expired.
+        Failing the htlcs must drop it: else we could pay it later, and the server would
+        claim it with the preimage after getting its lightning payment back.
+        """
+        swap = self.create_forward_swap(onchain_amount=100_000)
+        self.wallet.txbatcher.SLEEP_INTERVAL = 1000  # the batch does not run on its own
+        await self.sm.hold_invoice_callback(swap.payment_hash)
+        batch = self.wallet.txbatcher.tx_batches['swaps']
+        await self.mine_until_swap_expires(swap)
+        await self.sm._claim_swap(swap)
+        self.assertNotIn(swap.payment_hash, self.wallet.lnworker.hold_invoice_callbacks)
+        self.assertEqual([], batch.batch_payments)
+        await batch.run_iteration()
+        self.assertEqual([], self.utxos_at_lockup_address(swap))
+
     async def test_forward_swap_stops_watching_after_claim_tx_is_deeply_confirmed(self):
         """Once the server's claim tx is confirmed deeply, the swap is done: we stop watching the
         lockup address and release the hold invoice, instead of watching it forever.
