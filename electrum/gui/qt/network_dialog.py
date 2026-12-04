@@ -429,9 +429,7 @@ class ServerWidget(QWidget, QtEventListener):
         self.nodes_list_widget.setServer.connect(do_set_server)
 
         self.layout().addWidget(self.nodes_list_widget)
-        self.nodes_list_widget.update()
-
-        self.register_callbacks()
+        # callbacks are registered in showEvent. There is no hideEvent if we get destroyed while shown.
         self.destroyed.connect(lambda: self.unregister_callbacks())
 
     def showEvent(self, event):
@@ -439,10 +437,18 @@ class ServerWidget(QWidget, QtEventListener):
         # switching between the tabs.
         super().showEvent(event)
         _logger.debug(f"showing ServerWidget")
+        self.register_callbacks()
         # If the user entered garbage the previous time the ServerWidget was open this will restore
         # it back to the current config
         self.update_from_config()
+        self.nodes_list_widget.update()
         self.update()
+
+    def hideEvent(self, event):
+        # stop following network events while hidden, to prevent callbacks from running on a
+        # closed wizard while it gets garbage collected (see #8929)
+        self.unregister_callbacks()
+        super().hideEvent(event)
 
     @qt_event_listener
     def on_event_network_updated(self):
