@@ -580,10 +580,15 @@ class AddressSynchronizer(Logger, EventListener):
                 # make tx local
                 self.unverified_tx.pop(tx_hash, None)
                 self.unconfirmed_tx.pop(tx_hash, None)
+                # note: undo_verifications only catches reorgs while the wallet is open.
+                #       - If there was a reorg while wallet was closed AND the height changed,
+                #         we rm merkle proofs now.
+                #       - FIXME if there was a reorg while wallet was closed AND the height did NOT change,
+                #           we will never notice.
                 self.db.remove_verified_tx(tx_hash)
-                self.invalidate_cache()
                 if self.verifier:
                     self.verifier.remove_spv_proof_for_tx(tx_hash)
+                self.invalidate_cache()
         self.db.set_addr_history(addr, hist)
 
         for tx_hash, tx_height in hist:
