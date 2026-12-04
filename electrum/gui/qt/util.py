@@ -122,6 +122,14 @@ class RichLabel(WWLabel):
         self.setTextFormat(Qt.TextFormat.RichText)
 
 
+class LinkedLabel(QLabel):
+    """Label whose links call on_clicked(href) instead of opening a browser"""
+    def __init__(self, text, on_clicked):
+        super().__init__(text)
+        self.linkActivated.connect(on_clicked)
+        self.setTextFormat(Qt.TextFormat.RichText)
+
+
 class AmountLabel(QLabel):
     def __init__(self, *args, **kwargs):
         QLabel.__init__(self, *args, **kwargs)
