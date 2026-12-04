@@ -579,8 +579,8 @@ class AddressSynchronizer(Logger, EventListener):
     def receive_history_callback(self, addr: str, hist: Sequence[Tuple[str, int]], tx_fees: Dict[str, int]):
         old_hist = self.get_address_history(addr)
         hist_set = set(hist)
-        for tx_hash, height in old_hist.items():
-            if (tx_hash, height) not in hist_set:
+        for tx_hash, height in old_hist.items():  # local-view of already *added* full txs, with SPV-ed heights
+            if (tx_hash, height) not in hist_set:  # server-view of new history
                 if self._is_verified_tx_in_chain(tx_hash):
                     continue  # only a reorg can undo an SPV proof, see undo_verifications
                 # make tx local
