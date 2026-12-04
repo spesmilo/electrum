@@ -1213,6 +1213,7 @@ class Interface(Logger):
                     # another interface amended the blockchain
                     return False
                 await self.sync_until(height)
+                self._maybe_reassign_chain_based_on_tip()
                 return True
         finally:
             self._bhi_lock_taken_time = None
@@ -1399,6 +1400,21 @@ class Interface(Logger):
 
     def blockchain(self) -> Optional[Blockchain]:
         return self._blockchain
+
+    def _maybe_reassign_chain_based_on_tip(self, *args):
+        """maintain invariant self._blockchain refers to most-work chain that contains our tip"""
+        assert self.network.bhi_lock.locked()  # we hope it is the current task holding the lock, but cannot check
+        assert self.tip_header
+        # If iface tip is at a lower-height-than the forkpoint of a reorg, the reorg turned
+        # the chain object of the iface into the losing branch. Look up its chain again.
+        #            - O <- P <- Q         iface.blockchain
+        #          /
+        #   .. <- F <- G <- H <- I <- J    check_header(F)
+        #         ^ iface_tip
+        chain = self.bc_mgr.check_header(self.tip_header)
+        if chain and chain != self._blockchain:
+            self.logger.info(f"updated chain. {chain.forkpoint=}, {chain.height()=}")
+            self._blockchain = chain
 
     @classmethod
     def client_name(cls) -> str:
