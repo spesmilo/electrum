@@ -84,6 +84,9 @@ assert MAX_NUM_HEADERS_PER_REQUEST >= CHUNK_SIZE
 
 MAX_SERVER_BANNER_LEN = 2000  # in chars
 
+BHI_LOCK_PRIO_HIGH = 0
+BHI_LOCK_PRIO_MEDIUM = 100
+BHI_LOCK_PRIO_LOW = 200
 
 class NetworkTimeout:
     # seconds
@@ -1188,7 +1191,8 @@ class Interface(Logger):
         True - new header we didn't have, or reorg
         """
         height, header = self.tip, self.tip_header
-        async with self.network.bhi_lock:
+        priority = BHI_LOCK_PRIO_HIGH if self.is_main_server() else BHI_LOCK_PRIO_LOW
+        async with self.network.bhi_lock(priority=priority):
             if self.blockchain.height() >= height and self.blockchain.check_header(header):
                 # another interface amended the blockchain
                 return False

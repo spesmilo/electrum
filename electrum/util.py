@@ -62,6 +62,7 @@ from contextlib import nullcontext, suppress
 import traceback
 import inspect
 import weakref
+import queue
 
 import aiohttp
 from aiohttp_socks import ProxyConnector, ProxyType
@@ -1854,6 +1855,66 @@ def run_sync_function_on_asyncio_thread(func: Callable[[], Any], *, block: bool)
                         f"func errored. {func=}. {exc=}"
                         f"\n{tb1_str}", exc_info=exc)
             fut.add_done_callback(on_done)
+
+
+class AsyncPriorityLock:
+    """Like asyncio.Lock() but instead of FIFO order, allows custom priorities for waiting tasks.
+    (lowest numeric priority first)
+
+    Based on https://gist.github.com/timofurrer/db44ad05ffffd74f73384e2eb0bfb682, by <tuxtimo@gmail.com>
+    """
+    class _Context:
+        def __init__(self, lock: 'AsyncPriorityLock', priority: int | float):
+            self._lock = lock
+            self._priority = priority
+
+        async def __aenter__(self):
+            await self._lock.acquire(self._priority)
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            self._lock.release()
+
+    def __init__(self):
+        self._acquire_queue = asyncio.PriorityQueue()
+        self._locked = False
+        self._num_ever_acquired = 0
+
+    def locked(self) -> bool:
+        return self._locked
+
+    async def acquire(self, priority: int | float):
+        self._num_ever_acquired += 1
+        if not self._locked:
+            self._locked = True
+            return True
+        fut = get_running_loop().create_future()
+        prio_with_tiebreaker = (priority, self._num_ever_acquired)  # FIFO tie-breaker
+        self._acquire_queue.put_nowait((prio_with_tiebreaker, fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if not fut.cancelled() and not fut.exception() and fut.result() is True:
+                # we were *just* given the mutex, but was immediately cancelled after.
+                # need to pass it on to someone else:
+                self.release()
+            raise
+        return True
+
+    def release(self):
+        assert get_running_loop() == get_asyncio_loop(), f"this must be run on the asyncio thread!"
+        while True:
+            try:
+                _, fut = self._acquire_queue.get_nowait()
+            except asyncio.queues.QueueEmpty:
+                self._locked = False  # no more waiters
+                return
+            if fut.cancelled():
+                continue  # skip already dead waiter
+            fut.set_result(True)  # found a live waiter, give them the mutex
+            return
+
+    def __call__(self, *, priority: int | float):
+        return self._Context(self, priority)
 
 
 class OrderedDictWithIndex(OrderedDict):

@@ -37,7 +37,7 @@ class ToyNetwork:
         self.bc_mgr = blockchain.BlockchainManager.from_config(self.config)
         self.proxy = None
         self.debug = True
-        self.bhi_lock = asyncio.Lock()
+        self.bhi_lock = util.AsyncPriorityLock()
         self.interface = None  # type: Interface | None
 
         self.relay_fee = None  # type: int | None  # sat/kbyte, set from the server on connect
