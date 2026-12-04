@@ -329,14 +329,14 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         await sync._find_and_queue_missing_txs([(self.tx.txid(), 100)])
         self.assertEqual(set(), sync.missing_txs)
 
-    async def test_held_tx_is_requested_again_if_unconfirmed(self):
+    async def test_held_tx_is_added_if_unconfirmed(self):
         self.adb.add_unverified_or_unconfirmed_tx(self.tx.txid(), 100)
         sync = self._make_synchronizer()
         self.adb.receive_tx_callback(self.tx)
         self.adb.add_unverified_or_unconfirmed_tx(self.tx.txid(), TX_HEIGHT_UNCONFIRMED)
-        self.assertEqual(set(), sync.missing_txs)
+        self.assertTrue(self._has(self.tx))
         await sync._find_and_queue_missing_txs([(self.tx.txid(), TX_HEIGHT_UNCONFIRMED)])
-        self.assertEqual(set([self.tx.txid()]), sync.missing_txs)
+        self.assertEqual(set(), sync.missing_txs)
 
     async def test_held_txs_are_dropped_on_server_switch(self):
         self._receive(self.funding_tx)

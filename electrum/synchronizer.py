@@ -252,7 +252,7 @@ class Synchronizer(SynchronizerBase):
             if tx and not isinstance(tx, PartialTransaction):
                 continue  # already have complete tx
             if self.adb.is_held_tx(tx_hash):
-                continue  # added once verified
+                continue  # added once verified, or retried in undo_verifications
             # note: tx_height might change by the time we get the raw_tx
             self.missing_txs.add(tx_hash)
 
