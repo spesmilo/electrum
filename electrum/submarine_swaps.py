@@ -529,8 +529,11 @@ class SwapManager(Logger):
         return True
 
     def _fail_swap(self, swap: SwapData, reason: str):
-        swap._is_cancelled = True
         key = swap.payment_hash.hex()
+        if not swap.is_reverse and not self.wallet.txbatcher.remove_payment_output('swaps', self.create_funding_output(swap)):
+            self.logger.info(f'not failing swap {key}: we are signing a tx that funds it')
+            return
+        swap._is_cancelled = True
         lnw, wallet, lnwatcher = self.lnworker, self.wallet, self.lnwatcher
         self.logger.info(f'failing swap {key}: {reason}')
         if not swap.is_reverse and swap.payment_hash in lnw.hold_invoice_callbacks:
@@ -693,7 +696,7 @@ class SwapManager(Logger):
             their_cltv_abs=swap.locktime if swap.is_reverse else 0,
             txout=None,
             name=name,
-            can_be_batched=False,  # both parties can spend
+            can_be_contested=True,
             dust_override=False,
             expiry_height=expiry,
         )
