@@ -985,7 +985,8 @@ class Interface(Logger):
             headers = await self.get_block_headers(start_height=index * CHUNK_SIZE, count=CHUNK_SIZE)
         finally:
             self.requested_chunks.discard(index)
-        conn = self._blockchain.connect_chunk(index, data=b"".join(headers))
+        best_chain = self.bc_mgr.get_best_chain()  # we don't allow forks below max_checkpoint, so this choice is arbitrary
+        conn = best_chain.connect_chunk(index, data=b"".join(headers))
         if not conn:
             raise RequestCorrupted(f"chunk ({index=}, for {height=}) does not connect to blockchain")
         return None
