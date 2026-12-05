@@ -1016,6 +1016,8 @@ class Transaction:
 
         if not txin.is_segwit():
             return construct_witness([])
+        if txin.tap_key_sig is not None and txin.is_taproot():
+            return construct_witness([txin.tap_key_sig])
 
         if estimate_size and hasattr(txin, 'make_witness'):
             txin.witness_sizehint = len(txin.make_witness(DUMMY_DER_SIG))
@@ -1966,6 +1968,8 @@ class PartialTxInput(TxInput, PSBTSection):
         if self.script_sig is not None and not self.is_segwit():
             return True
         if self.has_witness() and self.is_native_segwit():
+            return True
+        if self.tap_key_sig is not None and self.is_taproot():
             return True
         if desc := self.script_descriptor:
             try:
