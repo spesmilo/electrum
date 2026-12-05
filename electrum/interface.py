@@ -632,7 +632,7 @@ class Interface(Logger):
         self.tip_header = None  # type: Optional[dict]
         self.tip = 0
 
-        self._headers_cache = {}  # type: Dict[int, bytes]
+        self._headers_cache = LRUCache(maxsize=3*MAX_NUM_HEADERS_PER_REQUEST)  # type: LRUCache[int, bytes]
         self._rawtx_cache = LRUCache(maxsize=20)  # type: LRUCache[str, bytes]  # txid->rawtx
 
         self.fee_estimates_eta = {}  # type: Dict[int, int]
