@@ -12,7 +12,7 @@ from electrum.bitcoin import (public_key_to_p2pkh, address_from_private_key,
                               is_address, is_private_key,
                               var_int, _op_push, address_to_script, OnchainOutputType, address_to_payload,
                               deserialize_privkey, serialize_privkey, is_segwit_address,
-                              is_b58_address, address_to_scripthash, is_minikey,
+                              is_b58_address, is_taproot_address, address_to_scripthash, is_minikey,
                               is_compressed_privkey, EncodeBase58Check, DecodeBase58Check,
                               script_num_to_bytes, push_script, add_number_to_script,
                               opcodes, base_encode, base_decode, BitcoinException,
@@ -577,6 +577,27 @@ class Test_bitcoin(ElectrumTestCase):
         self.assertEqual(
             address_to_payload('35ZqQJcBQMZ1rsv8aSuJ2wkC7ohUCQMJbT'),
             (OnchainOutputType.P2SH, bytes.fromhex('2a84cf00d47f699ee7bbc1dea5ec1bdecb4ac154')))
+
+    def test_is_taproot_address(self):
+        # P2TR: witness v1 with a 32-byte program
+        self.assertTrue(is_taproot_address('bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0'))
+        self.assertTrue(is_taproot_address('tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c', net=constants.BitcoinTestnet))
+        # witness v1 with other program lengths is not taproot (BIP-0341)
+        self.assertFalse(is_taproot_address('bc1pfeessrawgf'))  # P2A, 2 bytes
+        self.assertFalse(is_taproot_address('tb1pfees9rn5nz', net=constants.BitcoinTestnet))  # P2A, 2 bytes
+        self.assertFalse(is_taproot_address('bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysntwgkaa'))  # 20 bytes
+        self.assertFalse(is_taproot_address('bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarcgmp6el'))  # 31 bytes
+        self.assertFalse(is_taproot_address('bc1pqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0jq6arqtf'))  # 33 bytes
+        self.assertFalse(is_taproot_address('bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y'))  # 40 bytes
+        # other witness versions
+        self.assertFalse(is_taproot_address('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'))
+        self.assertFalse(is_taproot_address('bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3'))
+        self.assertFalse(is_taproot_address('bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs'))
+        # not segwit, wrong network, or invalid
+        self.assertFalse(is_taproot_address('14gcRovpkCoGkCNBivQBvw7eso7eiNAbxG'))
+        self.assertFalse(is_taproot_address('bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0', net=constants.BitcoinTestnet))
+        self.assertFalse(is_taproot_address('bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd'))  # bech32 instead of bech32m
+        self.assertFalse(is_taproot_address('not an address'))
 
     def test_bech32_decode(self):
         # bech32 native segwit
