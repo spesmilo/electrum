@@ -37,7 +37,7 @@ from .util import bfh, NetworkJobOnDefaultServer
 from .lnutil import funding_output_script_from_keys, ShortChannelID
 from .verifier import verify_tx_is_in_block, MerkleVerificationFailure
 from .transaction import Transaction
-from .interface import GracefulDisconnect
+from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
 from .blockchain import CHUNK_SIZE
 from .crypto import sha256d
 from .lnmsg import decode_msg, encode_msg
@@ -129,7 +129,7 @@ class LNChannelVerifier(NetworkJobOnDefaultServer):
         tx_hash = result['tx_hash']
         merkle_branch = result['merkle']
         # we need to wait if header sync/reorg is still ongoing, hence lock:
-        async with self.network.bhi_lock:
+        async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
             header = self.network.blockchain().read_header(block_height)
         try:
             verify_tx_is_in_block(tx_hash, merkle_branch, short_channel_id.txpos, header, block_height)

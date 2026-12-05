@@ -31,7 +31,7 @@ from .crypto import sha256d
 from .bitcoin import hash_decode, hash_encode
 from .transaction import Transaction
 from .blockchain import hash_header, CHUNK_SIZE
-from .interface import GracefulDisconnect
+from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
 from . import constants
 
 if TYPE_CHECKING:
@@ -128,7 +128,7 @@ class SPV(NetworkJobOnDefaultServer):
         pos = merkle.get('pos')
         merkle_branch = merkle.get('merkle')
         # we need to wait if header sync/reorg is still ongoing, hence lock:
-        async with self.network.bhi_lock:
+        async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
             header = self.network.blockchain().read_header(tx_height)
         try:
             verify_tx_is_in_block(tx_hash, merkle_branch, pos, header, tx_height)
