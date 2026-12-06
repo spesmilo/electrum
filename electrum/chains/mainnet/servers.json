@@ -70,7 +70,7 @@
         "pruning": "-",
         "s": "50002",
         "t": "50001",
-        "version": "1.4.2"
+        "version": "1.6.0"
     },
     "37.205.9.165": {
         "pruning": "-",
@@ -386,7 +386,7 @@
         "pruning": "-",
         "s": "50002",
         "t": "50001",
-        "version": "1.4.2"
+        "version": "1.6.0"
     },
     "node1.btccuracao.com": {
         "pruning": "-",
