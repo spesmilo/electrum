@@ -290,16 +290,6 @@ class Yadio(ExchangeBase):
         return {ccy: to_decimal(json['rate'])}
 
 
-class BitcoinAverage(ExchangeBase):
-    # note: historical rates used to be freely available
-    # but this is no longer the case. see #5188
-
-    async def request_spot_rates(self, ccy):
-        json = await self.get_json('apiv2.bitcoinaverage.com', '/indices/global/ticker/short')
-        return dict([(r.replace("BTC", ""), to_decimal(json[r]['last']))
-                     for r in json if r != 'timestamp'])
-
-
 class Bitbank(ExchangeBase):
 
     async def request_spot_rates(self, ccy):
@@ -353,8 +343,8 @@ class BitPay(ExchangeBase):
 class Bitso(ExchangeBase):
 
     async def request_spot_rates(self, ccy):
-        json = await self.get_json('api.bitso.com', '/v2/ticker')
-        return {'MXN': to_decimal(json['last'])}
+        json = await self.get_json('api.bitso.com', '/v3/ticker?book=btc_mxn')
+        return {'MXN': to_decimal(json['payload']['last'])}
 
 
 class BitStamp(ExchangeBase):
@@ -410,13 +400,6 @@ class BlockchainInfo(ExchangeBase):
     async def request_spot_rates(self, ccy):
         json = await self.get_json('blockchain.info', '/ticker')
         return dict([(r, to_decimal(json[r]['15m'])) for r in json])
-
-
-class Bylls(ExchangeBase):
-
-    async def request_spot_rates(self, ccy):
-        json = await self.get_json('bylls.com', '/api/price?from_currency=BTC&to_currency=CAD')
-        return {'CAD': to_decimal(json['public_price']['to_price'])}
 
 
 class Coinbase(ExchangeBase):
