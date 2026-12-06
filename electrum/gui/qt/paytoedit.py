@@ -252,8 +252,12 @@ class PayToEdit(QWidget, Logger, GenericInputHandler, QtEventListener):
 
     def setText(self, text: str) -> None:
         if self._text != text:
+            # remove unneeded whitespaces
+            lines = text.split('\n')
+            lines = [' '.join(l.split()) for l in lines]
+            text = '\n'.join(lines)
             self.line_edit.setText(text)
-            self.text_edit.setText(text)
+            self.text_edit.setPlainText(text)
 
     def setFocus(self, reason=Qt.FocusReason.OtherFocusReason) -> None:
         if self.multiline:
@@ -270,6 +274,9 @@ class PayToEdit(QWidget, Logger, GenericInputHandler, QtEventListener):
         pi = PaymentIdentifier(self.send_tab.wallet, text)
         if not pi.is_valid():
             raise InvalidPaymentIdentifier('Invalid payment identifier')
+        if not self.multiline and not pi.is_multiline() and len(text) > self.line_edit.maxLength():
+            # line_edit would truncate it
+            raise InvalidPaymentIdentifier('Payment identifier too long')
         self.set_payment_identifier(text)
 
     def set_payment_identifier(self, text) -> None:
