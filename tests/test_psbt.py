@@ -2,9 +2,10 @@ from pprint import pprint
 import unittest
 
 from electrum import constants
-from electrum.bitcoin import var_int
+from electrum.bitcoin import var_int, construct_witness
 from electrum.transaction import (tx_from_any, PartialTransaction, BadHeaderMagic, UnexpectedEndOfStream,
-                                  SerializationError, PSBTInputConsistencyFailure)
+                                  SerializationError, PSBTInputConsistencyFailure, PartialTxInput, TxOutpoint)
+from electrum.script_interpreter import PrecomputedTransactionData, verify_input, CONSENSUS_FLAGS, MEMPOOL_FLAGS
 
 from . import ElectrumTestCase
 
@@ -293,15 +294,66 @@ class TestPSBTComplexChecks(ElectrumTestCase):
         self.assertEqual("70736274ff01003f0200000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0000000000ffffffff010000000000000000036a0100000000000a0f0102030405060708090f0102030405060708090a0b0c0d0e0f0a0f0102030405060708100f0102030405060708090a0b0c0d0e0f000a0f0102030405060708090f0102030405060708090a0b0c0d0e0f0a0f0102030405060708100f0102030405060708090a0b0c0d0e0f000a0f0102030405060708090f0102030405060708090a0b0c0d0e0f0a0f0102030405060708100f0102030405060708090a0b0c0d0e0f00",
                          tx1.serialize_as_bytes().hex())
 
+    # second valid test case from BIP-0371: P2TR key path input with PSBT_IN_TAP_KEY_SIG
+    bip371_signed = "70736274ff010052020000000127744ababf3027fe0d6cf23a96eee2efb188ef52301954585883e69b6624b2420000000000ffffffff0148e6052a01000000160014768e1eeb4cf420866033f80aceff0f9720744969000000000001012b00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a0757011340bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af342116fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa2321900772b2da75600008001000080000000800100000000000000011720fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232002202036b772a6db74d8753c98a827958de6c78ab3312109f37d3e0304484242ece73d818772b2da7540000800100008000000080000000000000000000"
+    bip371_sig = bytes.fromhex('bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af34')
+
     def test_psbt_combiner_bip371_tap_key_sig(self):
         # combining the first two valid test cases from BIP-0371, which differ only in PSBT_IN_TAP_KEY_SIG
         raw_unsigned = "70736274ff010052020000000127744ababf3027fe0d6cf23a96eee2efb188ef52301954585883e69b6624b2420000000000ffffffff0148e6052a01000000160014768e1eeb4cf420866033f80aceff0f9720744969000000000001012b00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a07572116fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa2321900772b2da75600008001000080000000800100000000000000011720fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232002202036b772a6db74d8753c98a827958de6c78ab3312109f37d3e0304484242ece73d818772b2da7540000800100008000000080000000000000000000"
-        raw_signed = "70736274ff010052020000000127744ababf3027fe0d6cf23a96eee2efb188ef52301954585883e69b6624b2420000000000ffffffff0148e6052a01000000160014768e1eeb4cf420866033f80aceff0f9720744969000000000001012b00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a0757011340bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af342116fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa2321900772b2da75600008001000080000000800100000000000000011720fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232002202036b772a6db74d8753c98a827958de6c78ab3312109f37d3e0304484242ece73d818772b2da7540000800100008000000080000000000000000000"
+        raw_signed = self.bip371_signed
+        unknown = tx_from_any(raw_signed).inputs()[0]._unknown
         for raw1, raw2 in ((raw_unsigned, raw_signed), (raw_signed, raw_unsigned)):
             tx1 = tx_from_any(raw1)
             tx2 = tx_from_any(raw2)
             tx1.combine_with_other_psbt(tx2)
-            self.assertEqual(raw_signed, tx1.serialize_as_bytes().hex())
+            self.assertTrue(tx1.is_complete())
+            psbt_txin = tx_from_any(tx1.serialize_as_bytes(force_psbt=True)).inputs()[0]
+            self.assertIsNone(psbt_txin.tap_key_sig)
+            self.assertEqual(construct_witness([self.bip371_sig]), psbt_txin.witness)
+            self.assertEqual(unknown, psbt_txin._unknown)
+            txid = tx1.txid()
+            signed_tx = tx_from_any(tx1.serialize())
+            self.assertEqual(txid, signed_tx.txid())
+            self.assertEqual([self.bip371_sig], signed_tx.inputs()[0].witness_elements())
+
+    def test_psbt_bip371_tap_key_sig_without_taproot_utxo(self):
+        # the witness utxo is removed or replaced by a non-taproot one:
+        # the input cannot be finalized from PSBT_IN_TAP_KEY_SIG, which is kept
+        witness_utxo = "01012b00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a0757"
+        self.assertEqual(1, self.bip371_signed.count(witness_utxo))
+        p2wpkh_utxo = "01011f00f2052a01000000160014768e1eeb4cf420866033f80aceff0f9720744969"
+        p2pkh_utxo = "01012200f2052a010000001976a914768e1eeb4cf420866033f80aceff0f972074496988ac"
+        p2a_utxo = "01010d00f2052a010000000451024e73"  # witness v1, 2-byte program
+        witv1_20_utxo = "01011f00f2052a01000000165114768e1eeb4cf420866033f80aceff0f9720744969"  # witness v1, 20-byte program
+        for utxo in ("", p2wpkh_utxo, p2pkh_utxo, p2a_utxo, witv1_20_utxo):
+            raw = self.bip371_signed.replace(witness_utxo, utxo)
+            tx = tx_from_any(raw)
+            self.assertEqual(self.bip371_sig, tx.inputs()[0].tap_key_sig)
+            self.assertFalse(tx.is_complete())
+            self.assertEqual(raw, tx.serialize_as_bytes().hex())
+
+    def test_psbt_bip371_tap_key_sig_does_not_replace_witness(self):
+        tx = tx_from_any(self.bip371_signed)
+        witness = construct_witness([bytes(64)])
+        tx.inputs()[0].witness = witness
+        signed_tx = tx_from_any(tx.serialize())
+        self.assertEqual(witness, signed_tx.inputs()[0].witness)
+
+    def test_psbt_bip371_tap_key_sig_with_other_incomplete_input(self):
+        # only the taproot input is finalized, the tx stays a PSBT
+        tx = tx_from_any(self.bip371_signed)
+        # a key path spend of an output with a script tree also carries PSBT_IN_TAP_MERKLE_ROOT
+        # (only the field removal is checked here, the signature does not commit to this value)
+        tx.inputs()[0].tap_merkle_root = bytes(32)
+        tx.add_inputs([PartialTxInput(prevout=TxOutpoint(txid=bytes(range(32)), out_idx=0))], BIP69_sort=False)
+        self.assertFalse(tx.is_complete())
+        psbt = tx_from_any(tx.serialize_as_bytes())
+        self.assertIsInstance(psbt, PartialTransaction)
+        self.assertEqual(construct_witness([self.bip371_sig]), psbt.inputs()[0].witness)
+        self.assertIsNone(psbt.inputs()[0].tap_key_sig)
+        self.assertIsNone(psbt.inputs()[0].tap_merkle_root)
+        self.assertIsNone(psbt.inputs()[1].witness)
 
 
 class TestValidPSBTBIP371(ElectrumTestCase):
@@ -324,11 +376,40 @@ class TestValidPSBTBIP371(ElectrumTestCase):
         raw_psbt = bytes.fromhex('70736274ff010052020000000127744ababf3027fe0d6cf23a96eee2efb188ef52301954585883e69b6624b2420000000000ffffffff0148e6052a01000000160014768e1eeb4cf420866033f80aceff0f9720744969000000000001012b00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a0757011340bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af342116fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa2321900772b2da75600008001000080000000800100000000000000011720fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232002202036b772a6db74d8753c98a827958de6c78ab3312109f37d3e0304484242ece73d818772b2da7540000800100008000000080000000000000000000')
         tx1 = tx_from_any(raw_psbt)
         tx2 = tx_from_any('cHNidP8BAFICAAAAASd0Srq/MCf+DWzyOpbu4u+xiO9SMBlUWFiD5ptmJLJCAAAAAAD/////AUjmBSoBAAAAFgAUdo4e60z0IIZgM/gKzv8PlyB0SWkAAAAAAAEBKwDyBSoBAAAAIlEgWiws9bUs8x+DrS6Npj/wMYPs2PYJx1EK6KSOA5EKB1cBE0C7U+yRe62dkGrxuocYHEi4as5aritTYFpyXKdGJWMUdvxvW67a9PLuD0d/NvWPOXDVuCc7fkl7l68uPxJcl680IRb+NJBkyY1uKoU/o8mxK9izBKGcGVxg76fuI5MEbT+iMhkAdystp1YAAIABAACAAAAAgAEAAAAAAAAAARcg/jSQZMmNbiqFP6PJsSvYswShnBlcYO+n7iOTBG0/ojIAIgIDa3cqbbdNh1PJioJ5WN5seKszEhCfN9PgMESEJC7Oc9gYdystp1QAAIABAACAAAAAgAAAAAAAAAAAAA==')
+        sig = bytes.fromhex('bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af34')
+        witness_utxo = bytes.fromhex('00f2052a010000002251205a2c2cf5b52cf31f83ad2e8da63ff03183ecd8f609c7510ae8a48e03910a0757')
+        # PSBT_IN_TAP_BIP32_DERIVATION and PSBT_IN_TAP_INTERNAL_KEY, not recognised yet
+        unknown = {
+            bytes.fromhex('16fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232'): bytes.fromhex('00772b2da75600008001000080000000800100000000000000'),
+            bytes.fromhex('17'): bytes.fromhex('fe349064c98d6e2a853fa3c9b12bd8b304a19c195c60efa7ee2393046d3fa232'),
+        }
+        # txid of the unsigned tx in the vector
+        txid = '9980589839773ea82b0622136d353a899db0133ae5524eba319eeaf7690dd39d'
         for tx in (tx1, tx2):
             self.assertEqual(1, len(tx.inputs()))
-            self.assertEqual(bytes.fromhex('bb53ec917bad9d906af1ba87181c48b86ace5aae2b53605a725ca74625631476fc6f5baedaf4f2ee0f477f36f58f3970d5b8273b7e497b97af2e3f125c97af34'), tx.inputs()[0].tap_key_sig)
-            self.assertIsNone(tx.inputs()[0].tap_merkle_root)
-            self.assertEqual(raw_psbt, tx.serialize_as_bytes())
+            txin = tx.inputs()[0]
+            self.assertEqual(sig, txin.tap_key_sig)
+            self.assertIsNone(txin.tap_merkle_root)
+            self.assertEqual(unknown, txin._unknown)
+            self.assertEqual(txid, tx.txid())
+            # key path spend: the finalizer puts the signature alone in the witness
+            self.assertTrue(tx.is_complete())
+            # the finalized PSBT keeps the utxo and the unknown fields, PSBT_IN_TAP_KEY_SIG is removed
+            psbt_txin = tx_from_any(tx.serialize_as_bytes(force_psbt=True)).inputs()[0]
+            self.assertIsNone(psbt_txin.tap_key_sig)
+            self.assertEqual(b"", psbt_txin.script_sig)
+            self.assertEqual(construct_witness([sig]), psbt_txin.witness)
+            self.assertEqual(witness_utxo, psbt_txin.witness_utxo.serialize_to_network())
+            self.assertEqual(unknown, psbt_txin._unknown)
+            # the network tx has the same txid, and spends the input validly
+            signed_tx = tx_from_any(tx.serialize())
+            self.assertNotIsInstance(signed_tx, PartialTransaction)
+            self.assertEqual(txid, signed_tx.txid())
+            self.assertEqual(b"", signed_tx.inputs()[0].script_sig)
+            self.assertEqual([sig], signed_tx.inputs()[0].witness_elements())
+            txdata = PrecomputedTransactionData(signed_tx, [psbt_txin.witness_utxo])
+            verify_input(txdata, 0, flags=CONSENSUS_FLAGS)
+            verify_input(txdata, 0, flags=MEMPOOL_FLAGS)
 
     def test_valid_psbt_bip371_003(self):
         # Case: PSBT with one P2TR key only output with internal key and its derivation path
