@@ -2227,7 +2227,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             tx = PartialTransaction.from_io(list(tx_inputs), list(outputs))
 
         assert len(tx.inputs()) > 0, "any bitcoin tx must have at least 1 input by consensus"
-        assert len(tx.outputs()) > 0, "any bitcoin tx must have at least 1 output by consensus"
+        if not tx.outputs():
+            raise NotEnoughFunds()  # the change would be dust
         if locktime is None:
             # Timelock tx to current height.
             locktime = get_locktime_for_new_transaction(self.network)

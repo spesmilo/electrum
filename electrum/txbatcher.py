@@ -614,17 +614,33 @@ class TxBatch(Logger):
         inputs += self._create_inputs_from_tx_change(self._parent_tx, base_tx) if self._parent_tx else []
         # create tx
         coins = self.wallet.get_spendable_coins(nonlocal_only=True)
-        tx = self.wallet.make_unsigned_transaction(
-            coins=coins,
-            fee_policy=self.fee_policy,
-            base_tx=base_tx,
-            inputs=inputs,
-            outputs=outputs,
-            locktime=locktime,
-            BIP69_sort=False,
-            merge_duplicate_outputs=False,
-            extra_fee=self._get_cpfp_extra_fee([txin.prevout for txin in inputs + (base_tx.inputs() if base_tx else [])]),
-        )
+        def make_tx(extra_fee: int) -> PartialTransaction:
+            return self.wallet.make_unsigned_transaction(
+                coins=coins,
+                fee_policy=self.fee_policy,
+                base_tx=base_tx,
+                inputs=inputs,
+                outputs=outputs,
+                locktime=locktime,
+                BIP69_sort=False,
+                merge_duplicate_outputs=False,
+                extra_fee=extra_fee,
+            )
+        low, high = 0, self._get_cpfp_extra_fee([txin.prevout for txin in inputs + (base_tx.inputs() if base_tx else [])])
+        try:
+            tx = make_tx(high)
+        except NotEnoughFunds:
+            if not high:
+                raise
+            # our coins cannot bring the ctx to its target fee: pay what they allow
+            tx = make_tx(low)
+            while high - low > 1:
+                mid = (low + high) // 2
+                try:
+                    tx = make_tx(mid)
+                    low = mid
+                except NotEnoughFunds:
+                    high = mid
         # this assert will fail if we merge duplicate outputs
         for o in outputs: assert o in tx.outputs()
         return tx
