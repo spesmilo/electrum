@@ -870,7 +870,9 @@ class NWCServer(Logger, EventListener):
                 # if the htlcs were only claimed onchain, there is no info and we keep the reservation.
                 if info := self.get_payment_info(invoice.rhash, direction=lnutil.Direction.SENT):
                     _, total_amount_msat, _, _ = info
-                    # can be less than payment_amount_msat if the recipient claimed only some parts
+                    # total_amount_msat could be < payment_amount_msat, if recipient only claimed some parts.
+                    # However, for sanity/defense-in-depth, do not let it go below payment_amount_msat:
+                    total_amount_msat = max(total_amount_msat, payment_amount_msat)
                     assert total_amount_msat <= budget_amount_msat
                     self._update_budget_item_amount(request_pub, old_budget_item=budget_item, new_msat=total_amount_msat)
             else:  # (all sent htlcs) failed
@@ -1020,6 +1022,9 @@ class NWCServer(Logger, EventListener):
             info = self.wallet.lnworker.get_payment_info(payment_hash, direction=direction)
             if info:
                 # assumes inflight htlcs will get settled and counts them into the payment values
+                # FIXME htlc.status already counts as "failed" before it is irrevocably committed,
+                #       even though at that point the channel counterparty could still force-close
+                #       and claim the funds onchain.
                 active_htlcs = [htlc for htlc in plist if htlc.status in ('settled', 'inflight')]
                 dir, amount, fee, ts = self.wallet.lnworker.get_payment_value(info, active_htlcs)
                 fee = abs(fee) if fee else None
