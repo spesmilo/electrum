@@ -1188,6 +1188,35 @@ class TestTxBatcher(ElectrumTestCase):
                 self.assertTrue(self.network._tx_queue.empty())
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
+    async def test_unconfirmed_change_of_contested_sweep_is_not_spendable(self, mock_save_db):
+        # tx1 sweeps s. o needs its change, and waits: tx1 has no child, and is replaced when fees rise.
+        # once the replacement is mined, tx2 pays o with its change
+        wallet = self._create_wallet()
+        wallet.txbatcher.SLEEP_INTERVAL = 100  # we drive the batches manually
+        await self._fund_wallet(wallet)
+        confirmed_balance = sum(c.value_sats() for c in wallet.get_spendable_coins())
+        s = add_contested_sweep(wallet)
+        wallet.txbatcher.add_sweep_input('default', s)
+        batch, = wallet.txbatcher.tx_batches.values()
+        await batch.run_iteration()
+        tx1 = await self.network.next_tx()
+        output = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, confirmed_balance + 10_000)
+        wallet.txbatcher.add_payment_output('default', output)
+        payment_batch = wallet.txbatcher.tx_batches['default']
+        await payment_batch.run_iteration()
+        self.assertTrue(self.network._tx_queue.empty())
+        wallet.config.FEE_POLICY = 'feerate:20000'
+        await batch.run_iteration()
+        tx1_bumped = await self.network.next_tx()
+        self.assertEqual([s.txin.prevout], [txin.prevout for txin in tx1_bumped.inputs()])
+        self.assertGreater(tx1_bumped.get_fee(), tx1.get_fee())
+        mine_tx(wallet, tx1_bumped)
+        await payment_batch.run_iteration()
+        tx2 = await self.network.next_tx()
+        self.assertIn(output, tx2.outputs())
+        self.assertIn(tx1_bumped.txid(), [txin.prevout.txid.hex() for txin in tx2.inputs()])
+
+    @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_payment_batch_does_not_end_before_its_payments_are_added_again(self, mock_save_db):
         # tx1 = [c, u] pays o1, and u vanishes with tx1. payments are not persisted: after a restart, the batch has
         # none until o1 is added again, and must not end meanwhile, so that the tx paying o1 again conflicts with tx1

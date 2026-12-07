@@ -179,6 +179,11 @@ class TxBatcher(Logger):
         # used to prevent GUI from interfering
         return bool(self.find_batch_of_txid(txid))
 
+    def is_sweeps_only_tx(self, txid: str) -> bool:
+        """Whether txid is a tx of a batch for an anchor or contested inputs."""
+        tx = self.wallet.adb.get_transaction(txid)
+        return any(b._sweeps_only and b.is_mine(txid) and not b._is_cpfp_of_mined_ctxs(tx) for b in list(self.tx_batches.values()))
+
     async def run_batch(self, key: str, batch: 'TxBatch') -> None:
         await batch.run()
         self.delete_batch(key)
@@ -444,15 +449,20 @@ class TxBatch(Logger):
             result.append((prevout, sweep_info))
         return dict(result)
 
+    def _is_cpfp_of_mined_ctxs(self, tx: Transaction) -> bool:
+        """Whether tx only sweeps anchors of ctxs that are mined."""
+        sweeps = [s for txin in tx.inputs() if (s := self.batch_inputs.get(txin.prevout))]
+        return bool(sweeps) and not self.batch_payments and all(
+            s.is_anchor() and self.wallet.adb.get_tx_height(s.txin.prevout.txid.hex()).conf > 0 for s in sweeps)
+
     def _should_bump_fee(self, base_tx: Optional[PartialTransaction]) -> bool:
         if base_tx is None:
             return False
         if not self.is_mine(base_tx.txid()):
             return False
+        if self._is_cpfp_of_mined_ctxs(base_tx):
+            return False
         sweeps = [s for txin in base_tx.inputs() if (s := self.batch_inputs.get(txin.prevout))]
-        if sweeps and not self.batch_payments and all(
-                s.is_anchor() and self.wallet.adb.get_tx_height(s.txin.prevout.txid.hex()).conf > 0 for s in sweeps):
-            return False  # a CPFP of ctxs that are mined
         if sweeps and not self.batch_payments and all(self.is_dust(s) for s in sweeps):
             return False  # the sweeps are worth less than the fee bump
         base_tx_fee = base_tx.get_fee()
@@ -507,6 +517,10 @@ class TxBatch(Logger):
         elif conf < NUM_CONF and not tx.has_change():
             # our next tx would not conflict with the tx it replaced
             self.logger.info(f'base tx was replaced by {txid}, which has no change. waiting until it is mined', only_once=True)
+            return tx
+        elif conf == 0 and not self._sweeps_only and self.wallet.txbatcher.is_sweeps_only_tx(txid):
+            # our next tx would be its child, and prevent its batch from replacing it
+            self.logger.info(f'base tx was replaced by {txid}, of an anchor or contested batch. waiting until it is mined', only_once=True)
             return tx
         else:
             # it is mined, or another spender took _prevout, e.g. the GUI or another batch, and replacing its tx would pay its outputs.

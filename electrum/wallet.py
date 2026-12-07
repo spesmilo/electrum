@@ -1202,6 +1202,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             nonlocal_only=nonlocal_only,
         )
         utxos = [utxo for utxo in utxos if not self.is_frozen_coin(utxo) and utxo.prevout not in reserved_coins]
+        # a child would prevent the batch of an anchor or contested inputs from replacing its tx
+        utxos = [utxo for utxo in utxos if utxo.block_height > 0 or not self.txbatcher.is_sweeps_only_tx(utxo.prevout.txid.hex())]
         return utxos
 
     def get_prevout_utxo(self, prevout: TxOutpoint) -> Optional[PartialTxInput]:
