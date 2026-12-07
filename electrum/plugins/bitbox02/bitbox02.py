@@ -631,7 +631,7 @@ class BitBox02_KeyStore(Hardware_KeyStore):
 
 class BitBox02Plugin(HW_PluginBase):
     keystore_class = BitBox02_KeyStore
-    minimum_library = (7, 0, 0)
+    minimum_library = (8, 0, 0)
     DEVICE_IDS = [(0x03EB, 0x2403)]
 
     SUPPORTED_XTYPES = ("p2wpkh-p2sh", "p2wpkh", "p2wsh", "p2wsh-p2sh")
@@ -646,8 +646,7 @@ class BitBox02Plugin(HW_PluginBase):
 
     def get_library_version(self):
         try:
-            from bitbox02 import bitbox02
-            version = bitbox02.__version__
+            from bitbox02.bitbox02 import __version__ as version
         except Exception:
             version = "unknown"
         if requirements_ok:
