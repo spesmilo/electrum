@@ -559,6 +559,9 @@ class SwapManager(Logger):
                     lnw.delete_payment_info(key, direction=SENT)
 
     def _get_public_preimage(self, swap: SwapData) -> Optional[bytes]:
+        # note: we save the preimage and first try to read it, because spending_tx might be evicted
+        if self.lnworker.is_preimage_public(swap.payment_hash):
+            return self.lnworker.get_preimage(swap.payment_hash)
         if swap.spending_txid is None:
             return None
         # note: the used Electrum server could omit the claim tx maliciously, causing us to miss the preimage.
@@ -568,7 +571,11 @@ class SwapManager(Logger):
         spending_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
         if spending_tx is None:
             return None
-        return self.extract_preimage(swap, spending_tx)
+        preimage = self.extract_preimage(swap, spending_tx)
+        if preimage:
+            self.logger.info(f'found preimage: {preimage.hex()}')
+            self.lnworker.save_preimage(swap.payment_hash, preimage, mark_as_public=True)
+        return preimage
 
     @classmethod
     def extract_preimage(cls, swap: SwapData, claim_tx: Transaction) -> Optional[bytes]:
@@ -650,8 +657,6 @@ class SwapManager(Logger):
             if swap.preimage is None and spent_height is not None:
                 if public_preimage:  # add it to lnwatcher
                     swap.preimage = public_preimage
-                    self.logger.info(f'found preimage: {public_preimage.hex()}')
-                    self.lnworker.save_preimage(swap.payment_hash, public_preimage, mark_as_public=True)
                 else:
                     # This is our refund tx.
                     if spender_is_final:
