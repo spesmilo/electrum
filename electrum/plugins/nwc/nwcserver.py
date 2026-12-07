@@ -539,6 +539,7 @@ class NWCServer(Logger, EventListener):
                 message=invoice.message,
                 fallback_address=None
             )
+        # FIXME can direction be None at this point? if so, maybe send back a "NOT_FOUND" error?
 
         response = {
             "result_type": "lookup_invoice",
@@ -556,12 +557,13 @@ class NWCServer(Logger, EventListener):
         if nip47_status := self.invoice_status_to_nip47_state(status):
             response['result']['state'] = nip47_status
 
-        info = self.get_payment_info(invoice.rhash, direction=direction)
-        if info:
-            _, _, fee_msat, settled_at = info
-            if fee_msat:
-                response['result']['fees_paid'] = fee_msat
-            response['result']['settled_at'] = settled_at
+        if direction:
+            info = self.get_payment_info(invoice.rhash, direction=direction)
+            if info:
+                _, _, fee_msat, settled_at = info
+                if fee_msat:
+                    response['result']['fees_paid'] = fee_msat
+                response['result']['settled_at'] = settled_at
 
         if direction:
             response['result']['type'] = "outgoing" if direction == lnutil.Direction.SENT else "incoming"
@@ -1009,7 +1011,7 @@ class NWCServer(Logger, EventListener):
         self,
         payment_hash: str,
         *,
-        direction: lnutil.Direction | None,
+        direction: lnutil.Direction,
     ) -> Optional[Tuple[PaymentDirection, int, Optional[int], int]]:
         payment_hash: bytes = bytes.fromhex(payment_hash)
         payments = self.wallet.lnworker.get_payments(status=None, direction=direction)
