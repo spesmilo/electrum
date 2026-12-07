@@ -415,6 +415,30 @@ class TestCreateRestoreWallet(WalletTestCase):
         self.assertEqual(1, len(wallet.get_receiving_addresses()))
 
 
+class TestWalletLabels(WalletTestCase):
+
+    async def test_import_labels(self):
+        wallet = restore_wallet_from_text__for_unittest(
+            'bc1q2ccr34wzep58d4239tl3x3734ttle92a8srmuw', path=None, config=self.config)['wallet']
+        labels_path = os.path.join(self.electrum_path, 'labels.json')
+
+        def import_labels(data):
+            with open(labels_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            wallet.import_labels(labels_path)
+
+        wallet.set_label('a', 'old')
+        wallet.set_label('b', 'old')
+        # invalid files are rejected without touching existing labels
+        for data in ({'a': 'new', 'b': 123}, ['a']):
+            with self.assertRaises(util.FileImportFailed):
+                import_labels(data)
+            self.assertEqual({'a': 'old', 'b': 'old'}, wallet.get_all_labels())
+        # strings set labels, None deletes them
+        import_labels({'a': 'new', 'b': None})
+        self.assertEqual({'a': 'new'}, wallet.get_all_labels())
+
+
 class TestWalletPassword(WalletTestCase):
 
     async def test_update_password_of_imported_wallet(self):
