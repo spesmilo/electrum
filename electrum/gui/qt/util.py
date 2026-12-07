@@ -1198,13 +1198,9 @@ class ColorScheme:
     ORANGE = ColorSchemeItem("#ff9b45", "#ff9b45")
 
     @staticmethod
-    def has_dark_background(widget):
-        brightness = sum(widget.palette().color(QPalette.ColorRole.Window).getRgb()[0:3])
-        return brightness < (255*3/2)
-
-    @staticmethod
-    def update_from_widget(widget, force_dark=False):
-        ColorScheme.dark_scheme = bool(force_dark or ColorScheme.has_dark_background(widget))
+    def update_from_palette(palette: QPalette, *, force_dark=False):
+        brightness = sum(palette.color(QPalette.ColorRole.Window).getRgb()[:3])
+        ColorScheme.dark_scheme = force_dark or brightness < 255 * 3 / 2
 
 
 class AcceptFileDragDrop:

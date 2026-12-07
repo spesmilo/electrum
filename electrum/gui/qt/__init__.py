@@ -214,6 +214,15 @@ class ElectrumGui(BaseElectrumGui, Logger):
         # maybe set dark theme
         self._default_qtstylesheet = self.app.styleSheet()
         self.reload_app_stylesheet()
+        if (
+            platform.is_mac()
+            and QtCore.QOperatingSystemVersion.current().majorVersion() >= 26
+            and self.config.GUI_QT_COLOR_THEME == 'default'
+        ):
+            color_scheme_changed = getattr(self.app.styleHints(), 'colorSchemeChanged', None)
+            if color_scheme_changed is not None:
+                color_scheme_changed.connect(
+                    self._update_system_colors, Qt.ConnectionType.QueuedConnection)
 
     def _init_tray(self):
         self.tray = QSystemTrayIcon(self.tray_icon(), None)
@@ -247,7 +256,19 @@ class ElectrumGui(BaseElectrumGui, Logger):
         # Even if we ourselves don't set the dark theme,
         # the OS/window manager/etc might set *a dark theme*.
         # Hence, try to choose colors accordingly:
-        ColorScheme.update_from_widget(QWidget(), force_dark=use_dark_theme)
+        ColorScheme.update_from_palette(self.app.palette(), force_dark=use_dark_theme)
+
+    def _update_system_colors(self, _scheme):
+        # Qt updates the application palette after emitting colorSchemeChanged.
+        was_dark = ColorScheme.dark_scheme
+        palette = self.app.palette()
+        ColorScheme.update_from_palette(palette)
+        if ColorScheme.dark_scheme != was_dark:
+            # The stylesheet can retain resolved palette colors on existing widgets.
+            self.app.setStyleSheet(self.app.styleSheet())
+            for window in self.windows:
+                window.statusBar().setPalette(palette)
+            self.app.refresh_tabs_signal.emit()
 
     def build_tray_menu(self):
         if not self.tray:
