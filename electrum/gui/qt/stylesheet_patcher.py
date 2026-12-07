@@ -7,6 +7,12 @@ from PyQt6 import QtWidgets
 from electrum import platform
 
 
+WALLET_STATUS_BAR = '''
+QStatusBar#walletStatusBar::item {
+    border: 0;
+}
+'''
+
 CUSTOM_PATCH_FOR_DARK_THEME = '''
 /* PayToEdit text was being clipped */
 QAbstractScrollArea {
@@ -55,14 +61,12 @@ StatusBarButton:hover {
 }
 '''
 
-
 def patch_qt_stylesheet(use_dark_theme: bool) -> None:
-    custom_patch = ""
+    custom_patch = WALLET_STATUS_BAR
     if use_dark_theme:
-        custom_patch = CUSTOM_PATCH_FOR_DARK_THEME
-    else:  # default theme (typically light)
-        if platform.is_mac():
-            custom_patch = CUSTOM_PATCH_FOR_DEFAULT_THEME_MACOS
+        custom_patch += CUSTOM_PATCH_FOR_DARK_THEME
+    if platform.is_mac() and not use_dark_theme:
+        custom_patch += CUSTOM_PATCH_FOR_DEFAULT_THEME_MACOS
 
     app = QtWidgets.QApplication.instance()
     style_sheet = app.styleSheet() + custom_patch
