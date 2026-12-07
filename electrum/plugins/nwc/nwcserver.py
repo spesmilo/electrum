@@ -41,7 +41,7 @@ from electrum.util import log_exceptions, ca_path, OldTaskGroup, get_asyncio_loo
     LightningHistoryItem, event_listener, EventListener, make_aiohttp_proxy_connector, \
     get_running_loop
 from electrum.invoices import Invoice, Request, PR_UNKNOWN, PR_PAID, BaseInvoice, PR_INFLIGHT, PR_FAILED, PR_EXPIRED, PR_UNPAID
-from electrum import constants
+from electrum import constants, lnutil
 from electrum.lnutil import RECEIVED, PaymentFeeBudget
 
 if TYPE_CHECKING:
@@ -526,13 +526,13 @@ class NWCServer(Logger, EventListener):
             response = self.get_error_response("NOT_FOUND", "Invoice not found")
             return await self.send_encrypted_response(request_event.pubkey, json.dumps(response), request_event.id)
 
-        direction = None
+        direction = None  # type: lnutil.Direction | None
         b11 = None
         if self.wallet.get_invoice(invoice.rhash):
-            direction = "outgoing"
+            direction = lnutil.Direction.SENT
             b11 = invoice.lightning_invoice
         elif self.wallet.get_request(invoice.rhash):
-            direction = "incoming"
+            direction = lnutil.Direction.RECEIVED
             info = self.wallet.lnworker.get_payment_info(bytes.fromhex(invoice.rhash), direction=RECEIVED)
             _, b11 = self.wallet.lnworker.get_bolt11_invoice(
                 payment_info=info,
@@ -556,7 +556,7 @@ class NWCServer(Logger, EventListener):
         if nip47_status := self.invoice_status_to_nip47_state(status):
             response['result']['state'] = nip47_status
 
-        info = self.get_payment_info(invoice.rhash)
+        info = self.get_payment_info(invoice.rhash, direction=direction)
         if info:
             _, _, fee_msat, settled_at = info
             if fee_msat:
@@ -564,7 +564,7 @@ class NWCServer(Logger, EventListener):
             response['result']['settled_at'] = settled_at
 
         if direction:
-            response['result']['type'] = direction
+            response['result']['type'] = "outgoing" if direction == lnutil.Direction.SENT else "incoming"
         if status == PR_PAID:
             response['result']['preimage'] = self.wallet.lnworker.get_preimage_hex(invoice.rhash) or "not found"
         self.logger.debug(f"lookup_invoice response: {response}")
@@ -751,7 +751,7 @@ class NWCServer(Logger, EventListener):
             fallback_address=None
         )
 
-        payment_info = self.get_payment_info(request.rhash)
+        payment_info = self.get_payment_info(request.rhash, direction=lnutil.Direction.RECEIVED)
         if payment_info:
             _, _, _, settled_at = payment_info
         else:
@@ -786,7 +786,7 @@ class NWCServer(Logger, EventListener):
         if not invoice or not invoice.is_lightning():
             return
 
-        payment_info = self.get_payment_info(key)
+        payment_info = self.get_payment_info(key, direction=lnutil.Direction.SENT)
         if not payment_info:
             return
         _, _, fee_msat, settled_at = payment_info
@@ -866,7 +866,7 @@ class NWCServer(Logger, EventListener):
             elif success:
                 # replace the spend in the budget, this time using the actual (lower) fees that have been paid.
                 # if the htlcs were only claimed onchain, there is no info and we keep the reservation.
-                if info := self.get_payment_info(invoice.rhash):
+                if info := self.get_payment_info(invoice.rhash, direction=lnutil.Direction.SENT):
                     _, total_amount_msat, _, _ = info
                     # can be less than payment_amount_msat if the recipient claimed only some parts
                     assert total_amount_msat <= budget_amount_msat
@@ -1005,13 +1005,16 @@ class NWCServer(Logger, EventListener):
         encrypted_content: str = our_secret_key.encrypt_message(msg, pubkey)
         return encrypted_content
 
-    def get_payment_info(self, payment_hash: str) \
-        -> Optional[Tuple[PaymentDirection, int, Optional[int], int]]:
+    def get_payment_info(
+        self,
+        payment_hash: str,
+        *,
+        direction: lnutil.Direction | None,
+    ) -> Optional[Tuple[PaymentDirection, int, Optional[int], int]]:
         payment_hash: bytes = bytes.fromhex(payment_hash)
-        payments = self.wallet.lnworker.get_payments(status=None)
+        payments = self.wallet.lnworker.get_payments(status=None, direction=direction)
         plist = payments.get(payment_hash)
         if plist and any(htlc.status == 'settled' for htlc in plist):
-            direction = plist[0].direction
             info = self.wallet.lnworker.get_payment_info(payment_hash, direction=direction)
             if info:
                 # assumes inflight htlcs will get settled and counts them into the payment values
