@@ -400,6 +400,20 @@ class TrezorClientBase(HardwareClientBase, Logger):
 
     @runs_in_hwd_thread
     @with_paired_device
+    def set_passphrase_always_on_device(self, enabled: bool):
+        """Whether the passphrase is always entered on the device, never on the host. The device must take the
+        passphrase itself (Capability.PassphraseEntry), and have passphrases enabled."""
+        if enabled:
+            msg = _("Confirm on your {} device to always enter passphrases on it")
+        else:
+            msg = _("Confirm on your {} device to also allow entering passphrases in Electrum")
+        # in a seedless session: changing where the passphrase is entered must not ask for one
+        with self.run_flow(msg), self.client_impl().get_session(None) as seedless_session:
+            trezorlib.device.apply_settings(seedless_session, passphrase_always_on_device=enabled)
+        self._update_feature_flags(self.client_impl().features)  # apply_settings refreshed them
+
+    @runs_in_hwd_thread
+    @with_paired_device
     def change_label(self, label):
         with self.run_flow(_("Confirm the new label on your {} device")):
             trezorlib.device.apply_settings(self.session, label=label)
