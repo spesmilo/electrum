@@ -41,7 +41,7 @@ from electrum.util import log_exceptions, ca_path, OldTaskGroup, get_asyncio_loo
     LightningHistoryItem, event_listener, EventListener, make_aiohttp_proxy_connector, \
     get_running_loop
 from electrum.invoices import Invoice, Request, PR_UNKNOWN, PR_PAID, BaseInvoice, PR_INFLIGHT, PR_FAILED, PR_EXPIRED, PR_UNPAID
-from electrum import constants
+from electrum import constants, lnutil
 from electrum.lnutil import RECEIVED, PaymentFeeBudget
 
 if TYPE_CHECKING:
@@ -526,19 +526,20 @@ class NWCServer(Logger, EventListener):
             response = self.get_error_response("NOT_FOUND", "Invoice not found")
             return await self.send_encrypted_response(request_event.pubkey, json.dumps(response), request_event.id)
 
-        direction = None
+        direction = None  # type: lnutil.Direction | None
         b11 = None
         if self.wallet.get_invoice(invoice.rhash):
-            direction = "outgoing"
+            direction = lnutil.Direction.SENT
             b11 = invoice.lightning_invoice
         elif self.wallet.get_request(invoice.rhash):
-            direction = "incoming"
+            direction = lnutil.Direction.RECEIVED
             info = self.wallet.lnworker.get_payment_info(bytes.fromhex(invoice.rhash), direction=RECEIVED)
             _, b11 = self.wallet.lnworker.get_bolt11_invoice(
                 payment_info=info,
                 message=invoice.message,
                 fallback_address=None
             )
+        # FIXME can direction be None at this point? if so, maybe send back a "NOT_FOUND" error?
 
         response = {
             "result_type": "lookup_invoice",
@@ -556,15 +557,16 @@ class NWCServer(Logger, EventListener):
         if nip47_status := self.invoice_status_to_nip47_state(status):
             response['result']['state'] = nip47_status
 
-        info = self.get_payment_info(invoice.rhash)
-        if info:
-            _, _, fee_msat, settled_at = info
-            if fee_msat:
-                response['result']['fees_paid'] = fee_msat
-            response['result']['settled_at'] = settled_at
+        if direction:
+            info = self.get_payment_info(invoice.rhash, direction=direction)
+            if info:
+                _, _, fee_msat, settled_at = info
+                if fee_msat:
+                    response['result']['fees_paid'] = fee_msat
+                response['result']['settled_at'] = settled_at
 
         if direction:
-            response['result']['type'] = direction
+            response['result']['type'] = "outgoing" if direction == lnutil.Direction.SENT else "incoming"
         if status == PR_PAID:
             response['result']['preimage'] = self.wallet.lnworker.get_preimage_hex(invoice.rhash) or "not found"
         self.logger.debug(f"lookup_invoice response: {response}")
@@ -751,7 +753,7 @@ class NWCServer(Logger, EventListener):
             fallback_address=None
         )
 
-        payment_info = self.get_payment_info(request.rhash)
+        payment_info = self.get_payment_info(request.rhash, direction=lnutil.Direction.RECEIVED)
         if payment_info:
             _, _, _, settled_at = payment_info
         else:
@@ -786,7 +788,7 @@ class NWCServer(Logger, EventListener):
         if not invoice or not invoice.is_lightning():
             return
 
-        payment_info = self.get_payment_info(key)
+        payment_info = self.get_payment_info(key, direction=lnutil.Direction.SENT)
         if not payment_info:
             return
         _, _, fee_msat, settled_at = payment_info
@@ -833,33 +835,47 @@ class NWCServer(Logger, EventListener):
             invoice_amount_msat=payment_amount_msat,
         )
         budget_amount_msat = payment_amount_msat + fee_budget.fee_msat
+
+        lnworker = self.wallet.lnworker
+        payment_hash = bytes.fromhex(invoice.rhash)
+        # refuse reserving budget again if there is an outstanding or existing payment
+        if lnworker.get_invoice_status(invoice) in (PR_PAID, PR_INFLIGHT) or lnworker.has_unresolved_sent_htlcs(payment_hash):
+            return self.get_error_response("PAYMENT_FAILED", "Invoice already paid or payment in progress")
         try:
             budget_item = self.add_to_budget(request_pub, msat_requested=budget_amount_msat)
         except ValueError as e:
             return self.get_error_response("QUOTA_EXCEEDED", str(e))
 
         self.wallet.save_invoice(invoice)
-        success = None
         try:
-            success, log = await self.wallet.lnworker.pay_invoice(
+            _, log = await lnworker.pay_invoice(
                 invoice=invoice,
                 amount_msat=amount_msat,
                 budget=fee_budget,
             )
+            # wait until all htlcs are resolved before determining success
+            while lnworker.has_unresolved_sent_htlcs(payment_hash):
+                await asyncio.sleep(1)
         except Exception as e:
             self.logger.exception(f"failed to pay nwc invoice")
             return self.get_error_response("PAYMENT_FAILED", str(e))
         finally:
             # note: if the user shuts down or the application crashes before the payment ends, it will not
             # get deducted from the budget, even if the htlcs later get failed on wallet restart.
-            if success:
-                # replace the spend in the budget, this time using the actual (lower) fees that have been paid
-                info = self.get_payment_info(invoice.rhash)
-                assert info, "info should exist after successful payment"
-                _, total_amount_msat, _, _ = info
-                assert payment_amount_msat <= total_amount_msat <= budget_amount_msat
-                self._update_budget_item_amount(request_pub, old_budget_item=budget_item, new_msat=total_amount_msat)
-            else:
+            success = lnworker.get_invoice_status(invoice) == PR_PAID
+            if lnworker.has_unresolved_sent_htlcs(payment_hash):  # cancelled or exception
+                pass  # keeping the budget allocated for safety
+            elif success:
+                # replace the spend in the budget, this time using the actual (lower) fees that have been paid.
+                # if the htlcs were only claimed onchain, there is no info and we keep the reservation.
+                if info := self.get_payment_info(invoice.rhash, direction=lnutil.Direction.SENT):
+                    _, total_amount_msat, _, _ = info
+                    # total_amount_msat could be < payment_amount_msat, if recipient only claimed some parts.
+                    # However, for sanity/defense-in-depth, do not let it go below payment_amount_msat:
+                    total_amount_msat = max(total_amount_msat, payment_amount_msat)
+                    assert total_amount_msat <= budget_amount_msat
+                    self._update_budget_item_amount(request_pub, old_budget_item=budget_item, new_msat=total_amount_msat)
+            else:  # (all sent htlcs) failed
                 self.remove_from_budget(request_pub, budget_item)
 
         preimage: bytes = self.wallet.lnworker.get_preimage(bytes.fromhex(invoice.rhash))
@@ -993,16 +1009,22 @@ class NWCServer(Logger, EventListener):
         encrypted_content: str = our_secret_key.encrypt_message(msg, pubkey)
         return encrypted_content
 
-    def get_payment_info(self, payment_hash: str) \
-        -> Optional[Tuple[PaymentDirection, int, Optional[int], int]]:
+    def get_payment_info(
+        self,
+        payment_hash: str,
+        *,
+        direction: lnutil.Direction,
+    ) -> Optional[Tuple[PaymentDirection, int, Optional[int], int]]:
         payment_hash: bytes = bytes.fromhex(payment_hash)
-        payments = self.wallet.lnworker.get_payments(status=None)
+        payments = self.wallet.lnworker.get_payments(status=None, direction=direction)
         plist = payments.get(payment_hash)
         if plist and any(htlc.status == 'settled' for htlc in plist):
-            direction = plist[0].direction
             info = self.wallet.lnworker.get_payment_info(payment_hash, direction=direction)
             if info:
                 # assumes inflight htlcs will get settled and counts them into the payment values
+                # FIXME htlc.status already counts as "failed" before it is irrevocably committed,
+                #       even though at that point the channel counterparty could still force-close
+                #       and claim the funds onchain.
                 active_htlcs = [htlc for htlc in plist if htlc.status in ('settled', 'inflight')]
                 dir, amount, fee, ts = self.wallet.lnworker.get_payment_value(info, active_htlcs)
                 fee = abs(fee) if fee else None
