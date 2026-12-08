@@ -189,6 +189,40 @@ class HostMatcher:
         return None
 
 
+SERVER_BLACKLIST_UPDATE_INTERVAL = 24 * 3600
+SERVER_BLACKLIST_MAX_BYTES = 256 * 1024
+SERVER_BLACKLIST_MAX_ENTRIES = 10_000
+
+
+def parse_server_blacklist(data: bytes | str) -> Sequence[str]:
+    """Parses a downloaded server blacklist and checks that it looks sane.
+    Returns the normalized entries. Raises ValueError otherwise.
+    """
+    if len(data) > SERVER_BLACKLIST_MAX_BYTES:
+        raise ValueError('server blacklist too large')
+    try:
+        entries = json.loads(data)
+    except ValueError as e:  # note: includes UnicodeDecodeError
+        raise ValueError('server blacklist is not valid JSON') from e
+    if not isinstance(entries, list):
+        raise ValueError('server blacklist is not a list')
+    if len(entries) > SERVER_BLACKLIST_MAX_ENTRIES:
+        raise ValueError('server blacklist has too many entries')
+    out = set()
+    for entry in entries:
+        normalized_entry = normalize_blacklist_entry(entry)
+        if normalized_entry is None:
+            raise ValueError(f'invalid server blacklist entry: {entry!r}')
+        out.add(normalized_entry)
+    # a list that blocks most of our hardcoded servers is more likely broken than right
+    matcher = HostMatcher(out)
+    hardcoded_hosts = constants.net.DEFAULT_SERVERS.keys()
+    num_blocked = sum(1 for host in hardcoded_hosts if matcher.match(host) is not None)
+    if num_blocked > len(hardcoded_hosts) // 2:
+        raise ValueError(f'server blacklist blocks {num_blocked} of {len(hardcoded_hosts)} hardcoded servers')
+    return sorted(out)
+
+
 def filter_excluded(servers, excluded_hosts: Iterable[str]):
     matcher = HostMatcher(excluded_hosts)
     return {k: v for k, v in servers.items() if matcher.match(k) is None}
@@ -425,7 +459,10 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
         self.proxy = ProxySettings()
         self.is_proxy_tor = None  # type: Optional[bool]  # tri-state. None means unknown.
-        self._server_blacklist = self._read_bundled_server_blacklist()
+        self._bundled_server_blacklist = self._read_bundled_server_blacklist()
+        self._server_blacklist = self._bundled_server_blacklist
+        self._server_blacklist_updated_at = None  # type: Optional[int]
+        self._read_downloaded_server_blacklist()
         self._hosts_excluded_by_ip_addr = set()  # type: Set[str]  # for this session only
         self._init_parameters_from_config()
 
@@ -938,9 +975,92 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             out.add(normalized_entry)
         return sorted(out)
 
+    def _get_downloaded_server_blacklist_path(self) -> Optional[str]:
+        if not self.config.path:
+            return None
+        return os.path.join(self.config.path, "server_blacklist")
+
+    def _read_downloaded_server_blacklist(self) -> None:
+        path = self._get_downloaded_server_blacklist_path()
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding='utf-8') as f:
+                data = json.loads(f.read())
+            timestamp = int(data['timestamp'])
+            entries = parse_server_blacklist(json.dumps(data['entries']))
+        except Exception as e:
+            self.logger.warning(f'ignoring downloaded server blacklist: {e!r}')
+            return
+        self._set_downloaded_server_blacklist(entries, timestamp=timestamp)
+
+    def _save_downloaded_server_blacklist(self, entries: Sequence[str], *, timestamp: int) -> None:
+        path = self._get_downloaded_server_blacklist_path()
+        if not path:
+            return
+        s = json.dumps({'timestamp': timestamp, 'entries': list(entries)}, indent=4)
+        try:
+            with open(path + ".tmp", "w", encoding='utf-8') as f:
+                f.write(s)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            self.logger.warning(f'could not save the server blacklist: {e!r}')
+
+    def _set_downloaded_server_blacklist(self, entries: Sequence[str], *, timestamp: int) -> None:
+        # The downloaded list can only add entries to the one we were released with.
+        # A tampered or broken download therefore cannot unblock a known bad server.
+        self._server_blacklist = sorted(set(self._bundled_server_blacklist) | set(entries))
+        self._server_blacklist_updated_at = timestamp
+
+    def get_server_blacklist_updated_at(self) -> Optional[int]:
+        """When the server blacklist was last downloaded, or None if we use the copy that ships with Electrum."""
+        return self._server_blacklist_updated_at
+
+    def _is_server_blacklist_update_due(self) -> bool:
+        if not self.config.NETWORK_UPDATE_SERVER_BLACKLIST or not constants.net.SERVER_BLACKLIST_URL:
+            return False
+        updated_at = self._server_blacklist_updated_at
+        return updated_at is None or not (0 <= time.time() - updated_at < SERVER_BLACKLIST_UPDATE_INTERVAL)
+
+    async def update_server_blacklist(self) -> bool:
+        """Downloads the latest server blacklist (through the proxy, if set).
+        On any error, we keep the list we have. Returns whether the update worked.
+        """
+        url = constants.net.SERVER_BLACKLIST_URL
+        if not url:
+            return False
+
+        async def read_limited(resp: ClientResponse) -> bytes:
+            resp.raise_for_status()
+            return await resp.content.read(SERVER_BLACKLIST_MAX_BYTES + 1)
+        try:
+            data = await self.async_send_http_on_proxy('get', url, on_finish=read_limited, timeout=60)
+            entries = parse_server_blacklist(data)
+        except Exception as e:
+            self.logger.info(f'could not update the server blacklist: {error_text_str_to_safe_str(repr(e))}')
+            return False
+        timestamp = int(time.time())
+        self._save_downloaded_server_blacklist(entries, timestamp=timestamp)
+        num_old = len(self._server_blacklist)
+        self._set_downloaded_server_blacklist(entries, timestamp=timestamp)
+        self.logger.info(f'updated the server blacklist: {num_old} -> {len(self._server_blacklist)} entries')
+        if self.taskgroup is not None:
+            async with self.restart_lock:
+                await self._disconnect_excluded_servers()
+        util.trigger_callback('network_updated')
+        return True
+
+    async def _maintain_server_blacklist(self):
+        # not at the same moment as connecting to the servers
+        await asyncio.sleep(random.uniform(60, 600))
+        while True:
+            if self._is_server_blacklist_update_due():
+                await self.update_server_blacklist()
+            await asyncio.sleep(3600)
+
     def get_server_blacklist(self) -> Sequence[str]:
-        """All entries of the server blacklist that ships with Electrum,
-        including the ones the user chose to ignore.
+        """All entries of the server blacklist (the one that ships with Electrum,
+        plus the downloaded one), including the ones the user chose to ignore.
         """
         return list(self._server_blacklist)
 
@@ -1475,6 +1595,7 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
                 # will NOT raise, and the group will keep the other tasks running
                 async with taskgroup as group:
                     await group.spawn(self._maintain_sessions())
+                    await group.spawn(self._maintain_server_blacklist())
                     [await group.spawn(job) for job in self._jobs]
             except Exception as e:
                 self.logger.exception(f"taskgroup died ({hex(id(taskgroup))}).")

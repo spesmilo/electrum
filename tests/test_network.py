@@ -1,5 +1,8 @@
 import asyncio
+import json
+import os
 import tempfile
+import time
 import threading
 import unittest
 from unittest import mock
@@ -12,6 +15,7 @@ from electrum.blockchain import BlockchainManager
 from electrum.interface import Interface, ServerAddr, ChainResolutionMode
 from electrum.network import (
     Network, normalize_server_host, filter_excluded, normalize_blacklist_entry, HostMatcher,
+    parse_server_blacklist, SERVER_BLACKLIST_MAX_BYTES, SERVER_BLACKLIST_UPDATE_INTERVAL,
 )
 from electrum.crypto import sha256
 from electrum.logging import Logger
@@ -714,6 +718,112 @@ class TestServerExclusionList(ElectrumTestCase):
         network = self._create_network_with_blacklist(["203.0.113.7"])
         iface = SimpleNamespace(proxy=None, network=network, server=server, ip_addr=lambda: "203.0.113.7")
         self.assertTrue(Interface._is_connected_ip_addr_allowed(iface))
+
+    # updating the server blacklist
+
+    def test_parse_server_blacklist(self):
+        self.assertEqual(["*.example.com", "203.0.113.7"], parse_server_blacklist(b'["203.0.113.7", "*.Example.com"]'))
+        self.assertEqual([], parse_server_blacklist('[]'))
+        for data in (b"", b"not json", b'{"a": 1}', b'"203.0.113.7"', b'["203.0.113.7", 5]',
+                     b'["*.com"]', b'["not a host"]', b'\xff\xfe'):
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError):
+                    parse_server_blacklist(data)
+        with self.assertRaises(ValueError):  # too large
+            parse_server_blacklist(json.dumps(["a.example.com"] * (SERVER_BLACKLIST_MAX_BYTES // 10)))
+        with self.assertRaises(ValueError):  # blocks most of the hardcoded servers
+            parse_server_blacklist(json.dumps(self.known_hosts))
+
+    def _mock_download(self, *, data: bytes = None, exc: Exception = None):
+        """Replaces Network.async_send_http_on_proxy. Returns the list of requested urls."""
+        requested_urls = []
+
+        class FakeContent:
+            async def read(self, n):
+                return data[:n]
+
+        class FakeResponse:
+            content = FakeContent()
+
+            def raise_for_status(self):
+                if exc:
+                    raise exc
+
+        async def fake_send_http_on_proxy(method, url, *, on_finish=None, **kwargs):
+            requested_urls.append(url)
+            return await on_finish(FakeResponse())
+        patcher = mock.patch.object(Network, 'async_send_http_on_proxy', staticmethod(fake_send_http_on_proxy))
+        return patcher, requested_urls
+
+    async def test_update_server_blacklist(self):
+        network = self._create_network_with_blacklist(["*.example.com", "bad.example.org"])
+        self.assertIsNone(network.get_server_blacklist_updated_at())
+        self.assertTrue(network._is_server_blacklist_update_due())
+        patcher, requested_urls = self._mock_download(data=b'["*.example.com", "new.example.net"]')
+        with patcher:
+            self.assertTrue(await network.update_server_blacklist())
+        self.assertEqual([constants.net.SERVER_BLACKLIST_URL], requested_urls)
+        self.assertTrue(constants.net.SERVER_BLACKLIST_URL.startswith("https://"))
+        # downloaded entries are added; entries we were released with stay, even if the download lacks them
+        self.assertEqual(["*.example.com", "bad.example.org", "new.example.net"], network.get_server_blacklist())
+        self.assertTrue(network.is_server_excluded("new.example.net"))
+        self.assertTrue(network.is_server_excluded("bad.example.org"))
+        self.assertIsNotNone(network.get_server_blacklist_updated_at())
+        self.assertFalse(network._is_server_blacklist_update_due())
+        # the user can ignore downloaded entries too
+        await network.set_blacklist_entry_allowed("new.example.net", allowed=True)
+        self.assertFalse(network.is_server_excluded("new.example.net"))
+        # the downloaded copy is used after a restart
+        network = self._create_network_with_blacklist(["*.example.com", "bad.example.org"])
+        self.assertEqual(["*.example.com", "bad.example.org", "new.example.net"], network.get_server_blacklist())
+        self.assertFalse(network._is_server_blacklist_update_due())
+
+    async def test_failed_update_keeps_the_list(self):
+        network = self._create_network_with_blacklist(["bad.example.org"])
+        for patcher, _urls in (
+                self._mock_download(data=b"<html>not found</html>"),
+                self._mock_download(data=b'["*.com"]'),
+                self._mock_download(data=b"[]", exc=Exception("HTTP 404")),
+                self._mock_download(data=b'["a.example.com", ' + b' ' * SERVER_BLACKLIST_MAX_BYTES + b']')):
+            with patcher:
+                self.assertFalse(await network.update_server_blacklist())
+        self.assertEqual(["bad.example.org"], network.get_server_blacklist())
+        self.assertIsNone(network.get_server_blacklist_updated_at())
+        self.assertFalse(os.path.exists(network._get_downloaded_server_blacklist_path()))
+
+    async def test_update_can_be_turned_off(self):
+        self.config.NETWORK_UPDATE_SERVER_BLACKLIST = False
+        network = self._create_network_with_blacklist(["bad.example.org"])
+        self.assertFalse(network._is_server_blacklist_update_due())
+        self.config.NETWORK_UPDATE_SERVER_BLACKLIST = True
+        self.assertTrue(network._is_server_blacklist_update_due())
+        # due again after a day
+        network._set_downloaded_server_blacklist([], timestamp=int(time.time()) - SERVER_BLACKLIST_UPDATE_INTERVAL - 1)
+        self.assertTrue(network._is_server_blacklist_update_due())
+        network._set_downloaded_server_blacklist([], timestamp=int(time.time()) + 3600)  # clock went back
+        self.assertTrue(network._is_server_blacklist_update_due())
+
+    async def test_broken_downloaded_copy_is_ignored(self):
+        path = os.path.join(self.config.path, "server_blacklist")
+        for content in ("garbage", '{"timestamp": 1, "entries": ["*.com"]}', '{"entries": ["a.example.com"]}'):
+            with self.subTest(content=content):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                network = self._create_network_with_blacklist(["bad.example.org"])
+                self.assertEqual(["bad.example.org"], network.get_server_blacklist())
+                self.assertIsNone(network.get_server_blacklist_updated_at())
+
+    async def test_update_drops_connections_to_new_entries(self):
+        self.config.NETWORK_AUTO_CONNECT = True
+        network = self._create_network_with_blacklist([])
+        main_server, server2, server3 = [ServerAddr(host, 50002, protocol="s") for host in self.known_hosts[:3]]
+        closed, switched_to = self._mock_connections(network, [main_server, server2, server3])
+        patcher, _urls = self._mock_download(data=json.dumps([server2.host]).encode())
+        with patcher:
+            self.assertTrue(await network.update_server_blacklist())
+        await asyncio.sleep(0)
+        self.assertEqual([server2], closed)
+        self.assertEqual([], switched_to)
 
 
 if __name__ == "__main__":

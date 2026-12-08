@@ -73,6 +73,7 @@ class AbstractNet:
     BOLT11_HRP: str
     GENESIS: str
     BLOCK_HEIGHT_FIRST_LIGHTNING_CHANNELS: int = 0
+    SERVER_BLACKLIST_URL: Optional[str] = None
     BIP44_COIN_TYPE: int
     LN_REALM_BYTE: int
     DEFAULT_PORTS: Mapping[str, str]
@@ -170,6 +171,7 @@ class BitcoinMainnet(AbstractNet):
     GENESIS = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
     DEFAULT_PORTS = {'t': '50001', 's': '50002'}
     BLOCK_HEIGHT_FIRST_LIGHTNING_CHANNELS = 497000
+    SERVER_BLACKLIST_URL = "https://raw.githubusercontent.com/spesmilo/electrum-server-blacklist/refs/heads/master/blacklist.json"
 
     XPRV_HEADERS = {
         'standard':    0x0488ade4,  # xprv

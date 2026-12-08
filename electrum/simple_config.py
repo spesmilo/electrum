@@ -688,6 +688,15 @@ class SimpleConfig(Logger):
         'network_server_blacklist_allowed', default=None,
         long_desc=lambda: _("Entries of the server blacklist that you chose to ignore."),
     )
+    NETWORK_UPDATE_SERVER_BLACKLIST = ConfigVar(
+        'network_update_server_blacklist', default=True, type_=bool,
+        short_desc=lambda: _('Update the server blacklist daily'),
+        long_desc=lambda: _(
+            "Once a day, download the latest server blacklist from the Electrum repository on GitHub, "
+            "through your proxy if you use one. GitHub sees the request, like the exchange rate sites "
+            "do when you enable fiat display. "
+            "Without updates, Electrum uses the list it was released with."),
+    )
 
     WALLET_MERGE_DUPLICATE_OUTPUTS = ConfigVar(
         'wallet_merge_duplicate_outputs', default=False, type_=bool,
