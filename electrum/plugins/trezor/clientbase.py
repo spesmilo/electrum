@@ -1,7 +1,7 @@
 import time
 from contextlib import ExitStack, nullcontext
 from struct import pack
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Dict
 
 import electrum_ecc as ecc
 
@@ -17,6 +17,7 @@ from trezorlib.client import TrezorClient, PassphraseSetting, AppManifest, get_c
 from trezorlib.exceptions import TrezorFailure, Cancelled, OutdatedFirmwareError
 from trezorlib.messages import WordRequestType, FailureType, ButtonRequestType, Capability, Features
 from trezorlib import models
+from trezorlib.thp.client import TrezorClientThp
 from trezorlib.thp.pairing import CodeEntry, ControllerLifecycle
 import trezorlib.btc
 import trezorlib.device
@@ -24,6 +25,7 @@ import trezorlib.device
 from trezorlib.messages import RecoveryDeviceInputMethod
 
 if TYPE_CHECKING:
+    from trezorlib.client import Session
     from electrum.plugin import Device
 
 
@@ -58,6 +60,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
     first used, and pairs it over THP. Until then it has no trezorlib client."""
     # Connecting needs no interaction with the device, pairing a THP device does: the user enters the code it
     # shows. So get_soft_device_id connects without pairing, and a THP device tells its id only once paired.
+    # A device that keeps a session per passphrase also gets CONCURRENT_ROOTS, when connecting to it tells.
     feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, device: 'Device', plugin):
@@ -67,7 +70,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
         if plugin.is_outdated_fw_ignored():
             TrezorClient.is_outdated = lambda *args, **kwargs: False
 
-        self._session = None
+        # the sessions opened on the device, by the root fingerprint of their passphrase, see session
+        self._sessions: Dict[str, 'Session'] = {}
+        self._last_session: Optional['Session'] = None
         self.device_name = plugin.device_name
 
         self.app = AppManifest(
@@ -117,8 +122,27 @@ class TrezorClientBase(HardwareClientBase, Logger):
         model = client.model
         if model.is_unknown:
             self.logger.warning("Unknown Trezor model: %s", model)
+        keeps_session_per_root = self._keeps_session_per_root(client)
+        if keeps_session_per_root:
+            self.feature_flags |= HardwareClientFeature.CONCURRENT_ROOTS
         self._client, self.transport_handle = client, usb_device
-        self.logger.info(f"connected to device at {self.device.path}")
+        # over THP, the firmware version is only known once paired
+        protocol = 'THP' if isinstance(client, TrezorClientThp) else f"firmware {'.'.join(map(str, client.version))}"
+        self.logger.info(f"connected to device at {self.device.path}: {model.internal_name}, {protocol}, "
+                         f"{'a session per passphrase' if keeps_session_per_root else 'one session'}")
+
+    @staticmethod
+    def _keeps_session_per_root(client: TrezorClient) -> bool:
+        """Whether the device keeps several sessions at the same time, each with its own passphrase, i.e. root.
+        Over THP, each session has its own id on the channel. Over protocol v1, the firmware caches several
+        sessions since the passphrase redesign: Trezor One 1.9.0, the other models 2.3.0."""
+        if isinstance(client, TrezorClientThp):
+            return True
+        if client.model in models.LEGACY_MODELS:
+            return client.version >= (1, 9, 0)
+        if client.model in models.CORE_MODELS:
+            return client.version >= (2, 3, 0)
+        return False  # an unknown model
 
     @runs_in_hwd_thread
     def pair(self) -> None:
@@ -146,24 +170,59 @@ class TrezorClientBase(HardwareClientBase, Logger):
                     raise
 
     @property
-    def session(self):
-        if self._session is None:
-            assert self.get_handler() is not None, "No UI handler for session"
-            self.client_impl().ensure_unlocked()  # unlock device so features are populated and we know about passphrase
+    def session(self) -> 'Session':
+        """The trezorlib session to talk to the device in. A device that keeps a session per root (passphrase),
+        see CONCURRENT_ROOTS, talks in the session of the root of the keystore that the client serves. Users whose
+        root is unknown, e.g. a wizard, or a keystore from an old wallet file, talk in the last used session, as do
+        all users of a device that keeps one session. Opening a session asks for the passphrase, if enabled."""
+        root = self._served_root()
+        session = self._last_session if root is None else self._sessions.get(root)
+        if session is None or session.is_invalid:  # not opened yet, or the device no longer has it
+            session = self._open_session(expected_root=root)
+        self._last_session = session
+        return session
 
-            features = self.client_impl().features
-            if not features.passphrase_protection:
-                passphrase = PassphraseSetting.STANDARD_WALLET  # (empty passphrase)
-            elif features.passphrase_always_on_device:
-                # the device asks for the passphrase itself, prompting in electrum as well would make the user enter it twice
-                passphrase = PassphraseSetting.ON_DEVICE
-            else:
-                passphrase = self.get_passphrase(Capability.PassphraseEntry in features.capabilities)
+    def _served_root(self) -> Optional[str]:
+        """The root fingerprint of the keystore that the client serves, if the device keeps a session per root
+        and the keystore knows its root."""
+        if HardwareClientFeature.CONCURRENT_ROOTS not in self.feature_flags:
+            return None
+        keystore_ref = self._route[0]
+        keystore = keystore_ref() if keystore_ref is not None else None
+        root = keystore.get_root_fingerprint() if keystore is not None else None
+        return root.lower() if root else None
 
-            self._session = self.client_impl().get_session(passphrase=passphrase)
-            self.logger.info(f"Opened {self._session} ({features.passphrase_protection=}, on_device={passphrase is PassphraseSetting.ON_DEVICE})")
+    def _open_session(self, *, expected_root: Optional[str]) -> 'Session':
+        """Opens a session with the passphrase that the user gives, if enabled. If that passphrase gives
+        another root than expected_root, the session is closed again."""
+        assert self.get_handler() is not None, "No UI handler for session"
+        self.client_impl().ensure_unlocked()  # unlock device so features are populated and we know about passphrase
 
-        return self._session
+        features = self.client_impl().features
+        if not features.passphrase_protection:
+            passphrase = PassphraseSetting.STANDARD_WALLET  # (empty passphrase)
+        elif features.passphrase_always_on_device:
+            # the device asks for the passphrase itself, prompting in electrum as well would make the user
+            # enter it twice
+            passphrase = PassphraseSetting.ON_DEVICE
+        else:
+            passphrase = self.get_passphrase(Capability.PassphraseEntry in features.capabilities)
+
+        session = self.client_impl().get_session(passphrase=passphrase)
+        root = session.get_root_fingerprint().hex()
+        self.logger.info(f"Opened {session} ({features.passphrase_protection=}, "
+                         f"on_device={passphrase is PassphraseSetting.ON_DEVICE})")
+        if expected_root is not None and root != expected_root:
+            # it must not serve the keystore: its keys are those of another root
+            session.close()
+            raise UserFacingException(
+                _("Your {} opened a different wallet. Check your passphrase.").format(self.device_name))
+        # a root has one session, and the device no longer has the invalid ones
+        if (replaced := self._sessions.get(root)) is not None and not replaced.is_invalid:
+            replaced.close()
+        self._sessions = {r: s for r, s in self._sessions.items() if not s.is_invalid}
+        self._sessions[root] = session
+        return session
 
     def run_flow(self, message=None, creating_wallet=False):
         if self.in_flow:
@@ -339,14 +398,13 @@ class TrezorClientBase(HardwareClientBase, Logger):
         '''Called when Our wallet was closed or the device removed.'''
         if not self.is_paired():
             return  # no session to end, and a device that isn't paired can't be locked
-        try:
-            self.logger.info("locking: %s", self.client_impl())
-            self.client_impl().lock()
-            self.logger.info("closing: %s", self._session)
-            if self._session is not None:
-                self._session.close()
-        finally:
-            self._session = None
+        sessions = [session for session in self._sessions.values() if not session.is_invalid]
+        self._sessions, self._last_session = {}, None
+        self.logger.info("locking: %s", self.client_impl())
+        self.client_impl().lock()
+        for session in sessions:
+            self.logger.info("closing: %s", session)
+            session.close()
 
     @runs_in_hwd_thread
     @with_paired_device

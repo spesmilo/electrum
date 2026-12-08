@@ -91,6 +91,9 @@ class TrezorKeyStore(Hardware_KeyStore):
     def decrypt_message(self, sequence, message, password):
         raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
+    # Getting the client and using it are one job on the hwd thread: a device can serve several roots, and in
+    # between, another keystore getting the client would make it talk in the session of that keystore's root.
+    @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
         client = self.get_client()
         address_path = self.get_derivation_prefix() + "/%d/%d"%sequence
@@ -114,6 +117,7 @@ class TrezorKeyStore(Hardware_KeyStore):
     def has_support_for_slip_19_ownership_proofs(self) -> bool:
         return True
 
+    @runs_in_hwd_thread  # getting the client and using it are one job, see sign_message
     def add_slip_19_ownership_proofs_to_tx(self, tx: 'PartialTransaction', password) -> None:
         assert isinstance(tx, PartialTransaction)
         client = self.get_client()
