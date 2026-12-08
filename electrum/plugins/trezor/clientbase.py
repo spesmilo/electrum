@@ -60,8 +60,8 @@ class TrezorClientBase(HardwareClientBase, Logger):
     first used, and pairs it over THP. Until then it has no trezorlib client."""
     # Connecting needs no interaction with the device, pairing a THP device does: the user enters the code it
     # shows. So get_soft_device_id connects without pairing, and a THP device tells its id only once paired.
-    # Connecting to the device adds what it can do by its model and firmware: CONCURRENT_ROOTS,
-    # PASSPHRASE_ON_HOST and PASSPHRASE_ON_DEVICE, see _device_feature_flags().
+    # Connecting to the device adds what it can do by its model and firmware, as far as its passphrase settings
+    # allow: CONCURRENT_ROOTS, PASSPHRASE_ON_HOST and PASSPHRASE_ON_DEVICE, see _update_feature_flags().
     feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, device: 'Device', plugin):
@@ -74,6 +74,11 @@ class TrezorClientBase(HardwareClientBase, Logger):
         # the sessions opened on the device, by the root fingerprint of their passphrase, see session
         self._sessions: Dict[str, 'Session'] = {}
         self._last_session: Optional['Session'] = None
+        # what the device can do by its model and firmware (see connect()), and its passphrase settings: a
+        # Trezor One always tells them, the other models only while unlocked. None until told.
+        self._device_flags = HardwareClientFeature(0)
+        self._passphrase_enabled: Optional[bool] = None
+        self._passphrase_always_on_device: Optional[bool] = None
         self.device_name = plugin.device_name
 
         self.app = AppManifest(
@@ -123,13 +128,14 @@ class TrezorClientBase(HardwareClientBase, Logger):
         model = client.model
         if model.is_unknown:
             self.logger.warning("Unknown Trezor model: %s", model)
-        device_flags = self._device_feature_flags(client)
-        self.feature_flags |= device_flags
+        self._device_flags = self._device_feature_flags(client)
         self._client, self.transport_handle = client, usb_device
-        # over THP, the firmware version is only known once paired
-        protocol = 'THP' if isinstance(client, TrezorClientThp) else f"firmware {'.'.join(map(str, client.version))}"
+        # over THP, the firmware version and the features are only known once paired
+        thp = isinstance(client, TrezorClientThp)
+        protocol = 'THP' if thp else f"firmware {'.'.join(map(str, client.version))}"
         self.logger.info(f"connected to device at {self.device.path}: {model.internal_name}, {protocol}, "
-                         f"{device_flags.name or 'no passphrase features'}")
+                         f"by model and firmware: {self._device_flags.name or 'no passphrase features'}")
+        self._update_feature_flags(None if thp else client.features)
 
     @staticmethod
     def _device_feature_flags(client: TrezorClient) -> HardwareClientFeature:
@@ -152,6 +158,27 @@ class TrezorClientBase(HardwareClientBase, Logger):
         if client.model not in models.LEGACY_MODELS:
             flags |= HardwareClientFeature.PASSPHRASE_ON_DEVICE
         return flags
+
+    def _update_feature_flags(self, features: Optional[Features]) -> None:
+        """Takes the passphrase settings from features, if they tell them, and sets feature_flags: what the device
+        can do by its model and firmware, as far as its passphrase settings allow. With passphrases disabled, or
+        before the settings are known, it has none of these flags: it serves one root, the standard wallet. With
+        the passphrase always entered on the device, not on the host."""
+        if features is not None:
+            if features.passphrase_protection is not None:
+                self._passphrase_enabled = features.passphrase_protection
+            if features.passphrase_always_on_device is not None:
+                self._passphrase_always_on_device = features.passphrase_always_on_device
+        flags = self._device_flags
+        if not self._passphrase_enabled:
+            flags &= ~(HardwareClientFeature.CONCURRENT_ROOTS | HardwareClientFeature.PASSPHRASE_ON_HOST
+                       | HardwareClientFeature.PASSPHRASE_ON_DEVICE)
+        elif self._passphrase_always_on_device:
+            flags &= ~HardwareClientFeature.PASSPHRASE_ON_HOST
+        feature_flags = type(self).feature_flags | flags
+        if feature_flags != self.feature_flags:
+            self.logger.info(f"feature flags: {feature_flags.name}")
+        self.feature_flags = feature_flags
 
     @runs_in_hwd_thread
     def pair(self) -> None:
@@ -181,9 +208,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
     @property
     def session(self) -> 'Session':
         """The trezorlib session to talk to the device in. A device that keeps a session per root (passphrase),
-        see CONCURRENT_ROOTS, talks in the session of the root of the keystore that the client serves. Users whose
-        root is unknown, e.g. a wizard, or a keystore from an old wallet file, talk in the last used session, as do
-        all users of a device that keeps one session. Opening a session asks for the passphrase, if enabled."""
+        by its model and firmware, talks in the session of the root of the keystore that the client serves. Users
+        whose root is unknown, e.g. a wizard, or a keystore from an old wallet file, talk in the last used session,
+        as do all users of a device that keeps one session. Opening a session asks for the passphrase, if enabled."""
         root = self._served_root()
         session = self._last_session if root is None else self._sessions.get(root)
         if session is None or session.is_invalid:  # not opened yet, or the device no longer has it
@@ -193,8 +220,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
 
     def _served_root(self) -> Optional[str]:
         """The root fingerprint of the keystore that the client serves, if the device keeps a session per root
-        and the keystore knows its root."""
-        if HardwareClientFeature.CONCURRENT_ROOTS not in self.feature_flags:
+        and the keystore knows its root. By model and firmware, also with passphrases disabled: then a keystore of
+        another root than the standard wallet's must not get the session of the standard wallet either."""
+        if HardwareClientFeature.CONCURRENT_ROOTS not in self._device_flags:
             return None
         keystore_ref = self._route[0]
         keystore = keystore_ref() if keystore_ref is not None else None
@@ -208,6 +236,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         self.client_impl().ensure_unlocked()  # unlock device so features are populated and we know about passphrase
 
         features = self.client_impl().features
+        self._update_feature_flags(features)  # unlocked, the device tells its passphrase settings
         if not features.passphrase_protection:
             passphrase = PassphraseSetting.STANDARD_WALLET  # (empty passphrase)
         elif features.passphrase_always_on_device:
@@ -310,7 +339,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
     @runs_in_hwd_thread
     @with_paired_device
     def get_features(self):
-        return self.features
+        features = self.features
+        self._update_feature_flags(features)
+        return features
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
@@ -365,6 +396,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         enabled = not self.features.passphrase_protection
         with self.run_flow(msg):
             trezorlib.device.apply_settings(self.session, use_passphrase=enabled)
+        self._update_feature_flags(self.client_impl().features)  # apply_settings refreshed them
 
     @runs_in_hwd_thread
     @with_paired_device

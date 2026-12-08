@@ -1095,7 +1095,8 @@ class DeviceTransport(Enum):
 
 
 class HardwareClientFeature(Flag):
-    """What a hardware wallet client can do, see HardwareClientBase.feature_flags."""
+    """What a hardware wallet client can do, see HardwareClientBase.feature_flags. Flags that depend on a setting of
+    the device follow it, as far as the client knows it: e.g. with passphrases disabled, no passphrase flags."""
     # The client can serve several roots (passphrases) at the same time, e.g. with a session per passphrase.
     # If not, pairing it with one root unpairs the keystores of the others.
     CONCURRENT_ROOTS = auto()
@@ -1109,8 +1110,8 @@ class HardwareClientFeature(Flag):
     HOST_CAN_CANCEL_DEVICE_OP = auto()
     # The passphrase can be entered on the device itself.
     PASSPHRASE_ON_DEVICE = auto()
-    # The passphrase can be entered on the host, which sends it to the device. A setting on the device can still
-    # require entering it there, e.g. Trezor's "passphrase always on device".
+    # The passphrase can be entered on the host, which sends it to the device: not if a setting of the device
+    # requires entering it there, e.g. Trezor's "passphrase always on device".
     PASSPHRASE_ON_HOST = auto()
 
 
