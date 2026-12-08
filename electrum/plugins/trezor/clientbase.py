@@ -60,7 +60,8 @@ class TrezorClientBase(HardwareClientBase, Logger):
     first used, and pairs it over THP. Until then it has no trezorlib client."""
     # Connecting needs no interaction with the device, pairing a THP device does: the user enters the code it
     # shows. So get_soft_device_id connects without pairing, and a THP device tells its id only once paired.
-    # A device that keeps a session per passphrase also gets CONCURRENT_ROOTS, when connecting to it tells.
+    # Connecting to the device adds what it can do by its model and firmware: CONCURRENT_ROOTS,
+    # PASSPHRASE_ON_HOST and PASSPHRASE_ON_DEVICE, see _device_feature_flags().
     feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, device: 'Device', plugin):
@@ -122,27 +123,35 @@ class TrezorClientBase(HardwareClientBase, Logger):
         model = client.model
         if model.is_unknown:
             self.logger.warning("Unknown Trezor model: %s", model)
-        keeps_session_per_root = self._keeps_session_per_root(client)
-        if keeps_session_per_root:
-            self.feature_flags |= HardwareClientFeature.CONCURRENT_ROOTS
+        device_flags = self._device_feature_flags(client)
+        self.feature_flags |= device_flags
         self._client, self.transport_handle = client, usb_device
         # over THP, the firmware version is only known once paired
         protocol = 'THP' if isinstance(client, TrezorClientThp) else f"firmware {'.'.join(map(str, client.version))}"
         self.logger.info(f"connected to device at {self.device.path}: {model.internal_name}, {protocol}, "
-                         f"{'a session per passphrase' if keeps_session_per_root else 'one session'}")
+                         f"{device_flags.name or 'no passphrase features'}")
 
     @staticmethod
-    def _keeps_session_per_root(client: TrezorClient) -> bool:
-        """Whether the device keeps several sessions at the same time, each with its own passphrase, i.e. root.
-        Over THP, each session has its own id on the channel. Over protocol v1, the firmware caches several
-        sessions since the passphrase redesign: Trezor One 1.9.0, the other models 2.3.0."""
+    def _device_feature_flags(client: TrezorClient) -> HardwareClientFeature:
+        """What the device can do, by its model and firmware. Trezor One 1.9.0, the other models 2.3.0, and every
+        firmware with THP support multiple sessions, the only way trezorlib takes a passphrase. With them:
+        - the device serves several passphrases, i.e. roots, at the same time, a session each: over protocol v1
+          the firmware caches them, over THP each has its own id on the channel;
+        - the passphrase can be entered on the host, and on the device on all models but the Trezor One."""
         if isinstance(client, TrezorClientThp):
-            return True
-        if client.model in models.LEGACY_MODELS:
-            return client.version >= (1, 9, 0)
-        if client.model in models.CORE_MODELS:
-            return client.version >= (2, 3, 0)
-        return False  # an unknown model
+            supports_sessions = True  # the firmware version is only known once paired
+        elif client.model in models.LEGACY_MODELS:
+            supports_sessions = client.version >= (1, 9, 0)
+        elif client.model in models.CORE_MODELS:
+            supports_sessions = client.version >= (2, 3, 0)
+        else:
+            supports_sessions = False  # an unknown model
+        if not supports_sessions:
+            return HardwareClientFeature(0)
+        flags = HardwareClientFeature.CONCURRENT_ROOTS | HardwareClientFeature.PASSPHRASE_ON_HOST
+        if client.model not in models.LEGACY_MODELS:
+            flags |= HardwareClientFeature.PASSPHRASE_ON_DEVICE
+        return flags
 
     @runs_in_hwd_thread
     def pair(self) -> None:
