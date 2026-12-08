@@ -68,21 +68,25 @@ RE_EMAIL = r'\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,7}\b'
 RE_DOMAIN = r'\b([A-Za-z0-9-]+\.)+[A-Za-z]{2,7}\b'
 RE_SCRIPT_FN = r'script\((.*)\)'
 
-BIDI_CLASSES_NOT_LTR = frozenset({
-    'R', 'AL', 'AN',  # right-to-left letters (e.g. hebrew, arabic), marks and numbers
+BIDI_CLASSES_RTL = frozenset({'R', 'AL', 'AN'})  # right-to-left letters (e.g. hebrew, arabic) and numbers
+BIDI_CLASSES_REMOVED = frozenset({
     'LRE', 'RLE', 'LRO', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI',  # explicit embeddings, overrides, isolates
     '',  # not assigned in python's version of unicode. The GUI toolkit might know it as right-to-left.
 })
+LRM = '\N{LEFT-TO-RIGHT MARK}'
+BIDI_MARKS = LRM + '\N{RIGHT-TO-LEFT MARK}' + '\N{ARABIC LETTER MARK}'
 
 
 def sanitize_label(label: str) -> str:
-    # remove RTL characters and brackets < >
-    _filter = lambda c: c not in '<>' and unicodedata.bidirectional(c) not in BIDI_CLASSES_NOT_LTR
+    # remove bidi controls, bidi marks and brackets < >
+    _filter = lambda c: c not in '<>' + BIDI_MARKS and unicodedata.bidirectional(c) not in BIDI_CLASSES_REMOVED
     label = ''.join(filter(_filter, label))
     # normalize whitespaces
     label = ' '.join(label.split())
     # keep reasonable size
     label = label[:50].strip()
+    if any(unicodedata.bidirectional(c) in BIDI_CLASSES_RTL for c in label):
+        label = f'{LRM}{label}{LRM}'  # keep characters left to right
     return label
 
 
@@ -556,9 +560,9 @@ class PaymentIdentifier(Logger):
 
     @classmethod
     def format_payto(_class, label, address):
+        label = sanitize_label(label or '')
         if not label:
             return address
-        label = sanitize_label(label)
         return f'{label} <{address}>'
 
     def get_fields_for_GUI(self) -> FieldsForGUI:
