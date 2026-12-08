@@ -810,6 +810,11 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     def import_labels(self, path):
         data = read_json_file(path)
+        if not isinstance(data, dict) or any(
+            value is not None and not isinstance(value, str)
+            for value in data.values()
+        ):
+            raise FileImportFailed(_("Invalid label format"))
         for key, value in data.items():
             self.set_label(key, value)
 
