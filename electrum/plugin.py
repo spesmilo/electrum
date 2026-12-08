@@ -1107,6 +1107,11 @@ class HardwareClientFeature(Flag):
     # cancelled from the host. If not, it can only be cancelled on the device, and the GUI says so when it is
     # told (HardwareHandlerBase.show_message's can_cancel).
     HOST_CAN_CANCEL_DEVICE_OP = auto()
+    # The passphrase can be entered on the device itself.
+    PASSPHRASE_ON_DEVICE = auto()
+    # The passphrase can be entered on the host, which sends it to the device. A setting on the device can still
+    # require entering it there, e.g. Trezor's "passphrase always on device".
+    PASSPHRASE_ON_HOST = auto()
 
 
 class Device(NamedTuple):
