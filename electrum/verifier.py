@@ -26,11 +26,12 @@ from typing import Sequence, Optional, TYPE_CHECKING
 
 import aiorpcx
 
+from . import util
 from .util import TxMinedInfo, NetworkJobOnDefaultServer
 from .crypto import sha256d
 from .bitcoin import hash_decode, hash_encode
 from .transaction import Transaction
-from .blockchain import hash_header, CHUNK_SIZE
+from .blockchain import hash_header, CHUNK_SIZE, Blockchain
 from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
 from . import constants
 
@@ -53,7 +54,14 @@ class SPV(NetworkJobOnDefaultServer):
 
     def __init__(self, network: 'Network', wallet: 'AddressSynchronizer'):
         self.wallet = wallet
-        self.blockchain = network.blockchain()  # not reset on server switch, so that we undo verifications
+        # invariant: wallet.db.verified_tx is consistent: all spv proofs in it are valid
+        #            against the same Blockchain object (in the stable state: self.blockchain).
+        #            To achieve this,
+        #            - self.blockchain is not reset on server switch, only _maybe_undo_verifications
+        #              can write it. (on the asyncio thread)
+        #            - proofs are checked against self.blockchain (on the asyncio thread)
+        self.blockchain = network.blockchain()
+        self.wallet.undo_verifications(self.blockchain, above_height=0)
         NetworkJobOnDefaultServer.__init__(self, network)
 
     def _reset(self):
@@ -71,7 +79,7 @@ class SPV(NetworkJobOnDefaultServer):
 
     async def main(self):
         while True:
-            await self._maybe_undo_verifications()
+            self._maybe_undo_verifications()
             await self._request_proofs()
             await asyncio.sleep(0.1)
 
@@ -129,7 +137,11 @@ class SPV(NetworkJobOnDefaultServer):
         merkle_branch = merkle.get('merkle')
         # we need to wait if header sync/reorg is still ongoing, hence lock:
         async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
-            header = self.network.blockchain().read_header(tx_height)
+            if self.interface.blockchain() != self.blockchain:
+                # there was a reorg. Simplest to drop the proof and let _request_proofs() try again.
+                self.requested_merkle.discard(tx_hash)
+                return
+        header = self.blockchain.read_header(tx_height)
         try:
             verify_tx_is_in_block(tx_hash, merkle_branch, pos, header, tx_height)
         except MerkleVerificationFailure as e:
@@ -191,14 +203,14 @@ class SPV(NetworkJobOnDefaultServer):
         else:
             raise InnerNodeOfSpvProofIsValidTx()
 
-    async def _maybe_undo_verifications(self):
+    def _maybe_undo_verifications(self):
+        assert util.get_running_loop() == util.get_asyncio_loop(), f"this must be run on the asyncio thread!"
         old_chain = self.blockchain
-        cur_chain = self.network.blockchain()
+        cur_chain = self.interface.blockchain()
         if cur_chain != old_chain:
             self.blockchain = cur_chain
             above_height = cur_chain.get_height_of_last_common_block_with_chain(old_chain)
-            self.logger.info(f"undoing verifications above height {above_height}")
-            tx_hashes = self.wallet.undo_verifications(self.blockchain, above_height)
+            tx_hashes = self.wallet.undo_verifications(cur_chain, above_height=above_height)
             for tx_hash in tx_hashes:
                 self.logger.info(f"redoing {tx_hash}")
                 self.remove_spv_proof_for_tx(tx_hash)

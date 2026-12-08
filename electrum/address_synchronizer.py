@@ -580,11 +580,6 @@ class AddressSynchronizer(Logger, EventListener):
                 # make tx local
                 self.unverified_tx.pop(tx_hash, None)
                 self.unconfirmed_tx.pop(tx_hash, None)
-                # note: undo_verifications only catches reorgs while the wallet is open.
-                #       - If there was a reorg while wallet was closed AND the height changed,
-                #         we rm merkle proofs now.
-                #       - FIXME if there was a reorg while wallet was closed AND the height did NOT change,
-                #           we will never notice.
                 self.db.remove_verified_tx(tx_hash)
                 if self.verifier:
                     self.verifier.remove_spv_proof_for_tx(tx_hash)
@@ -829,23 +824,35 @@ class AddressSynchronizer(Logger, EventListener):
                     return height
         return None
 
-    def undo_verifications(self, blockchain: Blockchain, above_height: int) -> Set[str]:
-        '''Used by the verifier when a reorg has happened'''
+    def undo_verifications(self, blockchain: Blockchain, *, above_height: int) -> Set[str]:
+        '''Used by the verifier to force a re-check of existing spv proofs (e.g. when a reorg has happened)
+
+        blockchain: current chain, to re-check proofs against
+        above_height: set to 0 to re-check all proofs, or to known reorg-height if available
+        '''
         txs = set()
         with self.lock:
-            for tx_hash in self.db.list_verified_tx():
-                info = self.db.get_verified_tx(tx_hash)
+            self.logger.info(f"maybe undo_verifications above height {above_height}")
+            all_verified_txs = self.db.list_verified_tx().items()
+            # filter to "above_height"
+            all_verified_txs = [x for x in all_verified_txs if x[1]._height > above_height]
+            # sort: youngest (shallowest) first
+            all_verified_txs = sorted(all_verified_txs, key=lambda x: -x[1]._height)
+            # rm "verified" status of all txs until we find first one with valid proof for current chain
+            for tx_hash, info in all_verified_txs:
                 tx_height = info._height
-                if tx_height > above_height:
-                    header = blockchain.read_header(tx_height)
-                    if not header or hash_header(header) != info.header_hash:
-                        self.db.remove_verified_tx(tx_hash)
-                        # use the height in the server history: the status update may have
-                        # come before the reorg headers, or not at all (same height on the new fork)
-                        server_height = self._get_height_in_server_history(tx_hash)
-                        self.add_unverified_or_unconfirmed_tx(tx_hash, tx_height if server_height is None else server_height)
-                        txs.add(tx_hash)
+                header = blockchain.read_header(tx_height)
+                if header and hash_header(header) == info.header_hash:
+                    self.logger.info(f"undo_verifications: youngest non-stale spv proof at {tx_height}")
+                    break  # this proof is valid => all deeper proofs valid
+                self.db.remove_verified_tx(tx_hash)
+                # use the height in the server history: the status update may have
+                # come before the reorg headers, or not at all (same height on the new fork)
+                server_height = self._get_height_in_server_history(tx_hash)
+                self.add_unverified_or_unconfirmed_tx(tx_hash, tx_height if server_height is None else server_height)
+                txs.add(tx_hash)
             if txs:
+                self.logger.info(f"undo_verifications: found {len(txs)} stale proofs")
                 self.invalidate_cache()
                 # txs that lost a conflict with them, see receive_tx_callback
                 for tx_hash in [h for h in self._held_txs if h not in self.unverified_tx]:
