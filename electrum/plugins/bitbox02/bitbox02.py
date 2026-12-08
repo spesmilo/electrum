@@ -68,6 +68,7 @@ def map_exceptions(func):
 
 class BitBox02Client(HardwareClientBase):
     # The host can cancel an operation the device waits on the user for, see cancel().
+    # Pairing adds PASSPHRASE_ON_DEVICE if the passphrase is enabled on the device, see _update_feature_flags().
     feature_flags = HardwareClientFeature.HOST_CAN_CANCEL_DEVICE_OP
 
     def __init__(self, device: 'Device', config: SimpleConfig, *, plugin: HW_PluginBase):
@@ -254,11 +255,28 @@ class BitBox02Client(HardwareClientBase):
         self.fail_if_not_initialized()
 
     def fail_if_not_initialized(self) -> None:
-        assert self._client_impl
-        if not self._client_impl.device_info()["initialized"]:
+        if not self._device_info()["initialized"]:
             raise DeviceNotInitialized(
                 "Please initialize the BitBox02 using the BitBox app first before using the BitBox02 in electrum"
             )
+
+    def _device_info(self) -> Dict[str, Any]:
+        """The device info of the paired device. It tells the passphrase setting, which feature_flags follow."""
+        assert self._client_impl
+        device_info = self._client_impl.device_info()
+        self._update_feature_flags(device_info)
+        return device_info
+
+    def _update_feature_flags(self, device_info: Dict[str, Any]) -> None:
+        """Sets feature_flags by the passphrase setting in device_info, which the device applies when it is
+        unlocked. With the passphrase enabled, the device then asks for it, on the device: the library unlocks it
+        before setting up the noise channel (OP_UNLOCK), where the device takes the passphrase only on the device."""
+        flags = type(self).feature_flags
+        if device_info["mnemonic_passphrase_enabled"]:
+            flags |= HardwareClientFeature.PASSPHRASE_ON_DEVICE
+        if flags != self.feature_flags:
+            _logger.info(f'feature flags: {flags.name}')
+        self.feature_flags = flags
 
     def coin_network_from_electrum_network(self) -> int:
         if constants.net is constants.BitcoinRegtest:
@@ -323,7 +341,7 @@ class BitBox02Client(HardwareClientBase):
         # We add the fingerprint to the label, as if there are two devices with the same label, the
         # device manager can mistake one for another and fail.
         return "%s (%s)" % (
-            self._client_impl.device_info()["name"],
+            self._device_info()["name"],
             self._client_impl.root_fingerprint().hex(),
         )
 
