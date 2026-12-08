@@ -764,19 +764,8 @@ class Old_KeyStore(MasterPublicKeyMixin, Deterministic_KeyStore):
     def __init__(self, d: dict):
         MasterPublicKeyMixin.__init__(self)
         Deterministic_KeyStore.__init__(self, d)
-        self.mpk = self._normalize_mpk(d.get('mpk'))  # type: Optional[str]
+        self.mpk = d.get('mpk')  # type: Optional[str]
         self._root_fingerprint = None
-
-    @staticmethod
-    def _normalize_mpk(mpk: Optional[str]) -> Optional[str]:
-        # Some wallet files store the mpk with its '04' uncompressed-point
-        # prefix. Everywhere in this class the mpk is expected as the bare
-        # 64-byte X||Y hex string, so strip the prefix. Without this,
-        # bfh('04'+mpk) yields a 66-byte "point" and wallet loading crashes
-        # with InvalidECPointException (see #11170).
-        if isinstance(mpk, str) and len(mpk) == 130 and mpk.startswith('04'):
-            return mpk[2:]
-        return mpk
 
     def watching_only_keystore(self):
         return Old_KeyStore({'mpk': self.mpk})
@@ -799,7 +788,7 @@ class Old_KeyStore(MasterPublicKeyMixin, Deterministic_KeyStore):
         self.mpk = self.mpk_from_seed(hex_seed)
 
     def add_master_public_key(self, mpk: str) -> None:
-        self.mpk = self._normalize_mpk(mpk)
+        self.mpk = mpk
 
     def format_seed(self, seed):
         """Returns seed in hex format.
@@ -851,10 +840,7 @@ class Old_KeyStore(MasterPublicKeyMixin, Deterministic_KeyStore):
     @classmethod
     def get_pubkey_from_mpk(cls, mpk: str, for_change: int, n: int) -> bytes:
         z = cls.get_sequence(mpk, for_change, n)
-        try:
-            master_public_key = ecc.ECPubkey(bfh('04'+mpk))
-        except ecc.InvalidECPointException as e:
-            raise BitcoinException(_('Invalid master public key in wallet file')) from e
+        master_public_key = ecc.ECPubkey(bfh('04'+mpk))
         public_key = master_public_key + z*ecc.GENERATOR
         return public_key.get_public_key_bytes(compressed=False)
 
@@ -900,10 +886,7 @@ class Old_KeyStore(MasterPublicKeyMixin, Deterministic_KeyStore):
 
     def get_root_fingerprint(self) -> str:
         if self._root_fingerprint is None:
-            try:
-                master_public_key = ecc.ECPubkey(bfh('04'+self.mpk))
-            except ecc.InvalidECPointException as e:
-                raise BitcoinException(_('Invalid master public key in wallet file')) from e
+            master_public_key = ecc.ECPubkey(bfh('04'+self.mpk))
             xfp = hash_160(master_public_key.get_public_key_bytes(compressed=True))[0:4]
             self._root_fingerprint = xfp.hex().lower()
         return self._root_fingerprint

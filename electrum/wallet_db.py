@@ -72,7 +72,7 @@ class WalletUnfinished(WalletFileException):
 # seed_version is now used for the version of the wallet file
 OLD_SEED_VERSION = 4        # electrum versions < 2.0
 NEW_SEED_VERSION = 11       # electrum versions >= 2.0
-FINAL_SEED_VERSION = 74     # electrum >= 2.7 will set this to prevent
+FINAL_SEED_VERSION = 75     # electrum >= 2.7 will set this to prevent
                             # old versions from overwriting new format
 
 
@@ -274,6 +274,7 @@ class WalletDBUpgrader(Logger):
         self._convert_version_72()
         self._convert_version_73()
         self._convert_version_74()
+        self._convert_version_75()
         self.put('seed_version', FINAL_SEED_VERSION)  # just to be sure
 
     def _convert_wallet_type(self):
@@ -1591,6 +1592,23 @@ class WalletDBUpgrader(Logger):
             local_config['current_per_commitment_point'] = get_per_commitment_point_from_seed(secret_seed, ctn).hex()
             local_config['next_per_commitment_point'] = get_per_commitment_point_from_seed(secret_seed, ctn + 1).hex()
         self.data['seed_version'] = 74
+
+    def _convert_version_75(self):
+        if not self._is_upgrade_method_needed(74, 74):
+            return
+        # Some wallet files store the old-style keystore mpk with its '04'
+        # uncompressed-point prefix (130 hex chars). Electrum itself stores
+        # the bare 64-byte X||Y hex string (128 chars; see is_old_mpk), so a
+        # prefixed mpk makes ECPubkey(bfh('04'+mpk)) receive 66 bytes and
+        # wallet loading crashes with InvalidECPointException (#11170).
+        # Strip the prefix here, at the data layer, instead of normalizing
+        # on every use at runtime.
+        keystore = self.data.get('keystore')
+        if isinstance(keystore, dict) and keystore.get('type') == 'old':
+            mpk = keystore.get('mpk')
+            if isinstance(mpk, str) and len(mpk) == 130 and mpk.startswith('04'):
+                keystore['mpk'] = mpk[2:]
+        self.data['seed_version'] = 75
 
     def _convert_imported(self):
         if not self._is_upgrade_method_needed(0, 13):
