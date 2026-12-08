@@ -29,13 +29,13 @@ from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QMenu, QGridLayout, QComboBox, QLineEdit, QDialog, QVBoxLayout, QHeaderView,
     QCheckBox, QTabWidget, QWidget, QLabel, QPushButton, QHBoxLayout,
-    QListWidget, QListWidgetItem,
+    QListWidget, QListWidgetItem, QInputDialog, QMessageBox,
 )
 from PyQt6.QtGui import QIntValidator
 
 from electrum.i18n import _
 from electrum.interface import ServerAddr, PREFERRED_NETWORK_PROTOCOL
-from electrum.network import Network, ProxySettings, is_valid_host, is_valid_port
+from electrum.network import Network, ProxySettings, is_valid_host, is_valid_port, normalize_server_host
 from electrum.logging import get_logger
 from electrum.util import is_valid_websocket_url
 from electrum.gui import messages
@@ -84,6 +84,10 @@ class NodesListWidget(QTreeWidget):
         CONNECTED_SERVER = 1
         DISCONNECTED_SERVER = 2
         TOPLEVEL = 3
+        EXCLUDED_SERVERS_TOPLEVEL = 4
+        EXCLUDED_SERVER = 5
+        BLACKLIST_TOPLEVEL = 6
+        BLACKLIST_ENTRY = 7
 
     followServer = pyqtSignal([ServerAddr], arguments=['server'])
     followChain = pyqtSignal([str], arguments=['chain_id'])
@@ -101,6 +105,8 @@ class NodesListWidget(QTreeWidget):
         if not item:
             return
         item_type = item.data(0, self.ITEMTYPE_ROLE)
+        can_edit_excluded = self.network.config.cv.NETWORK_EXCLUDED_SERVERS.is_modifiable()
+        can_edit_blacklist = self.network.config.cv.NETWORK_SERVER_BLACKLIST_ALLOWED.is_modifiable()
         menu = QMenu()
         if item_type in [self.ItemType.CONNECTED_SERVER, self.ItemType.DISCONNECTED_SERVER]:
             server = item.data(0, self.SERVER_ADDR_ROLE)  # type: ServerAddr
@@ -121,6 +127,8 @@ class NodesListWidget(QTreeWidget):
                 menu.addAction(read_QIcon("bookmark_remove.png"), _("Remove from bookmarks"), lambda: set_bookmark(add=False))
             else:
                 menu.addAction(read_QIcon("bookmark_add.png"), _("Bookmark this server"), lambda: set_bookmark(add=True))
+            if can_edit_excluded:
+                menu.addAction(_("Exclude this server"), lambda: self.set_server_excluded(server.host, add=True))
         elif item_type == self.ItemType.CHAIN:
             chain_id = item.data(0, self.CHAIN_ID_ROLE)
 
@@ -128,9 +136,55 @@ class NodesListWidget(QTreeWidget):
                 self.followChain.emit(chain_id)
 
             menu.addAction(_("Follow this branch"), do_follow_chain)
+        elif item_type == self.ItemType.EXCLUDED_SERVERS_TOPLEVEL and can_edit_excluded:
+            menu.addAction(_("Add server to exclusion list") + "...", self.prompt_for_server_to_exclude)
+        elif item_type == self.ItemType.EXCLUDED_SERVER and can_edit_excluded:
+            host = item.data(0, self.SERVER_ADDR_ROLE)  # type: str
+            menu.addAction(_("Remove from exclusion list"), lambda: self.set_server_excluded(host, add=False))
+        elif item_type == self.ItemType.BLACKLIST_ENTRY and can_edit_blacklist:
+            entry = item.data(0, self.SERVER_ADDR_ROLE)  # type: str
+            if entry in self.network.get_allowed_blacklist_entries():
+                menu.addAction(
+                    _("Block this server again"), lambda: self.set_blacklist_entry_allowed(entry, allowed=False))
+            else:
+                menu.addAction(
+                    _("Allow this server"), lambda: self.set_blacklist_entry_allowed(entry, allowed=True))
         else:
             return
         menu.exec(self.viewport().mapToGlobal(position))
+
+    def set_server_excluded(self, host: str, *, add: bool) -> None:
+        self.network.run_from_another_thread(self.network.set_server_excluded(host, add=add))
+        self.update()
+        # same servers as shown in the list (e.g. no onion servers without a Tor proxy)
+        servers_left = [s for s in self.network.get_interfaces() if not self.network.is_server_excluded(s)]
+        servers_left += self.network.get_disconnected_server_addrs()
+        if add and not servers_left:
+            QMessageBox.warning(
+                self, _("Exclude server"),
+                _("All known servers are excluded now. Electrum will not be able to connect to a server "
+                  "on its own until you remove an entry from the list."))
+
+    def set_blacklist_entry_allowed(self, entry: str, *, allowed: bool) -> None:
+        if allowed:
+            msg = (_("This server is on the blacklist because it was seen acting maliciously towards users.") + "\n\n"
+                   + _("Allow Electrum to connect to {} anyway?").format(entry))
+            if QMessageBox.question(self, _("Allow server"), msg) != QMessageBox.StandardButton.Yes:
+                return
+        self.network.run_from_another_thread(self.network.set_blacklist_entry_allowed(entry, allowed=allowed))
+        self.update()
+
+    def prompt_for_server_to_exclude(self) -> None:
+        text, ok = QInputDialog.getText(
+            self, _("Exclude server"),
+            _("Hostname or IP address of the server to exclude") + ":")
+        if not ok or not text.strip():
+            return
+        host = normalize_server_host(text)
+        if host is None:
+            QMessageBox.warning(self, _("Exclude server"), _("Invalid server address."))
+            return
+        self.set_server_excluded(host, add=True)
 
     def keyPressEvent(self, event):
         if event.key() in [Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter]:
@@ -188,13 +242,39 @@ class NodesListWidget(QTreeWidget):
                 item.setIcon(0, read_QIcon("bookmark.png"))
             disconnected_servers_item.addChild(item)
 
+        # excluded servers
+        excluded_servers_item = QTreeWidgetItem([_("Excluded servers"), ""])
+        excluded_servers_item.setData(0, self.ITEMTYPE_ROLE, self.ItemType.EXCLUDED_SERVERS_TOPLEVEL)
+        excluded_servers_item.setToolTip(0, network.config.cv.NETWORK_EXCLUDED_SERVERS.get_long_desc())
+        for host in network.get_excluded_servers():
+            item = QTreeWidgetItem([host, _("added by you")])
+            item.setData(0, self.ITEMTYPE_ROLE, self.ItemType.EXCLUDED_SERVER)
+            item.setData(0, self.SERVER_ADDR_ROLE, host)
+            excluded_servers_item.addChild(item)
+        blacklist = network.get_server_blacklist()
+        if blacklist:
+            blacklist_item = QTreeWidgetItem([_("Official blacklist") + f" ({len(blacklist)})", ""])
+            blacklist_item.setData(0, self.ITEMTYPE_ROLE, self.ItemType.BLACKLIST_TOPLEVEL)
+            blacklist_item.setToolTip(0, network.config.cv.NETWORK_USE_SERVER_BLACKLIST.get_long_desc())
+            if not network.config.NETWORK_USE_SERVER_BLACKLIST:
+                blacklist_item.setText(1, _("turned off"))
+            allowed_entries = network.get_allowed_blacklist_entries()
+            for entry in blacklist:
+                item = QTreeWidgetItem([entry, _("allowed by you") if entry in allowed_entries else ""])
+                item.setData(0, self.ITEMTYPE_ROLE, self.ItemType.BLACKLIST_ENTRY)
+                item.setData(0, self.SERVER_ADDR_ROLE, entry)
+                blacklist_item.addChild(item)
+            excluded_servers_item.addChild(blacklist_item)
+
         self.addTopLevelItem(connected_servers_item)
         self.addTopLevelItem(disconnected_servers_item)
+        self.addTopLevelItem(excluded_servers_item)
 
         connected_servers_item.setExpanded(True)
         for i in range(connected_servers_item.childCount()):
             connected_servers_item.child(i).setExpanded(True)
         disconnected_servers_item.setExpanded(True)
+        excluded_servers_item.setExpanded(True)
 
         # headers
         h = self.header()
