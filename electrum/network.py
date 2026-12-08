@@ -33,6 +33,7 @@ from typing import (
     Callable, Mapping,
 )
 import copy
+from ipaddress import ip_address
 import functools
 from enum import IntEnum
 from contextlib import nullcontext
@@ -44,7 +45,7 @@ from aiohttp import ClientResponse
 from . import util
 from .util import (
     log_exceptions, ignore_exceptions, OldTaskGroup, make_aiohttp_session,
-    NetworkRetryManager, error_text_str_to_safe_str, detect_tor_socks_proxy
+    NetworkRetryManager, error_text_str_to_safe_str, detect_tor_socks_proxy, is_ip_address
 )
 from . import constants
 from . import dns_hacks
@@ -125,6 +126,72 @@ def filter_version(servers):
 
 def filter_noonion(servers):
     return {k: v for k, v in servers.items() if not k.endswith('.onion')}
+
+
+def normalize_server_host(s: str) -> Optional[str]:
+    """Returns the canonical form of the host part of a server string, or None if it is invalid.
+    Accepts a bare host, "host:port" or "host:port:protocol". IPv6 addresses that
+    are followed by a port must be enclosed in square brackets.
+    """
+    if not isinstance(s, str):
+        return None
+    s = s.strip()
+    try:
+        return ServerAddr(s, 1).host.lower()  # bare host
+    except ValueError:
+        pass
+    server = ServerAddr.from_str_with_inference(s)
+    return server.host.lower() if server else None
+
+
+def normalize_blacklist_entry(s: str) -> Optional[str]:
+    """Returns the canonical form of an entry of the server blacklist, or None if it is invalid.
+    An entry is a host, or "*." followed by a domain name. The latter matches the
+    domain and all its subdomains: "*.example.com" matches "example.com" and "a.example.com".
+    """
+    if not isinstance(s, str):
+        return None
+    s = s.strip().lower()
+    wildcard = s.startswith('*.')
+    host = s[2:] if wildcard else s
+    if not host.isascii():
+        # internationalized domain name: servers can only be reached by the ASCII form
+        try:
+            host = host.encode('idna').decode('ascii')
+        except UnicodeError:
+            return None
+    if not is_valid_host(host):
+        return None
+    if not wildcard:
+        return host
+    # no wildcard for IP addresses or for a whole top-level domain
+    if '.' not in host or is_ip_address(host):
+        return None
+    return '*.' + host
+
+
+class HostMatcher:
+    """Matches hosts against entries in the form of normalize_blacklist_entry."""
+
+    def __init__(self, entries: Iterable[str]):
+        self._entries = frozenset(entries)
+
+    def match(self, host: str) -> Optional[str]:
+        """Returns the entry that matches host, or None."""
+        host = host.lower()
+        if host in self._entries:
+            return host
+        labels = host.split('.')
+        for i in range(len(labels) - 1):
+            pattern = '*.' + '.'.join(labels[i:])
+            if pattern in self._entries:
+                return pattern
+        return None
+
+
+def filter_excluded(servers, excluded_hosts: Iterable[str]):
+    matcher = HostMatcher(excluded_hosts)
+    return {k: v for k, v in servers.items() if matcher.match(k) is None}
 
 
 def filter_protocol(hostmap, *, allowed_protocols: Iterable[str] = None) -> Sequence[ServerAddr]:
@@ -358,6 +425,8 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
         self.proxy = ProxySettings()
         self.is_proxy_tor = None  # type: Optional[bool]  # tri-state. None means unknown.
+        self._server_blacklist = self._read_bundled_server_blacklist()
+        self._hosts_excluded_by_ip_addr = set()  # type: Set[str]  # for this session only
         self._init_parameters_from_config()
 
         self.taskgroup = None
@@ -654,6 +723,7 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         # potentially filter out some
         if self.config.NETWORK_NOONION:
             out = filter_noonion(out)
+        out = filter_excluded(out, self._get_all_excluded_entries())
         return out
 
     def get_disconnected_server_addrs(self) -> Sequence[ServerAddr]:
@@ -693,7 +763,8 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         #       we only give priority to recent_servers up to NUM_STICKY_SERVERS.
         with self.recent_servers_lock:
             recent_servers = list(self._recent_servers)
-        recent_servers = [s for s in recent_servers if s.protocol in self._allowed_protocols]
+        recent_servers = [s for s in recent_servers
+                          if s.protocol in self._allowed_protocols and not self.is_server_excluded(s)]
         if len(connected_servers & set(recent_servers)) < NUM_STICKY_SERVERS:
             for server in recent_servers:
                 if server in connected_servers:
@@ -721,14 +792,29 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             except Exception:
                 self.logger.warning(f'failed to parse server-string ({server!r}); falling back to localhost:1:s.')
                 self.default_server = ServerAddr.from_str("localhost:1:s")
+            if self.is_server_excluded(self.default_server):
+                if self.auto_connect:
+                    self.logger.info(f'server {self.default_server} is on the exclusion list; picking another one.')
+                    self.default_server = self._pick_random_default_server()
+                else:
+                    self.logger.warning(f'server {self.default_server} is on the exclusion list, '
+                                        f'but it was selected explicitly.')
         else:
             # if oneserver is enabled but no server specified then don't pick a random server
             if self.config.NETWORK_ONESERVER:
                 self.logger.warning(f'"oneserver" option enabled, but no "server" defined; falling back to localhost:1:s.')
                 self.default_server = ServerAddr.from_str("localhost:1:s")
             else:
-                self.default_server = pick_random_server(allowed_protocols=self._allowed_protocols)
+                self.default_server = self._pick_random_default_server()
         assert isinstance(self.default_server, ServerAddr), f"invalid type for default_server: {self.default_server!r}"
+
+    def _pick_random_default_server(self) -> ServerAddr:
+        hostmap = filter_excluded(constants.net.DEFAULT_SERVERS, self._get_all_excluded_entries())
+        server = pick_random_server(hostmap, allowed_protocols=self._allowed_protocols)
+        if server is None:
+            self.logger.warning('no usable hardcoded server left to pick from; falling back to localhost:1:s.')
+            server = ServerAddr.from_str("localhost:1:s")
+        return server
 
     def _set_proxy(self, proxy: ProxySettings):
         if self.proxy == proxy:
@@ -793,8 +879,10 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
         proxy_changed = self.proxy != proxy
         oneserver_changed = self.oneserver != net_params.oneserver
-        default_server_changed = self.default_server != server
+        old_default_server = self.default_server
         self._init_parameters_from_config()
+        # note: if auto_connect got enabled, an excluded server gets replaced by _set_default_server
+        default_server_changed = self.default_server != old_default_server
         if not self._was_started:
             return
 
@@ -804,7 +892,7 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
                 await self.stop(full_shutdown=False)
                 await self._start()
             elif default_server_changed:
-                await self.switch_to_interface(server)
+                await self.switch_to_interface(self.default_server)
             else:
                 await self.switch_lagging_interface()
         util.trigger_callback('network_updated')
@@ -829,6 +917,144 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
                 if server_str in bookmarks:
                     bookmarks.remove(server_str)
             self.config.NETWORK_BOOKMARKED_SERVERS = bookmarks
+
+    def get_excluded_servers(self) -> Sequence[str]:
+        """Hosts we never connect to on our own. (see is_server_excluded)"""
+        out = []
+        for host in self.config.NETWORK_EXCLUDED_SERVERS or []:
+            host = normalize_server_host(host)
+            if host and host not in out:
+                out.append(host)
+        return out
+
+    @staticmethod
+    def _read_bundled_server_blacklist() -> Sequence[str]:
+        out = set()
+        for entry in constants.net.SERVER_BLACKLIST:
+            normalized_entry = normalize_blacklist_entry(entry)
+            if normalized_entry is None:
+                _logger.warning(f'ignoring invalid server blacklist entry: {entry!r}')
+                continue
+            out.add(normalized_entry)
+        return sorted(out)
+
+    def get_server_blacklist(self) -> Sequence[str]:
+        """All entries of the server blacklist that ships with Electrum,
+        including the ones the user chose to ignore.
+        """
+        return list(self._server_blacklist)
+
+    def get_allowed_blacklist_entries(self) -> Sequence[str]:
+        """Entries of the server blacklist that the user chose to ignore."""
+        out = []
+        for entry in self.config.NETWORK_SERVER_BLACKLIST_ALLOWED or []:
+            entry = normalize_blacklist_entry(entry)
+            if entry and entry not in out:
+                out.append(entry)
+        return out
+
+    def get_active_blacklist_entries(self) -> Sequence[str]:
+        """Entries of the server blacklist that are in effect."""
+        if not self.config.NETWORK_USE_SERVER_BLACKLIST:
+            return []
+        allowed = set(self.get_allowed_blacklist_entries())
+        return [entry for entry in self._server_blacklist if entry not in allowed]
+
+    def _get_all_excluded_entries(self) -> Sequence[str]:
+        return (list(self.get_excluded_servers()) + list(self.get_active_blacklist_entries())
+                + sorted(self._hosts_excluded_by_ip_addr))
+
+    def check_connected_ip_addr(self, server: ServerAddr, ip_addr: Optional[str]) -> bool:
+        """Called once a direct connection to server is open, with the IP address we are
+        connected to. Returns False, and excludes the host for this session, if that address
+        is blacklisted or excluded by the user.
+        """
+        if not ip_addr or self._is_server_explicitly_selected(server):
+            return True
+        try:
+            ip_addr = ip_address(ip_addr)
+        except ValueError:
+            return True
+        ip_addr = getattr(ip_addr, 'ipv4_mapped', None) or ip_addr
+        if not self.is_server_excluded(str(ip_addr)):
+            return True
+        self.logger.info(f"{server.host} is at {ip_addr}, which is excluded; not using it in this session")
+        self._hosts_excluded_by_ip_addr.add(server.host.lower())
+        return False
+
+    def is_server_excluded(self, server: ServerAddr | str) -> bool:
+        """Whether the host of the server is on the user's exclusion list, or on
+        the server blacklist (and the user did not choose to ignore that entry).
+        The exclusion applies to all ports and protocols of the host.
+        Excluded servers are never picked automatically, but the user can still
+        explicitly select one as the main server (without auto_connect).
+        """
+        host = server.host if isinstance(server, ServerAddr) else server
+        return HostMatcher(self._get_all_excluded_entries()).match(host) is not None
+
+    def _is_server_explicitly_selected(self, server: ServerAddr) -> bool:
+        return not self.auto_connect and server == self.default_server
+
+    async def set_server_excluded(self, host: str, *, add: bool) -> None:
+        """Adds a host to, or removes it from, the exclusion list.
+        Raises ValueError if host is invalid.
+        """
+        normalized_host = normalize_server_host(host)
+        if normalized_host is None:
+            raise ValueError(f"invalid host: {host!r}")
+        with self.config.lock:
+            excluded = list(self.get_excluded_servers())
+            if add:
+                if normalized_host not in excluded:
+                    excluded.append(normalized_host)
+            else:  # remove
+                if normalized_host in excluded:
+                    excluded.remove(normalized_host)
+            self.config.NETWORK_EXCLUDED_SERVERS = excluded
+        if add and self.taskgroup is not None:
+            async with self.restart_lock:
+                await self._disconnect_excluded_servers()
+        util.trigger_callback('network_updated')
+
+    async def set_blacklist_entry_allowed(self, entry: str, *, allowed: bool) -> None:
+        """Lets the user ignore an entry of the server blacklist, or undo that.
+        Raises ValueError if entry is invalid.
+        """
+        normalized_entry = normalize_blacklist_entry(entry)
+        if normalized_entry is None:
+            raise ValueError(f"invalid entry: {entry!r}")
+        with self.config.lock:
+            allowed_entries = list(self.get_allowed_blacklist_entries())
+            if allowed:
+                if normalized_entry not in allowed_entries:
+                    allowed_entries.append(normalized_entry)
+            else:
+                if normalized_entry in allowed_entries:
+                    allowed_entries.remove(normalized_entry)
+            self.config.NETWORK_SERVER_BLACKLIST_ALLOWED = allowed_entries
+        if not allowed and self.taskgroup is not None:
+            async with self.restart_lock:
+                await self._disconnect_excluded_servers()
+        util.trigger_callback('network_updated')
+
+    async def _disconnect_excluded_servers(self) -> None:
+        with self.interfaces_lock:
+            interfaces = list(self.interfaces.values())
+        for iface in interfaces:
+            if iface.server == self.default_server:
+                continue  # handled below
+            if self.is_server_excluded(iface.server):
+                self.logger.info(f"disconnecting from {iface.server}: on the exclusion list")
+                await self.taskgroup.spawn(self._close_interface(iface))
+        if self.auto_connect and self.is_server_excluded(self.default_server):
+            # move the main interface to another server
+            candidates = [s for s in self.get_interfaces() if not self.is_server_excluded(s)]
+            if candidates:
+                server = random.choice(candidates)
+            else:
+                server = self._get_next_server_to_try() or self._pick_random_default_server()
+            self.logger.info(f"main server {self.default_server} is on the exclusion list; switching to {server}")
+            await self.switch_to_interface(server)
 
     async def _switch_to_random_interface(self):
         '''Switch to a random connected server other than the current one'''
@@ -1005,6 +1231,11 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             await interface.close()
             return
         else:
+            if self.is_server_excluded(server) and not self._is_server_explicitly_selected(server):
+                # the server got excluded while we were connecting to it
+                self.logger.info(f"closing iface {server}: on the exclusion list")
+                await interface.close()
+                return
             with self.interfaces_lock:
                 assert server not in self.interfaces
                 self.interfaces[server] = interface

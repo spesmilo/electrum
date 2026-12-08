@@ -108,6 +108,21 @@ class AbstractNet:
             cls._cached_default_servers = d
         return copy.deepcopy(cls._cached_default_servers)
 
+    _cached_server_blacklist = None
+    @classproperty
+    def SERVER_BLACKLIST(cls) -> Sequence[str]:
+        """Servers known to be malicious.
+        A copy of https://github.com/spesmilo/electrum-server-blacklist
+        """
+        if cls._cached_server_blacklist is None:
+            default_file = [] if cls.TESTNET else None  # for mainnet we hard-fail if the file is missing.
+            lst = read_json(os.path.join('chains', cls.NET_NAME, 'server_blacklist.json'), default_file)
+            # sanity check
+            assert isinstance(lst, list), 'server_blacklist.json is not a list'
+            assert all(isinstance(x, str) for x in lst), 'non-str values in server_blacklist.json'
+            cls._cached_server_blacklist = lst
+        return list(cls._cached_server_blacklist)
+
     _cached_fallback_lnnodes = None
     @classproperty
     def FALLBACK_LN_NODES(cls) -> Sequence[LNPeerAddr]:

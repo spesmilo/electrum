@@ -74,6 +74,8 @@ class ToyNetwork:
         return 10
     def check_interface_against_healthy_spread_of_connected_servers(self, iface_to_check: Interface) -> bool:
         return True
+    def check_connected_ip_addr(self, server, ip_addr) -> bool:
+        return True
     def update_fee_estimates(self, *, fee_est: dict[int, int] = None):
         pass
     async def switch_unwanted_fork_interface(self):

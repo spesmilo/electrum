@@ -1045,6 +1045,8 @@ class Interface(Logger):
             start = time.perf_counter()
             self.session = session  # type: NotificationSession
             self.session.set_default_timeout(self.network.get_network_timeout_seconds(NetworkTimeout.Generic))
+            if not self._is_connected_ip_addr_allowed():
+                raise GracefulDisconnect('the IP address of the server is excluded')
             client_prange = [version.PROTOCOL_VERSION_MIN, version.PROTOCOL_VERSION_MAX]
             try:
                 ver = await session.send_request('server.version', [self.client_name(), client_prange])
@@ -1388,6 +1390,13 @@ class Interface(Logger):
         peer_addr = session.remote_address()
         if not peer_addr: return None
         return str(peer_addr.host)
+
+    def _is_connected_ip_addr_allowed(self) -> bool:
+        # The address is the socket's peer address: we never resolve the host name ourselves.
+        # Through a proxy (e.g. Tor), the peer is the proxy, so there is nothing to check.
+        if self.proxy is not None:
+            return True
+        return self.network.check_connected_ip_addr(self.server, self.ip_addr())
 
     def bucket_based_on_ipaddress(self) -> str:
         def do_bucket():

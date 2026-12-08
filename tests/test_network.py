@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from typing import List
 
@@ -9,11 +10,14 @@ from electrum import constants
 from electrum.simple_config import SimpleConfig
 from electrum.blockchain import BlockchainManager
 from electrum.interface import Interface, ServerAddr, ChainResolutionMode
-from electrum.network import Network
+from electrum.network import (
+    Network, normalize_server_host, filter_excluded, normalize_blacklist_entry, HostMatcher,
+)
 from electrum.crypto import sha256
 from electrum.logging import Logger
 from electrum.util import OldTaskGroup
 from electrum import util
+from electrum import network as network_module
 
 from . import ElectrumTestCase
 from . import test_blockchain
@@ -316,6 +320,400 @@ class TestHeaderChainResolution(ElectrumTestCase):
         await network.switch_lagging_interface()
         self.assertEqual(fork, stuck_iface.blockchain)
         self.assertEqual(good_iface, network.interface)
+
+
+class TestServerExclusionList(ElectrumTestCase):
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.config = SimpleConfig({'electrum_path': self.electrum_path})
+        self.known_hosts = sorted(
+            host for host, portmap in constants.net.DEFAULT_SERVERS.items() if 's' in portmap)
+        assert len(self.known_hosts) >= 3
+
+    def tearDown(self):
+        network_module._INSTANCE = None
+        super().tearDown()
+
+    def _create_network(self) -> Network:
+        network_module._INSTANCE = None
+        return Network(self.config)
+
+    def test_normalize_server_host(self):
+        self.assertEqual("electrum.example.com", normalize_server_host("electrum.example.com"))
+        self.assertEqual("electrum.example.com", normalize_server_host("  Electrum.Example.COM "))
+        self.assertEqual("electrum.example.com", normalize_server_host("electrum.example.com:50002"))
+        self.assertEqual("electrum.example.com", normalize_server_host("electrum.example.com:50001:t"))
+        self.assertEqual("192.168.1.5", normalize_server_host("192.168.1.5"))
+        self.assertEqual("192.168.1.5", normalize_server_host("192.168.1.5:50002:s"))
+        self.assertEqual("2001:db8::1", normalize_server_host("2001:DB8::1"))
+        self.assertEqual("2001:db8::1", normalize_server_host("[2001:db8::1]"))
+        self.assertEqual("2001:db8::1", normalize_server_host("[2001:db8::1]:50002"))
+        self.assertEqual("2001:db8::1", normalize_server_host("[2001:db8::1]:50002:s"))
+        self.assertIsNone(normalize_server_host(""))
+        self.assertIsNone(normalize_server_host("   "))
+        self.assertIsNone(normalize_server_host("not a host"))
+        self.assertIsNone(normalize_server_host("electrum.example.com:notaport"))
+        self.assertIsNone(normalize_server_host(None))
+
+    def test_filter_excluded(self):
+        hostmap = {
+            "a.example.com": {"s": "50002"},
+            "B.example.com": {"s": "50002", "t": "50001"},
+            "c.example.com": {"t": "50001"},
+        }
+        self.assertEqual(hostmap, filter_excluded(hostmap, []))
+        self.assertEqual(
+            {"a.example.com": {"s": "50002"}},
+            filter_excluded(hostmap, ["b.example.com", "c.example.com", "d.example.com"]))
+
+    async def test_exclusion_list_is_stored_in_config(self):
+        network = self._create_network()
+        self.assertEqual([], network.get_excluded_servers())
+        self.assertFalse(network.is_server_excluded("a.example.com"))
+
+        await network.set_server_excluded("A.example.com:50002:s", add=True)
+        await network.set_server_excluded("a.example.com", add=True)  # duplicate
+        await network.set_server_excluded("b.example.com", add=True)
+        self.assertEqual(["a.example.com", "b.example.com"], self.config.NETWORK_EXCLUDED_SERVERS)
+        self.assertEqual(["a.example.com", "b.example.com"], network.get_excluded_servers())
+        # all ports and protocols of the host are excluded
+        self.assertTrue(network.is_server_excluded("a.example.com"))
+        self.assertTrue(network.is_server_excluded(ServerAddr.from_str("a.example.com:50002:s")))
+        self.assertTrue(network.is_server_excluded(ServerAddr.from_str("A.example.com:50001:t")))
+        self.assertFalse(network.is_server_excluded(ServerAddr.from_str("c.example.com:50002:s")))
+
+        await network.set_server_excluded("a.example.com:50001:t", add=False)
+        await network.set_server_excluded("c.example.com", add=False)  # was not in list
+        self.assertEqual(["b.example.com"], self.config.NETWORK_EXCLUDED_SERVERS)
+        self.assertFalse(network.is_server_excluded("a.example.com"))
+
+        with self.assertRaises(ValueError):
+            await network.set_server_excluded("not a host", add=True)
+        self.assertEqual(["b.example.com"], self.config.NETWORK_EXCLUDED_SERVERS)
+
+    async def test_invalid_entries_in_config_are_ignored(self):
+        self.config.NETWORK_EXCLUDED_SERVERS = ["A.example.com", "not a host", 5, "a.example.com:50002:s"]
+        network = self._create_network()
+        self.assertEqual(["a.example.com"], network.get_excluded_servers())
+
+    async def test_get_servers_skips_excluded(self):
+        excluded_host, other_host = self.known_hosts[:2]
+        self.config.NETWORK_EXCLUDED_SERVERS = [excluded_host, "bookmarked.example.com", "recent.example.com"]
+        self.config.NETWORK_BOOKMARKED_SERVERS = ["bookmarked.example.com:50002:s"]
+        network = self._create_network()
+        network._recent_servers = [ServerAddr.from_str("recent.example.com:50002:s")]
+        network.server_peers = {"peer.example.com": {"s": "50002"}}
+        hostmap = network.get_servers()
+        self.assertNotIn(excluded_host, hostmap)
+        self.assertNotIn("bookmarked.example.com", hostmap)
+        self.assertNotIn("recent.example.com", hostmap)
+        self.assertIn(other_host, hostmap)
+
+        await network.set_server_excluded(excluded_host, add=False)
+        self.assertIn(excluded_host, network.get_servers())
+
+    async def test_entry_with_port_excludes_all_ports_of_host(self):
+        network = self._create_network()
+        network._recent_servers = [
+            ServerAddr.from_str("peer.example.com:50002:s"), ServerAddr.from_str("peer.example.com:50001:t")]
+        network._allowed_protocols = {"s", "t"}
+        self.assertEqual({"s": "50002", "t": "50001"}, network.get_servers()["peer.example.com"])
+
+        await network.set_server_excluded("peer.example.com:50002:s", add=True)
+        self.assertEqual(["peer.example.com"], self.config.NETWORK_EXCLUDED_SERVERS)
+        self.assertNotIn("peer.example.com", network.get_servers())
+        for server_str in ("peer.example.com:50002:s", "peer.example.com:50001:t", "peer.example.com:12345:s"):
+            self.assertTrue(network.is_server_excluded(ServerAddr.from_str(server_str)))
+        # the recently used servers on both ports of that host are not picked anymore
+        for _ in range(20):
+            self.assertNotEqual("peer.example.com", network._get_next_server_to_try().host)
+
+    async def test_next_server_to_try_is_never_excluded(self):
+        allowed_host = self.known_hosts[0]
+        excluded_recent_server = ServerAddr.from_str("recent.example.com:50002:s")
+        self.config.NETWORK_EXCLUDED_SERVERS = self.known_hosts[1:] + [excluded_recent_server.host]
+        network = self._create_network()
+        # recently used servers are tried first, unless they are excluded:
+        network._recent_servers = [excluded_recent_server]
+        for _ in range(20):
+            server = network._get_next_server_to_try()
+            self.assertEqual(allowed_host, server.host)
+
+        await network.set_server_excluded(allowed_host, add=True)
+        self.assertIsNone(network._get_next_server_to_try())
+
+        await network.set_server_excluded(excluded_recent_server.host, add=False)
+        self.assertEqual(excluded_recent_server, network._get_next_server_to_try())
+
+    async def test_default_server_with_auto_connect_is_not_excluded(self):
+        excluded_server = ServerAddr(self.known_hosts[0], 50002, protocol="s")
+        self.config.NETWORK_EXCLUDED_SERVERS = self.known_hosts[:-1]
+        self.config.NETWORK_AUTO_CONNECT = True
+        # the main server that was used the last time:
+        self.config.NETWORK_SERVER = str(excluded_server)
+        network = self._create_network()
+        self.assertEqual(self.known_hosts[-1], network.default_server.host)
+        # same if no server is set in the config:
+        self.config.NETWORK_SERVER = None
+        network = self._create_network()
+        self.assertEqual(self.known_hosts[-1], network.default_server.host)
+
+    async def test_default_server_with_auto_connect_when_all_are_excluded(self):
+        self.config.NETWORK_EXCLUDED_SERVERS = self.known_hosts
+        self.config.NETWORK_AUTO_CONNECT = True
+        self.config.NETWORK_SERVER = str(ServerAddr(self.known_hosts[0], 50002, protocol="s"))
+        network = self._create_network()
+        self.assertEqual(ServerAddr.from_str("localhost:1:s"), network.default_server)
+
+    async def test_explicitly_selected_server_can_be_excluded(self):
+        excluded_server = ServerAddr(self.known_hosts[0], 50002, protocol="s")
+        self.config.NETWORK_EXCLUDED_SERVERS = [excluded_server.host]
+        self.config.NETWORK_SERVER = str(excluded_server)
+        for oneserver in (False, True):
+            with self.subTest(oneserver=oneserver):
+                self.config.NETWORK_AUTO_CONNECT = False
+                self.config.NETWORK_ONESERVER = oneserver
+                network = self._create_network()
+                self.assertEqual(excluded_server, network.default_server)
+
+    async def test_enabling_auto_connect_replaces_excluded_server(self):
+        excluded_server = ServerAddr(self.known_hosts[0], 50002, protocol="s")
+        self.config.NETWORK_EXCLUDED_SERVERS = self.known_hosts[:-1]
+        self.config.NETWORK_AUTO_CONNECT = False
+        self.config.NETWORK_SERVER = str(excluded_server)
+        network = self._create_network()
+        self.assertEqual(excluded_server, network.default_server)
+
+        net_params = network.get_parameters()._replace(auto_connect=True)
+        await network.set_parameters(net_params)
+        self.assertEqual(self.known_hosts[-1], network.default_server.host)
+
+    def _mock_connections(self, network: Network, servers: List[ServerAddr]):
+        """Pretend that network is connected to servers, the first one being the main server."""
+        class FakeInterface:
+            def __init__(self, server):
+                self.server = server
+        closed = []  # type: List[ServerAddr]
+        switched_to = []  # type: List[ServerAddr]
+        async def close_interface(iface):
+            closed.append(iface.server)
+            network.interfaces.pop(iface.server, None)
+        async def switch_to_interface(server):
+            switched_to.append(server)
+            network.default_server = server
+        network.taskgroup = OldTaskGroup()
+        network.interfaces = {server: FakeInterface(server) for server in servers}
+        network.default_server = servers[0]
+        network._close_interface = close_interface
+        network.switch_to_interface = switch_to_interface
+        return closed, switched_to
+
+    async def test_excluding_connected_servers_with_auto_connect(self):
+        self.config.NETWORK_AUTO_CONNECT = True
+        network = self._create_network()
+        main_server, server2, server3 = [ServerAddr(host, 50002, protocol="s") for host in self.known_hosts[:3]]
+        closed, switched_to = self._mock_connections(network, [main_server, server2, server3])
+
+        await network.set_server_excluded(server2.host, add=True)
+        await asyncio.sleep(0)
+        self.assertEqual([server2], closed)
+        self.assertEqual([], switched_to)
+        # excluding the main server makes us switch to another connected server
+        await network.set_server_excluded(main_server.host, add=True)
+        await asyncio.sleep(0)
+        self.assertEqual([server3], switched_to)
+        # removing from the list does not touch connections
+        await network.set_server_excluded(main_server.host, add=False)
+        await asyncio.sleep(0)
+        self.assertEqual([server2], closed)
+        self.assertEqual([server3], switched_to)
+
+    async def test_excluding_only_connected_server_with_auto_connect(self):
+        self.config.NETWORK_AUTO_CONNECT = True
+        self.config.NETWORK_EXCLUDED_SERVERS = self.known_hosts[2:]
+        network = self._create_network()
+        main_server, other_server = [ServerAddr(host, 50002, protocol="s") for host in self.known_hosts[:2]]
+        closed, switched_to = self._mock_connections(network, [main_server])
+
+        await network.set_server_excluded(main_server.host, add=True)
+        await asyncio.sleep(0)
+        # we start connecting to a server that is not excluded
+        self.assertEqual([other_server], switched_to)
+
+    async def test_excluding_connected_servers_without_auto_connect(self):
+        self.config.NETWORK_AUTO_CONNECT = False
+        network = self._create_network()
+        main_server, server2, server3 = [ServerAddr(host, 50002, protocol="s") for host in self.known_hosts[:3]]
+        closed, switched_to = self._mock_connections(network, [main_server, server2, server3])
+
+        await network.set_server_excluded(server2.host, add=True)
+        await asyncio.sleep(0)
+        # the main server was explicitly selected by the user, so we keep using it
+        await network.set_server_excluded(main_server.host, add=True)
+        await asyncio.sleep(0)
+        self.assertEqual([server2], closed)
+        self.assertEqual([], switched_to)
+
+
+    # server blacklist (shipped with Electrum)
+
+    def _create_network_with_blacklist(self, entries: List[str]) -> Network:
+        with mock.patch.object(constants.net, '_cached_server_blacklist', entries):
+            return self._create_network()
+
+    def test_normalize_blacklist_entry(self):
+        self.assertEqual("bad.example.com", normalize_blacklist_entry(" Bad.Example.com "))
+        self.assertEqual("*.example.com", normalize_blacklist_entry("*.Example.com"))
+        self.assertEqual("*.a.example.co.uk", normalize_blacklist_entry("*.a.example.co.uk"))
+        self.assertEqual("203.0.113.7", normalize_blacklist_entry("203.0.113.7"))
+        self.assertEqual("2001:db8::1", normalize_blacklist_entry("2001:DB8::1"))
+        self.assertEqual("xn--alimentosnario-2nb.com", normalize_blacklist_entry("alimentosnariño.com"))
+        self.assertEqual("*.xn--alimentosnario-2nb.com", normalize_blacklist_entry("*.alimentosnariño.com"))
+        for entry in ("", "*", "*.", "*.com", "*.203.0.113.7", "a.*.example.com",
+                      "not a host", "*.not a host", None, 5):
+            with self.subTest(entry=entry):
+                self.assertIsNone(normalize_blacklist_entry(entry))
+
+    def test_host_matcher(self):
+        matcher = HostMatcher(["*.example.com", "bad.example.org", "203.0.113.7"])
+        self.assertEqual("*.example.com", matcher.match("example.com"))
+        self.assertEqual("*.example.com", matcher.match("a.example.com"))
+        self.assertEqual("*.example.com", matcher.match("a.b.Example.COM"))
+        self.assertEqual("bad.example.org", matcher.match("BAD.example.org"))
+        self.assertEqual("203.0.113.7", matcher.match("203.0.113.7"))
+        for host in ("notexample.com", "example.com.evil.net", "example.org",
+                     "a.bad.example.org", "203.0.113.70", "com"):
+            with self.subTest(host=host):
+                self.assertIsNone(matcher.match(host))
+        self.assertEqual(
+            {"other.example.net": {"s": "50002"}},
+            filter_excluded({"a.example.com": {"s": "50002"}, "other.example.net": {"s": "50002"}}, ["*.example.com"]))
+
+    def test_shipped_blacklist_is_valid(self):
+        for net in (constants.BitcoinMainnet, constants.BitcoinTestnet, constants.BitcoinTestnet4):
+            with self.subTest(net=net.NET_NAME):
+                entries = net.SERVER_BLACKLIST
+                if net is constants.BitcoinMainnet:
+                    self.assertGreater(len(entries), 0)
+                for entry in entries:
+                    self.assertIsNotNone(normalize_blacklist_entry(entry), entry)
+                # a hardcoded server on the blacklist should be removed from servers.json
+                matcher = HostMatcher(normalize_blacklist_entry(entry) for entry in entries)
+                for host in net.DEFAULT_SERVERS:
+                    self.assertIsNone(matcher.match(host), host)
+
+    async def test_blacklisted_servers_are_excluded(self):
+        bad_host = self.known_hosts[0]
+        network = self._create_network_with_blacklist(["*.example.com", bad_host, "not a host"])
+        self.assertEqual(sorted(["*.example.com", bad_host]), network.get_server_blacklist())
+        self.assertEqual([], network.get_excluded_servers())  # the user's own list is separate
+        network._recent_servers = [
+            ServerAddr.from_str("peer.example.com:50002:s"), ServerAddr.from_str("peer.example.net:50002:s")]
+        hostmap = network.get_servers()
+        self.assertNotIn(bad_host, hostmap)
+        self.assertNotIn("peer.example.com", hostmap)
+        self.assertIn("peer.example.net", hostmap)
+        self.assertTrue(network.is_server_excluded(ServerAddr.from_str("a.b.example.com:50001:t")))
+        for _ in range(20):
+            self.assertNotEqual(bad_host, network._get_next_server_to_try().host)
+
+    async def test_default_server_with_auto_connect_is_not_blacklisted(self):
+        blacklisted_server = ServerAddr(self.known_hosts[0], 50002, protocol="s")
+        self.config.NETWORK_AUTO_CONNECT = True
+        self.config.NETWORK_SERVER = str(blacklisted_server)
+        network = self._create_network_with_blacklist([blacklisted_server.host])
+        self.assertNotEqual(blacklisted_server.host, network.default_server.host)
+        # but the user can still select it explicitly
+        self.config.NETWORK_AUTO_CONNECT = False
+        network = self._create_network_with_blacklist([blacklisted_server.host])
+        self.assertEqual(blacklisted_server, network.default_server)
+
+    async def test_user_can_ignore_blacklist_entries(self):
+        network = self._create_network_with_blacklist(["*.example.com", "bad.example.org"])
+        self.assertTrue(network.is_server_excluded("a.example.com"))
+        await network.set_blacklist_entry_allowed("*.Example.com", allowed=True)
+        self.assertEqual(["*.example.com"], self.config.NETWORK_SERVER_BLACKLIST_ALLOWED)
+        self.assertEqual(["*.example.com"], network.get_allowed_blacklist_entries())
+        self.assertEqual(["bad.example.org"], network.get_active_blacklist_entries())
+        self.assertFalse(network.is_server_excluded("a.example.com"))
+        self.assertTrue(network.is_server_excluded("bad.example.org"))
+        # still listed, so the GUI can offer to block it again
+        self.assertEqual(["*.example.com", "bad.example.org"], network.get_server_blacklist())
+        # the user's own list still applies
+        await network.set_server_excluded("a.example.com", add=True)
+        self.assertTrue(network.is_server_excluded("a.example.com"))
+        self.assertFalse(network.is_server_excluded("b.example.com"))
+
+        await network.set_blacklist_entry_allowed("*.example.com", allowed=False)
+        self.assertEqual([], self.config.NETWORK_SERVER_BLACKLIST_ALLOWED)
+        self.assertTrue(network.is_server_excluded("b.example.com"))
+        with self.assertRaises(ValueError):
+            await network.set_blacklist_entry_allowed("*.com", allowed=True)
+
+    async def test_blacklist_can_be_turned_off(self):
+        self.config.NETWORK_USE_SERVER_BLACKLIST = False
+        network = self._create_network_with_blacklist(["*.example.com"])
+        self.assertEqual([], network.get_active_blacklist_entries())
+        self.assertFalse(network.is_server_excluded("a.example.com"))
+        self.config.NETWORK_USE_SERVER_BLACKLIST = True
+        self.assertTrue(network.is_server_excluded("a.example.com"))
+
+    async def test_blocking_blacklist_entry_again_drops_connections(self):
+        self.config.NETWORK_AUTO_CONNECT = True
+        bad_host = self.known_hosts[1]
+        self.config.NETWORK_SERVER_BLACKLIST_ALLOWED = [bad_host]
+        network = self._create_network_with_blacklist([bad_host])
+        main_server, server2, server3 = [ServerAddr(host, 50002, protocol="s") for host in self.known_hosts[:3]]
+        closed, switched_to = self._mock_connections(network, [main_server, server2, server3])
+        await network.set_blacklist_entry_allowed(bad_host, allowed=False)
+        await asyncio.sleep(0)
+        self.assertEqual([server2], closed)
+        self.assertEqual([], switched_to)
+
+
+    async def test_connected_ip_addr_is_checked(self):
+        # the host name is not listed, but the address it resolved to is
+        server = ServerAddr.from_str("innocent.example.com:50002:s")
+        self.config.NETWORK_EXCLUDED_SERVERS = ["198.51.100.9"]
+        self.config.NETWORK_AUTO_CONNECT = True
+        network = self._create_network_with_blacklist(["203.0.113.7"])
+        self.assertFalse(network.is_server_excluded(server))
+        iface = SimpleNamespace(proxy=None, network=network, server=server, ip_addr=lambda: "203.0.113.7")
+        self.assertFalse(Interface._is_connected_ip_addr_allowed(iface))
+        # the host is now excluded for this session (not saved in the config)
+        self.assertTrue(network.is_server_excluded(server))
+        self.assertEqual(["198.51.100.9"], self.config.NETWORK_EXCLUDED_SERVERS)
+        for ip_addr in ("198.51.100.9", "::ffff:198.51.100.9"):  # user list, also as IPv4-mapped IPv6
+            with self.subTest(ip_addr=ip_addr):
+                other = ServerAddr.from_str("other.example.com:50002:s")
+                iface = SimpleNamespace(
+                    proxy=None, network=network, server=other, ip_addr=lambda ip_addr=ip_addr: ip_addr)
+                self.assertFalse(Interface._is_connected_ip_addr_allowed(iface))
+                network._hosts_excluded_by_ip_addr.clear()
+        # an address that is not listed, or one the user allowed, is fine
+        await network.set_blacklist_entry_allowed("203.0.113.7", allowed=True)
+        for ip_addr in ("203.0.113.7", "192.0.2.1", None):
+            with self.subTest(ip_addr=ip_addr):
+                iface = SimpleNamespace(
+                    proxy=None, network=network, server=server, ip_addr=lambda ip_addr=ip_addr: ip_addr)
+                self.assertTrue(Interface._is_connected_ip_addr_allowed(iface))
+
+    async def test_connected_ip_addr_is_not_checked_through_proxy(self):
+        server = ServerAddr.from_str("innocent.example.com:50002:s")
+        network = self._create_network_with_blacklist(["203.0.113.7"])
+        # through a proxy, the peer address is the proxy's: nothing to check
+        iface = SimpleNamespace(proxy=object(), network=network, server=server, ip_addr=lambda: "203.0.113.7")
+        self.assertTrue(Interface._is_connected_ip_addr_allowed(iface))
+        self.assertFalse(network.is_server_excluded(server))
+
+    async def test_connected_ip_addr_of_explicitly_selected_server(self):
+        server = ServerAddr.from_str("innocent.example.com:50002:s")
+        self.config.NETWORK_AUTO_CONNECT = False
+        self.config.NETWORK_SERVER = str(server)
+        network = self._create_network_with_blacklist(["203.0.113.7"])
+        iface = SimpleNamespace(proxy=None, network=network, server=server, ip_addr=lambda: "203.0.113.7")
+        self.assertTrue(Interface._is_connected_ip_addr_allowed(iface))
 
 
 if __name__ == "__main__":

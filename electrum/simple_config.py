@@ -670,6 +670,24 @@ class SimpleConfig(Logger):
         #   Double that due to our JSON-RPC hex-encoding, plus overhead, that's 8+ MB.
     NETWORK_TIMEOUT = ConfigVar('network_timeout', default=None, type_=int)
     NETWORK_BOOKMARKED_SERVERS = ConfigVar('network_bookmarked_servers', default=None)
+    NETWORK_EXCLUDED_SERVERS = ConfigVar(
+        'network_excluded_servers', default=None,
+        short_desc=lambda: _('Excluded servers'),
+        long_desc=lambda: _(
+            "List of servers (hostnames or IP addresses) that Electrum will never connect to on its own. "
+            "A server on this list is only used if you explicitly select it as your server."),
+    )
+    NETWORK_USE_SERVER_BLACKLIST = ConfigVar(
+        'network_use_server_blacklist', default=True, type_=bool,
+        short_desc=lambda: _('Use server blacklist'),
+        long_desc=lambda: _(
+            "Electrum ships with a list of servers that were seen acting maliciously towards users. "
+            "Servers on this list are treated like the ones you excluded yourself."),
+    )
+    NETWORK_SERVER_BLACKLIST_ALLOWED = ConfigVar(
+        'network_server_blacklist_allowed', default=None,
+        long_desc=lambda: _("Entries of the server blacklist that you chose to ignore."),
+    )
 
     WALLET_MERGE_DUPLICATE_OUTPUTS = ConfigVar(
         'wallet_merge_duplicate_outputs', default=False, type_=bool,
