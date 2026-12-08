@@ -23,6 +23,7 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import asyncio
 from enum import IntEnum
 
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
@@ -37,7 +38,7 @@ from electrum.i18n import _
 from electrum.interface import ServerAddr, PREFERRED_NETWORK_PROTOCOL
 from electrum.network import Network, ProxySettings, is_valid_host, is_valid_port, normalize_server_host
 from electrum.logging import get_logger
-from electrum.util import is_valid_websocket_url
+from electrum.util import is_valid_websocket_url, format_time
 from electrum.gui import messages
 
 from electrum.gui.common_qt.util import QtEventListener, qt_event_listener
@@ -258,6 +259,8 @@ class NodesListWidget(QTreeWidget):
             blacklist_item.setToolTip(0, network.config.cv.NETWORK_USE_SERVER_BLACKLIST.get_long_desc())
             if not network.config.NETWORK_USE_SERVER_BLACKLIST:
                 blacklist_item.setText(1, _("turned off"))
+            elif updated_at := network.get_server_blacklist_updated_at():
+                blacklist_item.setText(1, _("updated {}").format(format_time(updated_at)))
             allowed_entries = network.get_allowed_blacklist_entries()
             for entry in blacklist:
                 item = QTreeWidgetItem([entry, _("allowed by you") if entry in allowed_entries else ""])
@@ -509,8 +512,24 @@ class ServerWidget(QWidget, QtEventListener):
         self.nodes_list_widget.setServer.connect(do_set_server)
 
         self.layout().addWidget(self.nodes_list_widget)
+
+        cv = self.config.cv.NETWORK_UPDATE_SERVER_BLACKLIST
+        self.update_blacklist_cb = QCheckBox(cv.get_short_desc())
+        self.update_blacklist_cb.setChecked(cv.get())
+        self.update_blacklist_cb.setEnabled(cv.is_modifiable())
+        self.update_blacklist_cb.toggled.connect(self.on_update_blacklist_toggled)
+        hbox = QHBoxLayout()
+        hbox.addWidget(self.update_blacklist_cb)
+        hbox.addStretch()
+        hbox.addWidget(HelpButton(cv.get_long_desc()))
+        self.layout().addLayout(hbox)
         # callbacks are registered in showEvent. There is no hideEvent if we get destroyed while shown.
         self.destroyed.connect(lambda: self.unregister_callbacks())
+
+    def on_update_blacklist_toggled(self, checked: bool):
+        self.config.NETWORK_UPDATE_SERVER_BLACKLIST = checked
+        if checked and self.network._is_server_blacklist_update_due():
+            asyncio.run_coroutine_threadsafe(self.network.update_server_blacklist(), self.network.asyncio_loop)
 
     def showEvent(self, event):
         # gets called every time the ServerWidget is shown, when opening it and when
