@@ -27,7 +27,7 @@ import json
 import copy
 from collections import defaultdict
 from typing import (Dict, Optional, List, Tuple, Set, Iterable, NamedTuple, Sequence, TYPE_CHECKING,
-                    Union, AbstractSet)
+                    Union, AbstractSet, Mapping)
 import time
 from functools import partial
 import dataclasses
@@ -1946,8 +1946,9 @@ class WalletDB(JsonDB):
         self.history.pop(addr, None)
 
     @locked
-    def list_verified_tx(self) -> Sequence[str]:
-        return list(self.verified_tx.keys())
+    def list_verified_tx(self) -> Mapping[str, TxMinedInfo]:
+        return {txid: self.get_verified_tx(txid)
+                for txid in self.verified_tx.keys()}
 
     @locked
     def get_verified_tx(self, txid: str) -> Optional[TxMinedInfo]:

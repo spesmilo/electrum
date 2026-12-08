@@ -806,7 +806,7 @@ class Interface(Logger):
         assert self.tip_header
         chain = self.bc_mgr.check_header(self.tip_header)
         if not chain:
-            self._blockchain = self.bc_mgr.get_best_chain()
+            self._blockchain = self.bc_mgr.get_best_chain()  # FIXME would be cleaner to leave as None
         else:
             self._blockchain = chain
         assert self._blockchain is not None
