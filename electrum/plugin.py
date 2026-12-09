@@ -1930,8 +1930,11 @@ class DeviceMgr(ThreadJob):
             except UserCancelled:
                 pass
         if allow_user_interaction:
-            # now do manual selections
+            # now do manual selections, for the keystores that are not paired now. Getting the client of a paired
+            # one again would only talk to its device again.
             for ks in keystores:
+                if self.get_bound_client(ks) is not None:
+                    continue
                 try:
                     ks.get_client(
                         force_pair=True,
