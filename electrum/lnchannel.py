@@ -249,14 +249,14 @@ class AbstractChannel(Logger, ABC):
         if (funding_item := self.get_funding_height()) is None:
             return True
         funding_txid, funding_height, funding_timestamp = funding_item
-        if self.lnworker.wallet.adb.get_transaction(funding_txid) is None:
+        if self.lnworker.wallet.db.get_transaction(funding_txid) is None:
             return True
         # check we have closing tx
         # note: tx might not be directly related to the wallet, e.g. local-fclose
         if (closing_item := self.get_closing_height()) is None:
             return True
         closing_txid, closing_height, closing_timestamp = closing_item
-        if self.lnworker.wallet.adb.get_transaction(closing_txid) is None:
+        if self.lnworker.wallet.db.get_transaction(closing_txid) is None:
             return True
         return False
 
@@ -480,7 +480,7 @@ class AbstractChannel(Logger, ABC):
 
     def get_funding_tx(self) -> Optional[Transaction]:
         funding_txid = self.funding_outpoint.txid
-        return self.lnworker.lnwatcher.adb.get_transaction(funding_txid)
+        return self.lnworker.wallet.db.get_transaction(funding_txid)
 
     @abstractmethod
     def get_sweep_address(self) -> str:
@@ -2079,7 +2079,7 @@ class Channel(AbstractChannel):
             return False
         assert conf > 0 or self.is_zeroconf()
         # check funding_tx amount and script
-        funding_tx = self.lnworker.lnwatcher.adb.get_transaction(funding_txid)
+        funding_tx = self.lnworker.wallet.db.get_transaction(funding_txid)
         if not funding_tx:
             self.logger.info(f"no funding_tx {funding_txid}")
             return False

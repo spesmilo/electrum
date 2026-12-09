@@ -187,7 +187,7 @@ class TxBatcher(Logger):
 
     def is_sweeps_only_tx(self, txid: str) -> bool:
         """Whether txid is a tx of a batch for an anchor or contested inputs."""
-        tx = self.wallet.adb.get_transaction(txid)
+        tx = self.wallet.adb.db.get_transaction(txid)
         return any(b._sweeps_only and b.is_mine(txid) and not b._is_cpfp_of_mined_ctxs(tx) for b in list(self.tx_batches.values()))
 
     async def run_batch(self, key: str, batch: 'TxBatch') -> None:
@@ -507,7 +507,7 @@ class TxBatch(Logger):
             return None
         prev_txid, index = self._prevout.split(':')
         txid = self.wallet.adb.db.get_spent_outpoint(prev_txid, int(index))
-        wallet_tx = self.wallet.adb.get_transaction(txid) if txid else None
+        wallet_tx = self.wallet.adb.db.get_transaction(txid) if txid else None
         if not wallet_tx:
             if self._sweeps_only and (not self.batch_inputs or any(self._should_be_dropped(s) for s in list(self.batch_inputs.values()))):
                 # our last tx is gone, and nothing is left to sweep, e.g. the other party's spend was mined, or an input leaves the batch
@@ -571,7 +571,7 @@ class TxBatch(Logger):
         if base_tx is None and self._prevout:
             # no tx of ours spends _prevout: our next tx needs the tx that created it
             prev_txid = self._prevout.split(':')[0]
-            if self.wallet.adb.get_transaction(prev_txid):
+            if self.wallet.adb.db.get_transaction(prev_txid):
                 await self._rebroadcast_with_ancestors(prev_txid)
             elif self.batch_payments:
                 # a payment must spend _prevout, so that it is not made twice
@@ -623,7 +623,7 @@ class TxBatch(Logger):
                 # no predecessor to keep in adb: tx is saved before it is broadcast, and rebroadcast until it is mined
                 self.wallet.adb.add_transaction(tx)
             accepted = await self._broadcast(tx)
-            saved = self.wallet.adb.get_transaction(tx.txid()) is not None
+            saved = self.wallet.adb.db.get_transaction(tx.txid()) is not None
             if accepted and not saved:
                 # tx displaces its predecessor, or the unmined tx that kept it out of adb
                 saved = self.wallet.adb.add_transaction(tx, replace_mempool=True)
@@ -653,7 +653,7 @@ class TxBatch(Logger):
             if txid_ in seen:
                 return
             seen.add(txid_)
-            tx = adb.get_transaction(txid_)
+            tx = adb.db.get_transaction(txid_)
             if not tx or adb.get_tx_height(txid_).height() != TX_HEIGHT_LOCAL:
                 return
             for txin in tx.inputs():

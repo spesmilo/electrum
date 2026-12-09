@@ -301,15 +301,6 @@ class AddressSynchronizer(Logger, EventListener):
                     conflicting_txns -= {tx_hash}
         return conflicting_txns
 
-    @with_lock
-    def get_transaction(self, txid: str) -> Optional[Transaction]:
-        tx = self.db.get_transaction(txid)
-        if tx:
-            tx.deserialize()
-            for txin in tx._inputs:
-                txin.set_mined_info(self.get_tx_height(txin.prevout.txid.hex()))
-        return tx
-
     @profiler(min_threshold=0.1)
     def add_transaction(self, tx: Transaction, *, allow_unrelated=False, is_new=True, replace_mempool=False) -> bool:
         """
@@ -1232,7 +1223,7 @@ class AddressSynchronizer(Logger, EventListener):
         return any(self.get_spender(f'{tx_hash}:{n}') for n in self.db.get_spent_outpoints(tx_hash))
 
     def subscribe_to_outputs(self, spender_txid: str):
-        spender_tx = self.get_transaction(spender_txid)
+        spender_tx = self.db.get_transaction(spender_txid)
         for i, o in enumerate(spender_tx.outputs()):
             if o.address is None:
                 continue
