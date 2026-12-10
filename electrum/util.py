@@ -959,10 +959,18 @@ def age(
     target_tz=None,
     include_seconds: bool = False,
 ) -> str:
-    """Takes a timestamp and returns a string with the approximation of the age"""
+    """Takes a timestamp and returns a string with the approximation of the age.
+
+    This method MUST NOT raise.
+    """
     if from_date is None:
         return _("Unknown")
-    from_date = datetime.fromtimestamp(from_date)
+    try:
+        from_date = datetime.fromtimestamp(from_date)
+    # This can raise at least (ValueError, OverflowError, OSError) for insanely large timestamps,
+    # depending on value and platform... Let's just catch generic Exception:
+    except Exception:
+        return _("Unknown")
     if since_date is None:
         since_date = datetime.now(target_tz)
     distance_in_time = from_date - since_date

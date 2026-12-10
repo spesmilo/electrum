@@ -469,6 +469,8 @@ class TestUtil(ElectrumTestCase):
                          util.age(from_date=now.timestamp()+39853800, since_date=now))
         self.assertEqual("in over 3 years",
                          util.age(from_date=now.timestamp()+103012200, since_date=now))
+        self.assertEqual("Unknown",
+                         util.age(from_date=now.timestamp() + 10**6 * 365*24*60*60, since_date=now))
 
     def test_shortchannelid(self):
         scid1 = ShortID.from_components(2, 45, 789)
