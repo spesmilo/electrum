@@ -149,6 +149,12 @@ class TestUtil(ElectrumTestCase):
     def test_parse_URI_invalid(self):
         self.assertRaises(InvalidBitcoinURI, parse_bip21_URI, 'notbitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma')
 
+    def test_parse_URI_outofbounds_timestamps(self):
+        with self.assertRaisesRegex(InvalidBitcoinURI, "'exp' field is out-of-bounds"):
+            parse_bip21_URI('bitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma?time=1796925348&exp=31536000000000')
+        with self.assertRaisesRegex(InvalidBitcoinURI, "'time' field is out-of-bounds"):
+            parse_bip21_URI('bitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma?time=31536000000000')
+
     def test_parse_URI_malformed(self):
         # urllib.parse.urlparse itself raises ValueError on some inputs (an unterminated IPv6
         # netloc, a bad port); that must come out as InvalidBitcoinURI like any other bad URI
