@@ -4,11 +4,12 @@
 #
 import os
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Sequence
 import struct
 
-from electrum import bip32
+from electrum import bip32, bitcoin
 from electrum.bip32 import BIP32Node, InvalidMasterKeyVersionBytes
+from electrum.descriptor import NotLegacySinglesigScriptType
 from electrum.i18n import _
 from electrum.plugin import Device, hook, runs_in_hwd_thread, DeviceTransport, HardwareClientFeature
 from electrum.keystore import KeyStoreWithMPK
@@ -143,16 +144,20 @@ class CKCCClient(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
-    def verify_connection(self, expected_xfp: int, expected_xpub: str):
+    def verify_connection(self, expected_xfp: int, expected_xpub: str, *, recheck: bool = False):
+        """Checks that the device serves the root of expected_xfp and expected_xpub, and that the connection to it is
+        direct (the MiTM check, slow on the device). Once per session, unless recheck: the root the device serves may
+        change during a session, e.g. if its passphrase is changed on the device, while the session still tells the
+        root it started with. The MiTM check reveals it, as the device signs with the master key it has now."""
         ex = (expected_xfp, expected_xpub)
 
-        if self._expected_device == ex:
+        if self._expected_device == ex and not recheck:
             # all is as expected
             return
 
         assert expected_xpub
 
-        if ((self._expected_device is not None)
+        if ((self._expected_device not in (None, ex))
                 or (self._client_impl.master_fingerprint != expected_xfp)
                 or (self._client_impl.master_xpub != expected_xpub)):
             # probably indicating programming error, not hacking
@@ -165,6 +170,7 @@ class CKCCClient(HardwareClientBase):
         # - mitm might have lied about xfp and xpub up to here
         # - important that we use value capture at wallet creation time, not some value
         #   we read over USB today
+        self._expected_device = None  # until the check passes
         self._client_impl.check_mitm(expected_xpub=expected_xpub)
 
         self._expected_device = ex
@@ -361,9 +367,37 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         client = super().get_client(*args, **kwargs)  # type: Optional[CKCCClient]
         if client:
             xfp_int = self.get_xfp_int()
-            client.verify_connection(xfp_int, self.ckcc_xpub)
+            try:
+                client.verify_connection(xfp_int, self.ckcc_xpub)
+            except Exception:
+                # not the Coldcard the keystore expects, or not a direct connection to it: don't stay paired with it
+                self.plugin.unpair_client(client)
+                raise
 
         return client
+
+    def _recheck_device(self, client: 'CKCCClient', message: str) -> str:
+        """message tells that an operation on the device failed, or gave another address than the keystore's. Checks
+        again that the device serves the keystore's root, over a direct connection: the root may change during a
+        session, see CKCCClient.verify_connection. If it doesn't, unpairs it, and adds that to message."""
+        try:
+            client.verify_connection(self.get_xfp_int(), self.ckcc_xpub, recheck=True)
+        except Exception as e:
+            self.logger.info(f'unpairing the {self.device_name}, which failed the check again: {e!r}')
+            self.plugin.unpair_client(client)
+            return message + '\n\n' + _(
+                'The {} was unpaired: it no longer serves the seed and passphrase of this wallet, or its connection '
+                'could not be verified.').format(self.device_name)
+        return message
+
+    def _expected_address(self, sequence: Sequence[int], txin_type: Optional[str]) -> Optional[str]:
+        """The keystore's address at sequence for txin_type, as the device gives it (p2pkh without txin_type).
+        None for a script type of more than a single key."""
+        script_type = {None: 'p2pkh', 'standard': 'p2pkh'}.get(txin_type, txin_type)
+        try:
+            return bitcoin.pubkey_to_address(script_type, self.derive_pubkey(*sequence).hex())
+        except NotLegacySinglesigScriptType:
+            return None
 
     def give_error(self, message: str | BaseException):
         self.logger.info(message)
@@ -409,6 +443,7 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         else:
             addr_fmt = AF_CLASSIC
 
+        cl = None
         try:
             cl = self.get_client()
             try:
@@ -433,16 +468,22 @@ class Coldcard_KeyStore(Hardware_KeyStore):
             # already encoded in Bitcoin fashion, binary.
             assert 40 < len(raw_sig) <= 65
 
+            expected_addr = self._expected_address(sequence, script_type)
+            if expected_addr is not None and addr != expected_addr:
+                handler.show_error(self._recheck_device(cl, _(
+                    "The {} signed with another address than this wallet's: {}").format(self.device_name, addr)))
+                return b''
+
             return raw_sig
 
         except (CCUserRefused, CCBusyError) as exc:
             handler.show_error(str(exc))
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
-            handler.show_error('{}\n\n{}'.format(
-                _('Error showing address') + ':', str(exc)))
+            message = '{}\n\n{}'.format(_('Error showing address') + ':', str(exc))
+            handler.show_error(self._recheck_device(cl, message) if cl is not None else message)
         except Exception as e:
-            self.give_error(e)
+            self.give_error(self._recheck_device(cl, str(e)) if cl is not None else e)
 
         # give empty bytes for error cases; it seems to clear the old signature box
         return b''
@@ -489,7 +530,7 @@ class Coldcard_KeyStore(Hardware_KeyStore):
             return
         except BaseException as e:
             self.logger.exception('')
-            self.give_error(e)
+            self.give_error(self._recheck_device(client, str(e)))
             return
 
         tx2 = PartialTransaction.from_raw_psbt(raw_resp)
@@ -519,16 +560,22 @@ class Coldcard_KeyStore(Hardware_KeyStore):
             try:
                 handler.show_message(_("Showing address ..."))
                 dev_addr = client.show_address(address_path, addr_fmt)
-                # we could double check address here
             finally:
                 handler.finished()
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
-            handler.show_error('{}\n\n{}'.format(
-                _('Error showing address') + ':', str(exc)))
+            handler.show_error(self._recheck_device(client, '{}\n\n{}'.format(
+                _('Error showing address') + ':', str(exc))))
+            return
         except BaseException as exc:
             self.logger.exception('')
-            handler.show_error(str(exc))
+            handler.show_error(self._recheck_device(client, str(exc)))
+            return
+        expected_addr = self._expected_address(sequence, txin_type)
+        if expected_addr is not None and dev_addr != expected_addr:
+            handler.show_error(self._recheck_device(client, _(
+                "The address shown on the {} is not this wallet's: {}. Do not use it.").format(
+                    self.device_name, dev_addr)))
 
     @wrap_busy
     def show_p2sh_address(self, M, script, xfp_paths, txin_type):
@@ -544,14 +591,14 @@ class Coldcard_KeyStore(Hardware_KeyStore):
                 handler.finished()
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
-            handler.show_error('{}.\n{}\n\n{}'.format(
+            handler.show_error(self._recheck_device(client, '{}.\n{}\n\n{}'.format(
                 _('Error showing address'),
                 _('Make sure you have imported the correct wallet description '
                   'file on the device for this multisig wallet.'),
-                str(exc)))
+                str(exc))))
         except BaseException as exc:
             self.logger.exception('')
-            handler.show_error(str(exc))
+            handler.show_error(self._recheck_device(client, str(exc)))
 
 
 class ColdcardPlugin(HW_PluginBase):
@@ -623,9 +670,20 @@ class ColdcardPlugin(HW_PluginBase):
                                     allow_user_interaction=allow_user_interaction)
 
         if client is not None:
-            client.ping_check()
+            try:
+                client.ping_check()
+            except Exception:
+                # the session no longer works, e.g. the device dropped it: unpair, so that the next use pairs anew
+                self.unpair_client(client)
+                raise
 
         return client
+
+    def unpair_client(self, client: 'CKCCClient') -> None:
+        """Unpairs the device of client, e.g. one that no longer serves its keystore: closes client."""
+        devmgr = self.device_manager()
+        if (id_ := devmgr.clients.get(client)) is not None:
+            devmgr.unpair_id(id_)
 
     @staticmethod
     def export_ms_wallet(wallet: Multisig_Wallet, fp, name):
