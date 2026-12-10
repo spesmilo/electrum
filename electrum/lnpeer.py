@@ -2698,7 +2698,7 @@ class Peer(Logger, EventListener):
 
     @log_exceptions
     async def _shutdown(self, chan: Channel, payload, *, is_local: bool):
-        # wait until no HTLCs remain in either commitment transaction
+        # wait until no HTLCs remain in any commitment transaction
         while chan.has_unsettled_htlcs():
             self.logger.info(f'(chan: {chan.short_channel_id}) waiting for htlcs to settle...')
             await asyncio.sleep(1)

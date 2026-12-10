@@ -1792,6 +1792,49 @@ class TestPeerDirect(TestPeer):
         with self.assertRaises(SuccessfulTest):
             await gath
 
+    async def test_shutdown_with_uncommitted_htlc(self):
+        """Bob sends update_add_htlc and then shutdown, without a commitment_signed in between.
+        Alice must not sign a closing tx before that htlc is resolved: Bob could still commit to the htlc
+        and have Alice fulfill it, while holding her signature for the balances from before the htlc.
+        """
+        graph = self.prepare_chans_and_peers_in_graph(self.GRAPH_DEFINITIONS['single_chan'])
+        p1, p2 = graph.peers.values()
+        w1, w2 = graph.workers.values()
+        w1.network.config.TEST_SHUTDOWN_FEE = w2.network.config.TEST_SHUTDOWN_FEE = 1000
+        alice_channel = graph.channels[('alice', 'bob')][0]
+        bob_channel = graph.channels[('bob', 'alice')][0]
+        alice_sat, bob_sat = alice_channel.balance(LOCAL) // 1000, alice_channel.balance(REMOTE) // 1000
+        lnaddr, pay_req = self.prepare_invoice(w1)
+        amount_sat = lnaddr.get_amount_msat() // 1000
+        async def close():
+            await util.wait_for2(p1.initialized, 1)
+            await util.wait_for2(p2.initialized, 1)
+            route = (await w2.create_routes_from_invoice(lnaddr.get_amount_msat(), decoded_invoice=lnaddr))[0][0].route
+            with (mock.patch.object(p2, 'maybe_send_commitment', return_value=False),
+                  mock.patch.object(bob_channel, 'has_pending_changes', return_value=False),
+                  mock.patch.object(p1, 'send_message', wraps=p1.send_message) as alice_send_message):
+                p2.pay(route=route,
+                       chan=bob_channel,
+                       amount_msat=lnaddr.get_amount_msat(),
+                       total_msat=lnaddr.get_amount_msat(),
+                       payment_hash=lnaddr.paymenthash,
+                       min_final_cltv_delta=lnaddr.get_min_final_cltv_delta(),
+                       payment_secret=lnaddr.payment_secret)
+                close_task = asyncio.create_task(p2.close_channel(bob_channel.channel_id))
+                while alice_channel.get_state() == ChannelState.OPEN:
+                    await asyncio.sleep(0.01)
+                self.assertTrue(alice_channel.has_unsettled_htlcs())
+                self.assertNotIn('closing_signed', [call.args[0] for call in alice_send_message.call_args_list])
+            # Bob now commits to the htlc. Alice fulfills it, and only then signs the closing tx.
+            await util.wait_for2(close_task, 5)
+            raise SuccessfulTest()
+        gath = asyncio.gather(close(), p1._message_loop(), p2._message_loop(), p1.htlc_switch(), p2.htlc_switch())
+        with self.assertRaises(SuccessfulTest):
+            await gath
+        self.assertEqual(PR_PAID, w1.get_payment_status(lnaddr.paymenthash, direction=RECEIVED))
+        closing_tx = w2.network.tx_queue.get_nowait()  # type: Transaction
+        self.assertEqual({alice_sat + amount_sat - 1000, bob_sat - amount_sat}, {o.value for o in closing_tx.outputs()})
+
     async def test_warning(self):
         graph = self.prepare_chans_and_peers_in_graph(self.GRAPH_DEFINITIONS['single_chan'])
         p1, p2 = graph.peers.values()
