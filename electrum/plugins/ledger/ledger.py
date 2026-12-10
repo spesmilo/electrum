@@ -395,15 +395,10 @@ class Ledger_Client(HardwareClientBase):
             return True  # nothing to test before connecting, and testing must not connect
         return self._client_impl.has_usable_connection_with_device()
 
-    @runs_in_hwd_thread
-    @test_pin_unlocked
     def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
-        if not self.is_paired():
-            if avoid_pairing or self.get_handler() is None:
-                # Can't connect without the handler. This happens when listing the devices.
-                return None
-            self.pair()
-        return self._client_impl.get_soft_device_id()
+        # a Ledger cannot be identified uniquely: all of them report USB serial number 0001,
+        # and the Bitcoin app tells no device id
+        return None
 
     def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
         if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
@@ -470,10 +465,6 @@ class Ledger_ClientImpl(ABC):
         pass
 
     @abstractmethod
-    def get_soft_device_id(self) -> Optional[str]:
-        pass
-
-    @abstractmethod
     def get_xpub(self, bip32_path: str, xtype) -> str:
         pass
 
@@ -514,8 +505,6 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
         self.dongleObject = btchip(HIDDongleHIDAPI(hid_device, True, False))
 
         self.signing = False
-
-        self._soft_device_id = None
 
     def _get_master_fingerprint(self) -> bytes:
         """Return the 4-byte master (root) key fingerprint.
@@ -563,12 +552,6 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
     @runs_in_hwd_thread
     def close(self):
         self.dongleObject.dongle.close()
-
-    @runs_in_hwd_thread
-    def get_soft_device_id(self):
-        if self._soft_device_id is None:
-            self._soft_device_id = self._get_master_fingerprint().hex()
-        return self._soft_device_id
 
     @runs_in_hwd_thread
     def request_root_fingerprint_from_device(self) -> str:
@@ -936,8 +919,6 @@ class Ledger_Client_New(Ledger_ClientImpl):
         Ledger_ClientImpl.__init__(self, hw_client)
         self.client = ledger_bitcoin.client.NewClient(transport, get_chain())
 
-        self._soft_device_id = None
-
         self.master_fingerprint = None
 
         self._known_xpubs: Dict[str, str] = {}  # path ==> xpub
@@ -946,12 +927,6 @@ class Ledger_Client_New(Ledger_ClientImpl):
     @runs_in_hwd_thread
     def close(self):
         self.client.stop()
-
-    @runs_in_hwd_thread
-    def get_soft_device_id(self):
-        if self._soft_device_id is None:
-            self._soft_device_id = self.request_root_fingerprint_from_device()
-        return self._soft_device_id
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self):

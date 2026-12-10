@@ -134,15 +134,13 @@ class BitBox02Client(HardwareClientBase):
             return False
         return True
 
-    @runs_in_hwd_thread
     def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
-        if (avoid_pairing and not self._client_impl) or self.get_handler() is None:
-            # Can't do the pairing without the handler. This happens at wallet creation time, when
-            # listing the devices.
-            return None
-        if self._client_impl is None:
-            self.pair()
-        return self._client_impl.root_fingerprint().hex()
+        """None: through the bitbox02 library, a BitBox02 cannot be identified uniquely before pairing. Its USB
+        serial number is its firmware version. Its attestation pubkey (permanent) and noise static pubkey (renewed
+        by a device reset) are unique, but the library passes on the attestation result only as a bool, and the
+        noise pubkey only while pairing (BitBoxNoiseConfig.contains_device_static_pubkey). Reading them from the
+        device directly would bypass the library."""
+        return None
 
     @runs_in_hwd_thread
     def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
