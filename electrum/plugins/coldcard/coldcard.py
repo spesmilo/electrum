@@ -118,13 +118,7 @@ class CKCCClient(HardwareClientBase):
             raise
 
     def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
-        if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
-            # Can't connect without the handler. This happens when listing the devices.
-            return None
-        try:
-            return self.request_root_fingerprint_from_device()
-        except CCProtoError:
-            return None
+        return self.device.serial_number
 
     def __repr__(self):
         if not self.is_paired():
@@ -592,6 +586,7 @@ class ColdcardPlugin(HW_PluginBase):
                 id_=fn,
                 product_key=(COINKITE_VID, CKCC_SIMULATED_PID),
                 usage_page=0,
+                serial_number='coldcard_simulator',  # there should be at most only one, so unique.
                 transport=DeviceTransport.SOCKET)
             ]
 
