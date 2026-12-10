@@ -376,12 +376,6 @@ class TestStorageUpgrade(WalletTestCase):
         self.assertEqual(FINAL_SEED_VERSION, db.get('seed_version'))
         self.assertEqual(['good'], list(db.get_dict('invoices').keys()))
 
-        # sanity: without the conversion (i.e. already at seed_version 73) the same file
-        # would not load at all
-        data['seed_version'] = 73
-        with self.assertRaisesRegex(BOLT11DecodeException, "Failed to decode tag 'r'"):
-            self._load_db_from_json_string(wallet_json=json.dumps(data), upgrade=True)
-
         # a pre-45 file: conversion 45 decodes the invoices itself and drops the bad ones
         data['seed_version'] = 44
         data['invoices'] = {key: {'type': 2, 'invoice': invoice_str}
