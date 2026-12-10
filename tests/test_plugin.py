@@ -605,6 +605,20 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertIs(self.client, self.devmgr.get_bound_client(self.keystore))
         self.assertEqual([], self.handler.statuses)
 
+    def test_pairing_fails_with_a_device_telling_another_root_even_if_it_derives_the_xpub(self):
+        # the keystore's root doesn't match its xpub, e.g. as it was created on a stale session
+        self.devmgr.unpair_id('dev1')
+        self.client = run_in_hwd_thread(
+            lambda: FakeLazyClient(self.plugin, 'dev1', 'abc', device_root_fingerprint=ROOT_B))
+        self.devmgr._clients[self.client] = 'dev1'
+        with self.assertRaises(DeviceUnpairableError):
+            self._force_pair(self.keystore, XPUB_A)
+        self.assertIsNone(self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+        self.assertIsNone(self.devmgr.get_bound_client(self.keystore))
+        self.client.device_root_fingerprint = ROOT_A  # the passphrase entered again
+        self.assertIs(self.client, self._force_pair(self.keystore, XPUB_A))
+        self.assertEqual('dev1', self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+
     def test_removal_drops_every_code_of_the_device(self):
         # e.g. a Ledger, whose code has the root anyway, paired with two passphrases in turn
         other_root = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_B)

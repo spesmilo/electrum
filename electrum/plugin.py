@@ -1573,9 +1573,18 @@ class DeviceMgr(ThreadJob):
         client = self._client_by_id(info.device.id_)
         if client and client.is_pairable() and type(client.plugin) == type(plugin):
             client.set_keystore(keystore)  # so that the prompts below go to the keystore's handler
-            # This will trigger a PIN/passphrase entry request
+            keystore_root = keystore.get_root_fingerprint()
             try:
-                client_xpub = client.get_xpub(derivation, xtype)
+                device_root = client.get_root_fingerprint() if keystore_root else None
+                if device_root and device_root.lower() != keystore_root.lower():
+                    # The client tells another root, i.e. another seed or passphrase: don't pair, even if the device
+                    # derives the keystore's xpub. Then either the root the client tells went stale, e.g. that of a
+                    # Coldcard's session after the passphrase was changed on the device, or the keystore's root doesn't
+                    # match its xpub.
+                    client_xpub = None
+                else:
+                    # This will trigger a PIN/passphrase entry request
+                    client_xpub = client.get_xpub(derivation, xtype)
             except (UserCancelled, RuntimeError):
                 # Bad / cancelled PIN / passphrase
                 client_xpub = None
