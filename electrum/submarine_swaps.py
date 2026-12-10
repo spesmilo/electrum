@@ -75,8 +75,9 @@ SWAP_TX_SIZE = 150  # default tx size, used for mining fee estimation
 # for a server for a given swap (high mempool feerates AND low swap value AND tx_batcher creates tx with many inputs).
 
 MIN_SWAP_AMOUNT_SAT = 20_000
-MAX_PREPAY_RATIO = 0.5
-MAX_PREPAY_FEE_MULTIPLIER = 4
+MAX_PREPAY_RATIO = 0.5  # of the swap amount
+MAX_PREPAY_FEE_MULTIPLIER = 4  # x our own estimate of the provider's mining fee
+MAX_PREPAY_FEE_OFFSET_SAT = 3000  # on top of that: with low fees the estimates of nodes are far apart
 MIN_LOCKTIME_DELTA = 60
 MIN_LOCKTIME_DELTA_FOR_CLAIM = 30  # minimum amt of blocks we want to have left when broadcasting a claim tx
 LOCKTIME_DELTA_REFUND = 70
@@ -777,14 +778,18 @@ class SwapManager(Logger):
                 raise exc
 
     def _sanity_check_prepayment(self, *, prepayment_sat: int, lightning_amount_sat: int):
+        # what a provider with the default fee policy would announce (our own policy says nothing about it)
+        reference_mining_fee = self._get_tx_fee(self.config.cv.FEE_POLICY_SWAPS.get_default_value())
         max_prepayment_sat = min(
             int(MAX_PREPAY_RATIO * lightning_amount_sat),
-            MAX_PREPAY_FEE_MULTIPLIER * self.get_fee_for_txbatcher(),
+            MAX_PREPAY_FEE_MULTIPLIER * reference_mining_fee + MAX_PREPAY_FEE_OFFSET_SAT,
         )
         if prepayment_sat > max_prepayment_sat:
             raise UserFacingException(
-                _("Mining fee prepayment requested by the swap provider is insane.")
-                + f"\n({prepayment_sat=} sat, {max_prepayment_sat=} sat)")
+                _("Mining fee prepayment requested by the swap provider is too high: {} (maximum: {}).").format(
+                    self.config.format_amount_and_units(prepayment_sat),
+                    self.config.format_amount_and_units(max_prepayment_sat))
+                + "\n" + _("Please select a different swap provider."))
 
     def get_swap(self, payment_hash: bytes) -> Optional[SwapData]:
         # for history
