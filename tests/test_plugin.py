@@ -254,9 +254,15 @@ class FakeLazyClient(FakeClient):
         self.connect_error = connect_error
         self.connected = False
         self.connected_through = None  # the handler it was connected through
+        self.stale_session = False  # e.g. a Coldcard's whose passphrase was changed on the device since
+        self.session_checks = 0
 
     def is_paired(self):
         return self.connected
+
+    def is_session_stale(self):
+        self.session_checks += 1
+        return self.stale_session
 
     def pair(self):
         if self.connected:
@@ -613,11 +619,43 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.devmgr._clients[self.client] = 'dev1'
         with self.assertRaises(DeviceUnpairableError):
             self._force_pair(self.keystore, XPUB_A)
+        self.assertEqual(1, self.client.session_checks)  # not stale: the device serves ROOT_B
         self.assertIsNone(self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
         self.assertIsNone(self.devmgr.get_bound_client(self.keystore))
         self.client.device_root_fingerprint = ROOT_A  # the passphrase entered again
         self.assertIs(self.client, self._force_pair(self.keystore, XPUB_A))
         self.assertEqual('dev1', self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+        self.assertEqual(1, self.client.session_checks)  # not checked while the roots match
+
+    def test_pairing_on_a_stale_session_unpairs_the_device_and_pairs_on_a_new_client(self):
+        # e.g. a Coldcard whose passphrase was changed on the device while connected: the session still tells
+        # the root it was set up with, ROOT_A, while the device serves ROOT_B
+        self.devmgr.unpair_id('dev1')
+        stale = self._add_lazy_client('dev1', 'abc', device_root_fingerprint=ROOT_A)
+        stale.stale_session, stale.xpub = True, XPUB_B
+        # self.keystore was paired over that session
+        self.devmgr.pairing_code_to_id[self.keystore.pairing_code()] = 'dev1'
+        self.devmgr._keystore_to_id[self.keystore] = 'dev1'
+        self.handler.statuses.clear()
+
+        def create_client(device):
+            client = FakeLazyClient(self.plugin, device.id_, 'abc', device_root_fingerprint=ROOT_B)
+            client.xpub = XPUB_B
+            return client
+        self.plugin.create_client = create_client
+        new_root = FakeKeystore(self.plugin, 'abc', FakeHandler(), root_fingerprint=ROOT_B, xpub=XPUB_B)
+        info = SimpleNamespace(device=SimpleNamespace(id_='dev1'))
+        client = run_in_hwd_thread(
+            lambda: self.devmgr.force_pair_keystore(plugin=self.plugin, info=info, keystore=new_root))
+        self.assertIsNot(stale, client)
+        self.assertIsNotNone(stale.closed_on)
+        self.assertNotIn(stale, self.devmgr.clients)
+        self.assertEqual('dev1', self.devmgr.clients.get(client))
+        self.assertEqual('dev1', self.devmgr.id_by_pairing_code(new_root.pairing_code()))
+        # the keystore paired over the stale session is unpaired, and told so
+        self.assertIsNone(self.devmgr.id_by_pairing_code(self.keystore.pairing_code()))
+        self.assertIsNone(self.devmgr.get_bound_client(self.keystore))
+        self.assertEqual([False], self.handler.statuses)
 
     def test_removal_drops_every_code_of_the_device(self):
         # e.g. a Ledger, whose code has the root anyway, paired with two passphrases in turn

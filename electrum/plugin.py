@@ -1576,11 +1576,19 @@ class DeviceMgr(ThreadJob):
             keystore_root = keystore.get_root_fingerprint()
             try:
                 device_root = client.get_root_fingerprint() if keystore_root else None
-                if device_root and device_root.lower() != keystore_root.lower():
-                    # The client tells another root, i.e. another seed or passphrase: don't pair, even if the device
-                    # derives the keystore's xpub. Then either the root the client tells went stale, e.g. that of a
-                    # Coldcard's session after the passphrase was changed on the device, or the keystore's root doesn't
-                    # match its xpub.
+                if device_root and device_root.lower() != keystore_root.lower() and client.is_session_stale():
+                    # The client told the root its session was set up with, which the device no longer serves, e.g.
+                    # as the passphrase was changed on the device. Nor does it serve the keystores paired over that
+                    # session: unpair the device, which tells them, and ask it again on a new client.
+                    self.logger.info(f"stale session: {client}. unpairing the device, and connecting anew")
+                    self.unpair_id(info.device.id_)
+                    client = self.create_client(info.device, plugin, keystore=keystore)
+                    device_root = client.get_root_fingerprint() if client else None
+                if client is None:
+                    client_xpub = None
+                elif device_root and device_root.lower() != keystore_root.lower():
+                    # The device serves another root, i.e. another seed or passphrase, so it does not serve the
+                    # keystore, even if it derives the keystore's xpub: then the keystore's root doesn't match its xpub.
                     client_xpub = None
                 else:
                     # This will trigger a PIN/passphrase entry request

@@ -130,11 +130,26 @@ class CKCCClient(HardwareClientBase):
     @with_paired_device
     def _session_root_fingerprint(self) -> Optional[str]:
         # The root the device sent when the session was set up (see pair()), so free, unlike deriving an xpub. It goes
-        # stale if the passphrase is changed on the device during the session, which at worst makes select_device ask,
-        # or force_pair_keystore refuse, until the device is reconnected. request_root_fingerprint_from_device, whose
-        # root the wizard stores next to the xpub it derives, derives it instead (the base class's).
+        # stale if the passphrase is changed on the device during the session: then select_device asks, and
+        # force_pair_keystore finds the session stale (see is_session_stale) and pairs on a new one.
+        # request_root_fingerprint_from_device, whose root the wizard stores next to the xpub it derives, derives
+        # it instead (the base class's).
         xfp = self._client_impl.master_fingerprint
         return xfp2str(xfp) if xfp else None  # 0: no secrets on the device yet
+
+    @runs_in_hwd_thread
+    def is_session_stale(self) -> bool:
+        if not self.is_paired():
+            return False  # no session yet
+        try:
+            # the device signs the session key with the master key it has now
+            self._client_impl.check_mitm(expected_xpub=self._client_impl.master_xpub)
+        except Exception as e:
+            # Not the master key the session was set up with, e.g. as the passphrase was changed on the device, or
+            # not a direct connection, or the check failed: either way, not a session to go on with.
+            _logger.info(f"stale session: {e!r}")
+            return True
+        return False
 
     def __repr__(self):
         if not self.is_paired():
