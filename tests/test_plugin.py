@@ -243,12 +243,14 @@ class FakeClient(HardwareClientBase):
 
 class FakeLazyClient(FakeClient):
     """Like a Ledger or Coldcard client: doesn't connect when it is created, and connecting needs no user
-    interaction. The device reports device_soft_device_id once connected."""
+    interaction. The device reports device_soft_device_id and device_root_fingerprint once connected."""
     feature_flags = FakeClient.feature_flags | HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
-    def __init__(self, plugin: FakePlugin, id_: str, device_soft_device_id: str, *, connect_error: Exception = None):
+    def __init__(self, plugin: FakePlugin, id_: str, device_soft_device_id: str, *,
+                 device_root_fingerprint: str = None, connect_error: Exception = None):
         FakeClient.__init__(self, plugin, id_)
         self.device_soft_device_id = device_soft_device_id
+        self.device_root_fingerprint = device_root_fingerprint
         self.connect_error = connect_error
         self.connected = False
         self.connected_through = None  # the handler it was connected through
@@ -269,6 +271,15 @@ class FakeLazyClient(FakeClient):
                 return None
             self.pair()
         return self.device_soft_device_id
+
+    def get_root_fingerprint(self, *, avoid_pairing: bool = False):
+        if self.device_root_fingerprint is None:
+            return None  # e.g. a Trezor: it can't tell without the user
+        if not self.connected:
+            if avoid_pairing or self.get_handler() is None:
+                return None
+            self.pair()
+        return self.device_root_fingerprint
 
 
 class FakeKeystore(Hardware_KeyStore):
@@ -692,6 +703,10 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self.assertEqual([None], [info.soft_device_id for info in self._list('dev2')])
         self.assertFalse(client.is_paired())
 
+    def test_listing_has_the_root_of_a_connected_device(self):
+        self._add_lazy_client('dev2', None, device_root_fingerprint=ROOT_A)
+        self.assertEqual([ROOT_A], [info.root_fingerprint for info in self._list('dev2')])
+
     def test_select_device_connects_a_device_listed_without_id(self):
         # e.g. a Ledger at wallet open: it was listed without connecting to it, so without the id the keystore saved
         self._as_on_android()
@@ -748,6 +763,76 @@ class DeviceMgrTestCase(ElectrumTestCase):
         self._as_on_android()
         client = self._add_lazy_client('dev2', 'feed')
         keystore = FakeKeystore(self.plugin, None, self.handler)
+        self.assertEqual('dev2', self._select(keystore, 'dev2').device.id_)
+        self.assertFalse(client.is_paired())
+
+    def test_select_device_by_root(self):
+        # e.g. two Ledgers, which have no id: the one with the seed and passphrase of the keystore
+        self._add_lazy_client('dev2', None, device_root_fingerprint=ROOT_B)
+        self._add_lazy_client('dev3', None, device_root_fingerprint=ROOT_A)
+        keystore = FakeKeystore(self.plugin, None, self.handler, root_fingerprint=ROOT_A)
+        self.assertEqual('dev3', self._select(keystore, 'dev2', 'dev3').device.id_)
+
+    def test_select_device_by_root_prefers_the_device_of_the_keystore(self):
+        # e.g. two Coldcards with the same seed: the one the keystore used before
+        self._add_lazy_client('dev2', 'beef', device_root_fingerprint=ROOT_A)
+        self._add_lazy_client('dev3', 'feed', device_root_fingerprint=ROOT_A)
+        keystore = FakeKeystore(self.plugin, 'feed', self.handler, root_fingerprint=ROOT_A)
+        self.assertEqual('dev3', self._select(keystore, 'dev2', 'dev3').device.id_)
+
+    def test_select_device_by_root_before_id(self):
+        # e.g. the Coldcard of the keystore was set to another passphrase, and a backup with its seed is plugged in
+        self._add_lazy_client('dev2', 'feed', device_root_fingerprint=ROOT_B)
+        self._add_lazy_client('dev3', 'beef', device_root_fingerprint=ROOT_A)
+        keystore = FakeKeystore(self.plugin, 'feed', self.handler, root_fingerprint=ROOT_A)
+        self.assertEqual('dev3', self._select(keystore, 'dev2', 'dev3').device.id_)
+
+    def test_select_device_does_not_select_a_device_serving_another_root(self):
+        # not as the device of the keystore, nor as the only device: it can't serve the keystore as it is
+        self._add_lazy_client('dev2', 'feed', device_root_fingerprint=ROOT_B)
+        for soft_device_id in ('feed', None):
+            keystore = FakeKeystore(self.plugin, soft_device_id, self.handler, root_fingerprint=ROOT_A)
+            with self.assertRaises(CannotAutoSelectDevice):
+                self._select(keystore, 'dev2')
+
+    def test_select_device_connects_devices_until_the_root_matches(self):
+        # e.g. Ledgers on Android, listed without connecting to them
+        self._as_on_android()
+        other = self._add_lazy_client('dev2', None, device_root_fingerprint=ROOT_B)
+        client = self._add_lazy_client('dev3', None, device_root_fingerprint=ROOT_A)
+        unused = self._add_lazy_client('dev4', None, device_root_fingerprint=ROOT_A)
+        keystore = FakeKeystore(self.plugin, None, self.handler, root_fingerprint=ROOT_A)
+        self.assertEqual('dev3', self._select(keystore, 'dev2', 'dev3', 'dev4').device.id_)
+        self.assertTrue(other.is_paired())
+        self.assertIs(self.handler, client.connected_through)  # it connected through the keystore's handler
+        self.assertFalse(unused.is_paired())
+
+    def test_select_device_does_not_select_the_only_device_once_it_turns_out_to_serve_another_root(self):
+        self._as_on_android()
+        client = self._add_lazy_client('dev2', None, device_root_fingerprint=ROOT_B)
+        keystore = FakeKeystore(self.plugin, None, self.handler, root_fingerprint=ROOT_A)
+        with self.assertRaises(CannotAutoSelectDevice):
+            self._select(keystore, 'dev2')
+        self.assertTrue(client.is_paired())
+
+    def test_select_device_pairs_a_device_that_needs_interaction_to_match_its_root(self):
+        # e.g. a BitBox02 at wallet open: its label isn't a placeholder, so it isn't selected as the only device.
+        # Paired, if the user can be asked: not without.
+        client = self._add_lazy_client('dev2', None, device_root_fingerprint=ROOT_A)
+        client.feature_flags &= ~HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+        keystore = FakeKeystore(self.plugin, None, self.handler, root_fingerprint=ROOT_A)
+        keystore.label = f'My BitBox02 ({ROOT_A})'
+        with self.assertRaises(CannotAutoSelectDevice):
+            self._select(keystore, 'dev2')
+        self.assertFalse(client.is_paired())
+        self.assertEqual('dev2', self._select(keystore, 'dev2', allow_user_interaction=True).device.id_)
+        self.assertIs(self.handler, client.connected_through)  # paired through the keystore's handler
+
+    def test_select_device_does_not_connect_for_a_device_that_cannot_tell_its_root(self):
+        # e.g. a Trezor, which needs the user for it: nothing to match without an id
+        self._as_on_android()
+        client = self._add_lazy_client('dev2', 'feed')
+        keystore = FakeKeystore(self.plugin, None, self.handler, root_fingerprint=ROOT_A)
         self.assertEqual('dev2', self._select(keystore, 'dev2').device.id_)
         self.assertFalse(client.is_paired())
 

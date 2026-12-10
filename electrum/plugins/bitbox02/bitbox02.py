@@ -145,6 +145,14 @@ class BitBox02Client(HardwareClientBase):
         return self._client_impl.root_fingerprint().hex()
 
     @runs_in_hwd_thread
+    def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                return None  # can't pair without the handler, e.g. when listing the devices
+            self.pair()  # can take the user, to unlock the device and confirm the pairing
+        return self._client_impl.root_fingerprint().hex()
+
+    @runs_in_hwd_thread
     def pair(self):
         handler = self.get_handler()
         assert handler

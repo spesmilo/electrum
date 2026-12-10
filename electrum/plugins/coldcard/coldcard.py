@@ -120,6 +120,21 @@ class CKCCClient(HardwareClientBase):
     def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
         return self.device.serial_number
 
+    def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
+            return None  # can't connect without the handler, e.g. when listing the devices
+        return self._session_root_fingerprint()
+
+    @runs_in_hwd_thread
+    @with_paired_device
+    def _session_root_fingerprint(self) -> Optional[str]:
+        # The root the device sent when the session was set up (see pair()), so free, unlike deriving an xpub. It goes
+        # stale if the passphrase is changed on the device during the session, which at worst makes select_device ask
+        # until the device is reconnected. request_root_fingerprint_from_device, whose root the wizard stores next to
+        # the xpub it derives, derives it instead (the base class's).
+        xfp = self._client_impl.master_fingerprint
+        return xfp2str(xfp) if xfp else None  # 0: no secrets on the device yet
+
     def __repr__(self):
         if not self.is_paired():
             return '<CKCCClient: not paired>'

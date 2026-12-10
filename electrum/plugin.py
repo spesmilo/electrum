@@ -1134,6 +1134,7 @@ class DeviceInfo(NamedTuple):
     plugin_name: Optional[str] = None  # manufacturer, e.g. "trezor"
     soft_device_id: Optional[str] = None  # if available, used to distinguish same-type hw devices
     model_name: Optional[str] = None  # e.g. "Ledger Nano S"
+    root_fingerprint: Optional[str] = None  # of the seed and passphrase the device serves, as far as its client knows
 
     def label_for_device_select(self) -> str:
         transport = self.device.transport.ui_string() if self.device.transport else 'unknown'
@@ -1638,9 +1639,9 @@ class DeviceMgr(ThreadJob):
 
     def _connect_on_scan(self, client: 'HardwareClientBase') -> None:
         """On desktop, connects to a listed device if that needs no user interaction, so that the listing has its
-        id, label and state. Not on Android, where opening a usb device asks the user for permission: there, a device
-        is connected to when it is first used. A device that may need the user to pair it (BitBox02) is paired when
-        it is selected for a keystore, see select_device."""
+        id, root, label and state. Not on Android, where opening a usb device asks the user for permission: there,
+        a device is connected to when it is first used. A device that may need the user to pair it (BitBox02) is
+        paired when it is selected for a keystore, see select_device."""
         if (platform.is_android() or client.is_paired()
                 or HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags):
             return
@@ -1684,49 +1685,79 @@ class DeviceMgr(ThreadJob):
             devices = None
 
         # select device automatically. (but only if we have reasonable expectation it is the correct one)
-        # method 1: select device by id
-        if keystore.soft_device_id:
-            for info in infos:
-                if info.soft_device_id == keystore.soft_device_id:
-                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched")
-                    return info
-            # the devices not connected to yet were listed without id (on Android, or failing to connect): connect
-            # to those that need no user interaction for it, and, if the user can be asked, pair with those that
-            # may need it (a BitBox02, unless unlocked and paired with this computer before), and match their id
+        # A device known to serve another root than the keystore's is never selected automatically: it can't serve
+        # the keystore before the user changes its seed or passphrase.
+        keystore_root = keystore.get_root_fingerprint()
+        keystore_root = keystore_root.lower() if keystore_root else None
+        # the roots the devices serve now, as far as known: from the listing, or once connected below
+        device_roots = {info.device.id_: info.root_fingerprint for info in infos}
+
+        def serves_keystore_root(info: 'DeviceInfo') -> Optional[bool]:
+            """Whether the device serves the root of the keystore now, None if unknown."""
+            device_root = device_roots.get(info.device.id_)
+            if keystore_root is None or device_root is None:
+                return None
+            return device_root.lower() == keystore_root
+
+        def is_keystore_device(soft_device_id: Optional[str]) -> bool:
+            return bool(keystore.soft_device_id) and soft_device_id == keystore.soft_device_id
+
+        # method 1: select a device serving the root of the keystore, i.e. its seed and passphrase.
+        #           If several do, preferably the device of the keystore, by soft_device_id
+        serving = [info for info in infos if serves_keystore_root(info)]
+        if serving:
+            self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: root fingerprint matched")
+            return next((info for info in serving if is_keystore_device(info.soft_device_id)), serving[0])
+        # method 2: select the device of the keystore, by soft_device_id
+        for info in infos:
+            if is_keystore_device(info.soft_device_id) and serves_keystore_root(info) is not False:
+                self.logger.debug(f"select_device. auto-selected(2) {plugin.device_name}: soft_device_id matched")
+                return info
+        # the devices not connected to yet were listed without root and id (on Android, or failing to connect):
+        # connect to those that need no user interaction for it, and, if the user can be asked, pair with those that
+        # may need it, and match their root and id as above
+        if keystore_root or keystore.soft_device_id:
             for info in infos:
                 client = self._client_by_id(info.device.id_)
-                if info.soft_device_id is not None or client is None or client.is_paired():
+                if client is None or client.is_paired():
                     continue
                 if (HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags
                         and not allow_user_interaction):
                     continue
                 client.set_keystore(keystore)  # so that it connects through the keystore's handler
                 try:
-                    soft_device_id = client.get_soft_device_id()
+                    if keystore_root:
+                        device_roots[info.device.id_] = client.get_root_fingerprint()
+                    soft_device_id = client.get_soft_device_id() if keystore.soft_device_id else None
                 except UserCancelled:  # e.g. the pairing of a BitBox02
                     raise
                 except Exception as e:
                     self.logger.info(f"select_device. cannot connect {plugin.device_name} {info.device.id_}: {e!r}")
                     continue
-                if soft_device_id == keystore.soft_device_id:
-                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched "
+                if serves_keystore_root(info):
+                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: root fingerprint matched "
                                       f"once connected")
                     return info
-        # method 2: select device by label
+                if is_keystore_device(soft_device_id) and serves_keystore_root(info) is not False:
+                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device_name}: soft_device_id matched "
+                                      f"once connected")
+                    return info
+        # method 3: select device by label
         #           but only if not a placeholder label and only if there is no collision
         device_labels = [info.label for info in infos]
         if (keystore.label not in PLACEHOLDER_HW_CLIENT_LABELS
                 and device_labels.count(keystore.label) == 1):
             for info in infos:
-                if info.label == keystore.label:
-                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device_name}: label recognised")
+                if info.label == keystore.label and serves_keystore_root(info) is not False:
+                    self.logger.debug(f"select_device. auto-selected(3) {plugin.device_name}: label recognised")
                     return info
-        # method 3: if there is only one device connected, and we don't have useful label/soft_device_id
+        # method 4: if there is only one device connected, and we don't have useful label/soft_device_id
         #           saved for keystore anyway, select it
         if (len(infos) == 1
                 and keystore.label in PLACEHOLDER_HW_CLIENT_LABELS
-                and keystore.soft_device_id is None):
-            self.logger.debug(f"select_device. auto-selected(3) {plugin.device_name}: only one device")
+                and keystore.soft_device_id is None
+                and serves_keystore_root(infos[0]) is not False):
+            self.logger.debug(f"select_device. auto-selected(4) {plugin.device_name}: only one device")
             return infos[0]
 
         self.logger.debug(f"select_device. auto-select failed for {plugin.device_name}. {allow_user_interaction=}")

@@ -405,6 +405,11 @@ class Ledger_Client(HardwareClientBase):
             self.pair()
         return self._client_impl.get_soft_device_id()
 
+    def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired() and (avoid_pairing or self.get_handler() is None):
+            return None  # can't connect without the handler, e.g. when listing the devices
+        return self.get_master_fingerprint().hex()
+
     @runs_in_hwd_thread
     @test_pin_unlocked
     @with_paired_device

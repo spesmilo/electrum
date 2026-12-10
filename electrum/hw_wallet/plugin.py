@@ -426,6 +426,19 @@ class HardwareClientBase(ABC):
         """
         return None
 
+    def get_root_fingerprint(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        """The root fingerprint of the seed and passphrase the device serves, as far as the client knows: e.g. a
+        Coldcard client tells the root its session was set up with, which goes stale if the passphrase is changed on
+        the device during the session. Used to select the device of a keystore, see DeviceMgr.select_device.
+        Unlike request_root_fingerprint_from_device, it must not need the user, e.g. for a PIN or passphrase, except
+        to connect or pair (select_device only lets it pair if the user can be asked): None if the device cannot
+        tell it without, as this default assumes.
+
+        Also None while it is not known yet, e.g. before connecting: with avoid_pairing, or without a handler,
+        it must not connect to the device to find out.
+        """
+        return None
+
     def is_paired(self):
         return True
 
@@ -454,7 +467,8 @@ class HardwareClientBase(ABC):
             initialized=self.is_initialized(),
             plugin_name=self.plugin.name,
             soft_device_id=self.get_soft_device_id() if self.is_paired() else HardwareClientBase.get_soft_device_id(self),
-            model_name=self.device_model_name()
+            model_name=self.device_model_name(),
+            root_fingerprint=self.get_root_fingerprint() if self.is_paired() else None,
         )
 
     @abstractmethod
