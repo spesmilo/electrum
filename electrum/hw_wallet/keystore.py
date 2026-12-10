@@ -153,13 +153,14 @@ class Hardware_KeyStore(Xpub, KeyStore):
             self.soft_device_id = client.get_soft_device_id()
             self.is_requesting_to_be_rewritten_to_wallet_file = True
 
-    def pairing_code(self) -> Optional[str]:
+    def pairing_code(self) -> str:
         """Used by the DeviceMgr to keep track of paired hw devices. Names the device and the root it is
-        paired with: the root changes with the passphrase, while e.g. a Trezor's soft device id doesn't."""
-        if not self.soft_device_id:
-            return None
+        paired with: the root changes with the passphrase, while e.g. a Trezor's soft device id doesn't.
+        It includes the plugin name, so keystores of different plugins never share a code. Without a soft
+        device id (the device cannot be identified uniquely), it names the plugin and the root only: any
+        device of the plugin paired with that root serves the keystore."""
         root = self.get_root_fingerprint()
-        return f"{self.plugin.name}/{self.soft_device_id}/{root.lower() if root else ''}"
+        return f"{self.plugin.name}/{self.soft_device_id or ''}/{root.lower() if root else ''}"
 
 
 hw_keystores = {}  # type: Dict[str, Type[Hardware_KeyStore]]

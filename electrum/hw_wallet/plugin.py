@@ -415,12 +415,16 @@ class HardwareClientBase(ABC):
         during USB device enumeration (called for each unpaired device).
         Stored in the wallet file.
 
-        In case the device is unpaired, we return None
+        It identifies the physical device uniquely, so it is None if the device cannot be identified uniquely,
+        e.g. if all devices of its kind report the same USB serial number. This default identifies none.
+        Don't fall back to the root fingerprint: it names the seed and passphrase in use, not the device.
+        Devices with the same seed share it, and it changes with the passphrase. A keystore without a soft
+        device id is tracked by its plugin name and root fingerprint only, see Hardware_KeyStore.pairing_code.
+
+        Also None while the id is not known yet, e.g. before connecting: with avoid_pairing, or without
+        a handler, it must not connect to the device to find out.
         """
-        if not self.is_paired():
-            return None
-        root_fp = self.request_root_fingerprint_from_device()
-        return root_fp
+        return None
 
     def is_paired(self):
         return True
@@ -495,6 +499,10 @@ class HardwareClientDummy(HardwareClientBase):
         self.error_text = error_text
 
     def get_xpub(self, bip32_path: str, xtype) -> str:
+        raise Exception(self.error_text)
+
+    def get_device_info_for_enumeration(self) -> 'DeviceInfo':
+        # listing the device fails with the error, which is how it is shown to the user
         raise Exception(self.error_text)
 
     def is_pairable(self) -> bool:
