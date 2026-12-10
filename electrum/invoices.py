@@ -6,8 +6,10 @@ import dataclasses
 from .stored_dict import StoredObject, stored_at
 from .i18n import _
 from .util import age, InvoiceError, format_satoshis
+from . import bip21
 from .bip21 import create_bip21_uri
 from .lnutil import hex_to_bytes
+from . import bolt11
 from .bolt11 import decode_bolt11_invoice, BOLT11Addr
 from . import constants
 from .bitcoin import COIN, TOTAL_COIN_SUPPLY_LIMIT_IN_BTC
@@ -91,6 +93,10 @@ def _decode_outputs(outputs) -> Optional[List[PartialTxOutput]]:
 LN_EXPIRY_NEVER = 100 * 365 * 24 * 60 * 60  # 100 years
 
 
+def _is_sane_timestamp(ts: int) -> bool:
+    return bip21.is_sane_timestamp_bip21(ts) and bolt11.is_sane_timestamp_bolt11(ts)
+
+
 @dataclasses.dataclass(kw_only=True)
 class BaseInvoice(StoredObject):
     """
@@ -122,8 +128,11 @@ class BaseInvoice(StoredObject):
         # some fields are validated, at init (the generated __init__ assigns them) and on later assignments
         if key == 'amount_msat':
             self._validate_amount(value)
-        elif key in ('time', 'exp', 'height') and not isinstance(value, int):
+        if key in ('time', 'exp', 'height') and not isinstance(value, int):
             raise TypeError(f"{key} must be an int, not {value!r}")
+        if key in ('time', 'exp'):
+            if not _is_sane_timestamp(value):
+                raise InvoiceError(f"'{key}' field is out-of-bounds: {value!r}")
         super().__setattr__(key, value)
 
     def is_lightning(self) -> bool:
