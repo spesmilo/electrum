@@ -197,8 +197,8 @@ def sweep_our_ctx(
         htlc timeout: CSV delay with anchors, CLTV locktime
         second-stage htlc transactions: CSV delay
 
-    'to_local' can be swept even if this is a breach (by us),
-    but HTLCs cannot (old HTLCs are no longer stored).
+    'to_local' is swept from any ctx of ours, even if this is a breach (by us).
+    We only hold htlc_signatures from the remote for the latest ctx, so only those HTLCs are swept.
 
     Outputs with CSV/CLTV are redeemed by LNWatcher.
     """
@@ -217,19 +217,19 @@ def sweep_our_ctx(
     to_local_witness_script = make_commitment_output_to_local_witness_script(
         their_revocation_pubkey, to_self_delay, our_localdelayed_pubkey)
     to_local_address = redeem_script_to_address('p2wsh', to_local_witness_script)
-    to_remote_address = None
-    # test if this is our_ctx
-    found_to_local = bool(ctx.get_output_idxs_from_address(to_local_address))
-    if not chan.is_backup():
-        assert chan.is_static_remotekey_enabled()
-        their_payment_pubkey = their_conf.payment_basepoint.pubkey
-        to_remote_address = make_commitment_output_to_remote_address(their_payment_pubkey, has_anchors=chan.has_anchors())
-        found_to_remote = bool(ctx.get_output_idxs_from_address(to_remote_address))
-    else:
-        found_to_remote = False
-    if not found_to_local and not found_to_remote:
+    to_local_output_idxs = ctx.get_output_idxs_from_address(to_local_address)
+    # offered HTLCs, in our ctx --> "timeout"
+    # received HTLCs, in our ctx --> "success"
+    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
+        chan=chan,
+        ctx=ctx,
+        pcp=our_pcp,
+        subject=LOCAL,
+        ctn=ctn)
+    # test if this is our ctx
+    # note: if it has neither our to_local nor htlc outputs, there is nothing in it that we can claim
+    if not to_local_output_idxs and not htlc_to_ctx_output_idx_map:
         return {}
-    #chan.logger.debug(f'(lnsweep) found our ctx: {to_local_address} {to_remote_address}')
     # other outputs are htlcs
     # if they are spent, we need to generate the script
     # so, second-stage htlc sweep should not be returned here
@@ -248,9 +248,8 @@ def sweep_our_ctx(
             )
 
     # to_local
-    output_idxs = ctx.get_output_idxs_from_address(to_local_address)
-    if actual_htlc_tx is None and output_idxs:
-        output_idx = output_idxs.pop()
+    if actual_htlc_tx is None and to_local_output_idxs:
+        output_idx = to_local_output_idxs.pop()
         if txin := sweep_ctx_to_local(
                 ctx=ctx,
                 output_idx=output_idx,
@@ -268,10 +267,11 @@ def sweep_our_ctx(
                 can_be_contested=False,
                 dust_override=False,
             )
-    we_breached = ctn < chan.get_oldest_unrevoked_ctn(LOCAL)
-    if we_breached:
-        chan.logger.info(f"(lnsweep) we breached. txid: {ctx.txid()}")
-        # return only our_ctx_to_local, because we don't keep htlc_signatures for old states
+    latest_ctn = chan.get_latest_ctn(LOCAL)
+    if ctn != latest_ctn:
+        # we have no htlc_signatures for any ctx except the latest one, so return early
+        if ctn < latest_ctn:
+            chan.logger.info(f"(lnsweep) we breached. txid: {ctx.txid()}")
         return txs
 
     # HTLCs
@@ -335,14 +335,6 @@ def sweep_our_ctx(
                         dust_override=False,
                     )
 
-    # offered HTLCs, in our ctx --> "timeout"
-    # received HTLCs, in our ctx --> "success"
-    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
-        chan=chan,
-        ctx=ctx,
-        pcp=our_pcp,
-        subject=LOCAL,
-        ctn=ctn)
     for (direction, htlc), (ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
         preimage = None
         if direction == RECEIVED:
@@ -558,7 +550,7 @@ def sweep_their_ctx_to_remote_backup(
 
 def sweep_their_ctx(
         *, chan: 'Channel',
-        ctx: Transaction) -> Optional[Dict[str, MaybeSweepInfo]]:
+        ctx: Transaction) -> Dict[str, MaybeSweepInfo]:
     """Handle the case when the remote force-closes with their ctx.
     Sweep outputs that do not have a CSV delay ('to_remote' and first-stage HTLCs).
     Outputs with CSV delay ('to_local' and second-stage HTLCs) are redeemed by LNWatcher.
@@ -576,7 +568,7 @@ def sweep_their_ctx(
     our_conf, their_conf = get_ordered_channel_configs(chan=chan, for_us=True)
     x = extract_ctx_secrets(chan, ctx)
     if not x:
-        return
+        return {}
     ctn, their_pcp, is_revocation, per_commitment_secret = x
     # to_local
     our_revocation_pubkey = derive_blinded_pubkey(our_conf.revocation_basepoint.pubkey, their_pcp)
@@ -595,7 +587,7 @@ def sweep_their_ctx(
     else:
         found_to_remote = False
     if not found_to_local and not found_to_remote:
-        return
+        return {}
     chan.logger.debug(f'(lnsweep) found their ctx: {to_local_address} {to_remote_address}')
 
     # remote anchor

@@ -497,7 +497,7 @@ class AbstractChannel(Logger, ABC):
         return cs.name
 
     @abstractmethod
-    def get_oldest_unrevoked_ctn(self, subject: HTLCOwner) -> int:
+    def get_latest_ctn(self, subject: HTLCOwner) -> int:
         pass
 
     @abstractmethod
@@ -727,7 +727,7 @@ class ChannelBackup(AbstractChannel):
     def is_public(self):
         return False
 
-    def get_oldest_unrevoked_ctn(self, who):
+    def get_latest_ctn(self, who):
         return -1
 
     def included_htlcs(self, subject, direction, ctn=None):
