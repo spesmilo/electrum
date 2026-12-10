@@ -940,7 +940,12 @@ def timestamp_to_datetime(timestamp: Union[int, float, None], *, utc: bool = Fal
     tz = DEFAULT_TIMEZONE
     if utc:
         tz = timezone.utc
-    return datetime.fromtimestamp(timestamp, tz=tz)
+    try:
+        return datetime.fromtimestamp(timestamp, tz=tz)
+    # This can raise at least (ValueError, OverflowError, OSError) for insanely large timestamps,
+    # depending on value and platform... Let's just catch generic Exception:
+    except Exception:
+        return None
 
 
 def format_time(timestamp: Union[int, float, None]) -> str:
@@ -963,13 +968,8 @@ def age(
 
     This method MUST NOT raise.
     """
+    from_date = timestamp_to_datetime(from_date)
     if from_date is None:
-        return _("Unknown")
-    try:
-        from_date = datetime.fromtimestamp(from_date)
-    # This can raise at least (ValueError, OverflowError, OSError) for insanely large timestamps,
-    # depending on value and platform... Let's just catch generic Exception:
-    except Exception:
         return _("Unknown")
     if since_date is None:
         since_date = datetime.now(target_tz)
