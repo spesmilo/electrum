@@ -32,7 +32,6 @@ import random
 import time
 import copy
 import math
-from functools import partial
 from collections import defaultdict
 from decimal import Decimal
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union, NamedTuple, Sequence, Dict, Any, Set, Iterable, Mapping
@@ -2056,6 +2055,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             locktime: Optional[int] = None,
             tx_version: Optional[int] = None,
             is_anchor_channel_opening: bool = False,
+            extra_fee: int = 0,  # e.g. what a CPFP pays for its unconfirmed parents
     ) -> PartialTransaction:
         """Can raise NotEnoughFunds or NoDynamicFeeEstimates."""
 
@@ -2090,7 +2090,11 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             nSequence = 0xffffffff - (2 if rbf else 1)
             txin.nsequence = nSequence
 
-        fee_estimator = partial(fee_policy.estimate_fee, network=self.network)
+        def coin_fee_estimator(size: Union[int, float, Decimal]) -> int:
+            return fee_policy.estimate_fee(size, network=self.network)
+
+        def fee_estimator(size: Union[int, float, Decimal]) -> int:
+            return coin_fee_estimator(size) + extra_fee
 
         # set if we merge with another transaction
         rbf_merge_txid = None
@@ -2151,6 +2155,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 outputs=txo,
                 change_addrs=change_addrs,
                 fee_estimator_vb=fee_estimator,
+                coin_fee_estimator_vb=coin_fee_estimator,  # extra_fee is paid once, not by each coin
                 dust_threshold=self.dust_threshold(),
                 BIP69_sort=BIP69_sort)
             if send_change_to_lightning and self.lnworker and self.lnworker.swap_manager.is_initialized.is_set():
@@ -2227,7 +2232,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             tx = PartialTransaction.from_io(list(tx_inputs), list(outputs))
 
         assert len(tx.inputs()) > 0, "any bitcoin tx must have at least 1 input by consensus"
-        assert len(tx.outputs()) > 0, "any bitcoin tx must have at least 1 output by consensus"
+        if not tx.outputs():
+            raise NotEnoughFunds()  # the change would be dust
         if locktime is None:
             # Timelock tx to current height.
             locktime = get_locktime_for_new_transaction(self.network)

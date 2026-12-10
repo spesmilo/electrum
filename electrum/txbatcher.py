@@ -370,20 +370,9 @@ class TxBatch(Logger):
                     self.logger.info(f"anchor not needed {prevout}")
                     self.batch_inputs.pop(prevout)
                     continue
-                prev_tx_current_fee = self.wallet.adb.get_tx_fee(prev_txid)
-                try:
-                    prev_tx_target_fee = self.fee_policy.estimate_fee(
-                        prev_tx.estimated_size(),
-                        network=self.wallet.network,
-                    )
-                except NoDynamicFeeEstimates:
-                    prev_tx_target_fee = None
-                fees_available = prev_tx_current_fee and prev_tx_target_fee
-                if fees_available and prev_tx_current_fee > prev_tx_target_fee:
-                    self.logger.info(
-                        f"not using anchor now, fee sufficient: "
-                        f"{prev_tx_current_fee=} > {prev_tx_target_fee=}", only_once=True,
-                    )
+                deficit = self._get_ctx_fee_deficit(prev_txid)
+                if deficit is not None and deficit < 0:
+                    self.logger.info(f"not using anchor now, fee sufficient: {deficit=}", only_once=True)
                     continue
             if spender_txid := self.wallet.adb.db.get_spent_outpoint(prev_txid, int(index)):
                 tx_mined_status = self.wallet.adb.get_tx_height(spender_txid)
@@ -409,10 +398,33 @@ class TxBatch(Logger):
             return False  # a CPFP of ctxs that are mined
         base_tx_fee = base_tx.get_fee()
         recommended_fee = self.fee_policy.estimate_fee(base_tx.estimated_size(), network=self.wallet.network)
+        recommended_fee += self._get_cpfp_extra_fee([txin.prevout for txin in base_tx.inputs()])
         should_bump_fee = base_tx_fee * 1.1 < recommended_fee
         if should_bump_fee:
             self.logger.info(f'base tx fee too low {base_tx_fee} < {recommended_fee}. we will bump the fee')
         return should_bump_fee
+
+    def _get_ctx_fee_deficit(self, ctx_txid: str) -> Optional[int]:
+        """What the ctx lacks to reach our target fee, negative if it pays more. None if unknown."""
+        ctx = self.wallet.adb.get_transaction(ctx_txid)
+        ctx_fee = self.wallet.adb.get_tx_fee(ctx_txid)
+        if ctx is None or ctx_fee is None:
+            return None
+        try:
+            target_fee = self.fee_policy.estimate_fee(ctx.estimated_size(), network=self.wallet.network)
+        except NoDynamicFeeEstimates:
+            return None
+        return target_fee - max(ctx_fee, 0)
+
+    def _get_cpfp_extra_fee(self, prevouts: Sequence[TxOutpoint]) -> int:
+        """What a tx spending prevouts pays for the unconfirmed ctxs of its anchors, at most their target fee."""
+        extra_fee = 0
+        for prevout in prevouts:
+            if (sweep_info := self.batch_inputs.get(prevout)) and sweep_info.is_anchor():
+                ctx_txid = prevout.txid.hex()
+                if self.wallet.adb.get_tx_height(ctx_txid).conf <= 0:
+                    extra_fee += max(0, self._get_ctx_fee_deficit(ctx_txid) or 0)
+        return extra_fee
 
     def is_done(self):
         # todo: require more than one confirmation
@@ -602,16 +614,33 @@ class TxBatch(Logger):
         inputs += self._create_inputs_from_tx_change(self._parent_tx, base_tx) if self._parent_tx else []
         # create tx
         coins = self.wallet.get_spendable_coins(nonlocal_only=True)
-        tx = self.wallet.make_unsigned_transaction(
-            coins=coins,
-            fee_policy=self.fee_policy,
-            base_tx=base_tx,
-            inputs=inputs,
-            outputs=outputs,
-            locktime=locktime,
-            BIP69_sort=False,
-            merge_duplicate_outputs=False,
-        )
+        def make_tx(extra_fee: int) -> PartialTransaction:
+            return self.wallet.make_unsigned_transaction(
+                coins=coins,
+                fee_policy=self.fee_policy,
+                base_tx=base_tx,
+                inputs=inputs,
+                outputs=outputs,
+                locktime=locktime,
+                BIP69_sort=False,
+                merge_duplicate_outputs=False,
+                extra_fee=extra_fee,
+            )
+        low, high = 0, self._get_cpfp_extra_fee([txin.prevout for txin in inputs + (base_tx.inputs() if base_tx else [])])
+        try:
+            tx = make_tx(high)
+        except NotEnoughFunds:
+            if not high:
+                raise
+            # our coins cannot bring the ctx to its target fee: pay what they allow
+            tx = make_tx(low)
+            while high - low > 1:
+                mid = (low + high) // 2
+                try:
+                    tx = make_tx(mid)
+                    low = mid
+                except NotEnoughFunds:
+                    high = mid
         # this assert will fail if we merge duplicate outputs
         for o in outputs: assert o in tx.outputs()
         return tx
