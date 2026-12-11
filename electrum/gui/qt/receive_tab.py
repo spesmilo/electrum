@@ -7,7 +7,7 @@ from typing import Optional, TYPE_CHECKING
 from PyQt6.QtGui import QFont, QCursor, QMouseEvent
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtWidgets import (QLabel, QVBoxLayout, QGridLayout, QTextEdit,
-                             QHBoxLayout, QPushButton, QWidget, QSizePolicy, QFrame)
+                             QHBoxLayout, QPushButton, QWidget, QSizePolicy, QFrame, QCheckBox)
 
 from electrum.i18n import _
 from electrum.util import InvoiceError, ChoiceItem
@@ -154,6 +154,13 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.toggle_qr_button.setEnabled(False)
         self.toolbar.insertWidget(2, self.toggle_qr_button)
 
+        self.address_only_checkbox = QCheckBox(_("Address only"))
+        self.address_only_checkbox.setToolTip(
+            _("Show the Bitcoin address by itself, without the amount, description, or other payment details."))
+        self.address_only_checkbox.setEnabled(False)
+        self.address_only_checkbox.clicked.connect(self.set_address_only)
+        self.toolbar.insertWidget(3, self.address_only_checkbox)
+
         # menu
         self.qr_menu_action = menu.addToggle(_("Show detached QR code window"), self.window.toggle_qr_window)
         menu.addAction(_("Import requests"), self.window.import_requests)
@@ -226,28 +233,42 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.config.GUI_QT_RECEIVE_TAB_QR_VISIBLE = b
         self.update_receive_widgets()
 
+    def set_address_only(self, checked: bool):
+        self.config.GUI_QT_RECEIVE_TAB_QR_ADDRESS_ONLY = checked
+        if checked:
+            self.config.GUI_QT_RECEIVE_TAB_QR_VISIBLE = True
+        self.update_current_request()
+
     def update_receive_widgets(self):
         b = self.config.GUI_QT_RECEIVE_TAB_QR_VISIBLE
         self.receive_widget.update_visibility(b, bool(self.receive_help_text.text()))
 
     def update_current_request(self):
-        if len(self.request_list.selectionModel().selectedRows(0)) > 1:
-            key = None
-        else:
-            key = self.request_list.get_current_key()
+        rows = self.request_list.selectionModel().selectedRows(0)
+        key = rows[0].data(self.request_list.key_role) if len(rows) == 1 else None
         req = self.wallet.get_request(key) if key else None
         if req != self.previous_request:
             self.previous_request = req
             self.confirmed_zeroconf_for_this_request = False
         if req is None:
-            self.receive_e.setText('')
             self.addr = self.URI = self.lnaddr = ''
             self.address_help = self.URI_help = self.ln_help = ''
+            self.receive_e.clear()
+            self.receive_qr.setData(None)
+            self.receive_help_text.setText('')
+            self.receive_widget.hide()
+            self.toggle_qr_button.setEnabled(False)
+            self.address_only_checkbox.setChecked(False)
+            self.address_only_checkbox.setEnabled(False)
+            self.update_receive_qr_window()
             return
         help_texts = self.wallet.get_help_texts_for_receive_request(req)
         self.addr = (req.get_address() or '') if not help_texts.address_is_error else ''
         self.URI = (self.wallet.get_request_URI(req) or '') if not help_texts.URI_is_error else ''
         self.lnaddr = self.wallet.get_bolt11_invoice(req) if not help_texts.ln_is_error else ''
+        self.address_only_checkbox.setEnabled(bool(self.addr and self.URI))
+        self.address_only_checkbox.setChecked(
+            bool(self.addr) and (not self.URI or self.config.GUI_QT_RECEIVE_TAB_QR_ADDRESS_ONLY))
         self.address_help = help_texts.address_help
         self.URI_help = help_texts.URI_help
         self.ln_help = help_texts.ln_help
@@ -277,6 +298,7 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         # always show
         self.receive_widget.setVisible(True)
         self.toggle_qr_button.setEnabled(True)
+        self.update_receive_widgets()
         self.update_receive_qr_window()
 
     def on_accept_zeroconf(self):
@@ -286,15 +308,12 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.update_receive_widgets()
 
     def get_tab_data(self):
+        if self.addr and (not self.URI or self.address_only_checkbox.isChecked()):
+            return self.addr, self.addr, self.address_help, _('Address')
         if self.URI:
-            out = self.URI, self.URI, self.URI_help, _('Bitcoin URI')
-        elif self.addr:
-            out = self.addr, self.addr, self.address_help, _('Address')
-        else:
-            # encode lightning invoices as uppercase so QR encoding can use
-            # alphanumeric mode; resulting in smaller QR codes
-            out = self.lnaddr, self.lnaddr.upper(), self.ln_help, _('Lightning Request')
-        return out
+            return self.URI, self.URI, self.URI_help, _('Bitcoin URI')
+        # Encode Lightning invoices in uppercase to use the QR alphanumeric mode.
+        return self.lnaddr, self.lnaddr.upper(), self.ln_help, _('Lightning Request')
 
     def update_receive_qr_window(self):
         if self.window.qr_window and self.window.qr_window.isVisible():
@@ -356,14 +375,10 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         return addr
 
     def do_clear(self):
-        self.receive_e.setText('')
-        self.addr = self.URI = self.lnaddr = ''
-        self.address_help = self.URI_help = self.ln_help = ''
-        self.receive_widget.setVisible(False)
-        self.toggle_qr_button.setEnabled(False)
         self.receive_message_e.setText('')
         self.receive_amount_e.setAmount(None)
         self.request_list.clearSelection()
+        self.update_current_request()
 
 
 class ReceiveWidget(QWidget):

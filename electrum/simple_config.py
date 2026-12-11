@@ -844,6 +844,7 @@ Warning: setting this to too low will result in lots of payment failures."""),
         short_desc=lambda: _('For hardware device; include xpubs'),
     )
     GUI_QT_RECEIVE_TAB_QR_VISIBLE = ConfigVar('receive_qr_visible', default=False, type_=bool)
+    GUI_QT_RECEIVE_TAB_QR_ADDRESS_ONLY = ConfigVar('receive_qr_address_only', default=False, type_=bool)
     GUI_QT_TX_EDITOR_SHOW_IO = ConfigVar(
         'show_tx_io', default=False, type_=bool,
         short_desc=lambda: _('Show inputs and outputs'),
