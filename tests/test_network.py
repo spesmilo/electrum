@@ -68,7 +68,7 @@ class MockNetwork(Logger):
         self.asyncio_loop = util.get_asyncio_loop()
         self.taskgroup = OldTaskGroup()
         self.proxy = None
-        self.bhi_lock = asyncio.Lock()
+        self.bhi_lock = util.AsyncPriorityLock()
         # for switch_lagging_interface
         self.auto_connect = True
         self.interface = None

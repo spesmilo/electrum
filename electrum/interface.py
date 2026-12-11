@@ -84,6 +84,9 @@ assert MAX_NUM_HEADERS_PER_REQUEST >= CHUNK_SIZE
 
 MAX_SERVER_BANNER_LEN = 2000  # in chars
 
+BHI_LOCK_PRIO_HIGH = 0
+BHI_LOCK_PRIO_MEDIUM = 100
+BHI_LOCK_PRIO_LOW = 200
 
 class NetworkTimeout:
     # seconds
@@ -631,6 +634,7 @@ class Interface(Logger):
         # Failing verification will get the interface closed.
         self.tip_header = None  # type: Optional[dict]
         self.tip = 0
+        self._bhi_lock_taken_time = None  # type: float | int | None
 
         self._headers_cache = LRUCache(maxsize=3*MAX_NUM_HEADERS_PER_REQUEST)  # type: LRUCache[int, bytes]
         self._rawtx_cache = LRUCache(maxsize=20)  # type: LRUCache[str, bytes]  # txid->rawtx
@@ -868,6 +872,14 @@ class Interface(Logger):
             raise ErrorSSLCertFingerprintMismatch('Refusing to connect to server due to cert fingerprint mismatch')
         self.logger.info("cert fingerprint verification passed")
 
+    def _is_holding_bhi_lock_too_long(self) -> bool:
+        if self.is_main_server():
+            return False
+        if self._bhi_lock_taken_time is None:
+            return False
+        timeout = self.network.get_network_timeout_seconds()
+        return time.monotonic() - self._bhi_lock_taken_time > timeout
+
     async def _maybe_warm_headers_cache(self, *, from_height: int, to_height: int, mode: ChainResolutionMode) -> None:
         """Populate header cache for block heights in range [from_height, to_height]."""
         assert from_height <= to_height, (from_height, to_height)
@@ -887,6 +899,8 @@ class Interface(Logger):
         if not is_non_negative_integer(height):
             raise Exception(f"{repr(height)} is not a block height")
         #self.logger.debug(f'get_block_header() {height} in {mode=}')
+        if self._is_holding_bhi_lock_too_long():
+            raise RequestTimedOut("held bhi_lock too long")
         # use lower timeout as we usually have network.bhi_lock here
         timeout = self.network.get_network_timeout_seconds(NetworkTimeout.Urgent)
         if raw_header := self._headers_cache.get(height):
@@ -912,6 +926,8 @@ class Interface(Logger):
             raise Exception(f"{repr(start_height)} is not a block height")
         if not is_non_negative_integer(count) or not (0 < count <= MAX_NUM_HEADERS_PER_REQUEST):
             raise Exception(f"{repr(count)} not an int in range ]0, {MAX_NUM_HEADERS_PER_REQUEST}]")
+        if self._is_holding_bhi_lock_too_long():
+            raise RequestTimedOut("held bhi_lock too long")
         self.logger.info(
             f"requesting block headers: [{start_height}, {start_height+count-1}], {count=}"
             + (f" (in {mode=})" if mode is not None else "")
@@ -1006,7 +1022,8 @@ class Interface(Logger):
                     break
                 end_height = min(start_height + CHUNK_SIZE - 1, tip)
                 size = end_height - start_height + 1
-                tasks.append((index, await group.spawn(self.get_block_headers(start_height=start_height, count=size))))
+                coro = self.get_block_headers(start_height=start_height, count=size, mode=ChainResolutionMode.CATCHUP)
+                tasks.append((index, await group.spawn(coro)))
         # try to connect chunks
         num_headers = 0
         for index, task in tasks:
@@ -1188,12 +1205,17 @@ class Interface(Logger):
         True - new header we didn't have, or reorg
         """
         height, header = self.tip, self.tip_header
-        async with self.network.bhi_lock:
-            if self.blockchain.height() >= height and self.blockchain.check_header(header):
-                # another interface amended the blockchain
-                return False
-            await self.sync_until(height)
-            return True
+        priority = BHI_LOCK_PRIO_HIGH if self.is_main_server() else BHI_LOCK_PRIO_LOW
+        try:
+            async with self.network.bhi_lock(priority=priority):
+                self._bhi_lock_taken_time = time.monotonic()
+                if self.blockchain.height() >= height and self.blockchain.check_header(header):
+                    # another interface amended the blockchain
+                    return False
+                await self.sync_until(height)
+                return True
+        finally:
+            self._bhi_lock_taken_time = None
 
     async def sync_until(
         self,
