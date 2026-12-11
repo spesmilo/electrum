@@ -190,6 +190,19 @@ class TxBatcher(Logger):
         tx = self.wallet.adb.db.get_transaction(txid)
         return any(b._sweeps_only and b.is_mine(txid) and not b._is_cpfp_of_mined_ctxs(tx) for b in list(self.tx_batches.values()))
 
+    def get_held_coins(self) -> Set[TxOutpoint]:
+        """Coins that other spenders must not take: the inputs of a tx we are signing,
+        and the outputs of an unmined tx of an anchor or contested batch, which a child would prevent us from replacing.
+        """
+        adb = self.wallet.adb
+        coins = set()
+        for batch in list(self.tx_batches.values()):
+            coins |= batch._held_prevouts
+            for txid in list(batch._batch_txids):
+                if (tx := adb.db.get_transaction(txid)) and adb.get_tx_height(txid).height() <= 0 and self.is_sweeps_only_tx(txid):
+                    coins |= {TxOutpoint(bytes.fromhex(txid), i) for i in range(len(tx.outputs()))}
+        return coins
+
     async def run_batch(self, key: str, batch: 'TxBatch') -> None:
         await batch.run()
         self.delete_batch(key)
@@ -281,6 +294,7 @@ class TxBatch(Logger):
         self._sweeps_only = storage.get('sweeps_only', False)  # for an anchor or contested inputs: never has payments
         self._broadcast_heights = {}  # type: Dict[str, int]  # txid -> height of our last broadcast
         self._retry_height = 0  # do not create a tx before that height
+        self._held_prevouts = set()  # type: Set[TxOutpoint]  # inputs of the tx we are signing, until it is in adb
 
     @property
     def fee_policy(self) -> FeePolicy:
@@ -609,9 +623,8 @@ class TxBatch(Logger):
             # nothing to do
             return
 
-        # reserve its coins until it is in adb
-        prevouts = [txin.prevout for txin in tx.inputs()]
-        self.wallet.set_reserved_state_of_coins(prevouts, True)
+        # hold its coins until it is in adb
+        self._held_prevouts = set(txin.prevout for txin in tx.inputs())
         try:
             # await password
             # Note: A payment removed while we wait for the password is still broadcast
@@ -633,7 +646,7 @@ class TxBatch(Logger):
                 return
             self._base_tx = tx
         finally:
-            self.wallet.set_reserved_state_of_coins(prevouts, False)
+            self._held_prevouts = set()
 
     async def _broadcast(self, tx: Transaction) -> bool:
         self._broadcast_heights[tx.txid()] = self.wallet.adb.get_local_height()
