@@ -50,7 +50,8 @@ import certifi
 from .util import (ignore_exceptions, log_exceptions, bfh, ESocksProxy,
                    is_integer, is_non_negative_integer, is_hash256_str, is_hex_str,
                    is_int_or_float, is_non_negative_int_or_float, OldTaskGroup,
-                   send_exception_to_crash_reporter, error_text_str_to_safe_str, versiontuple)
+                   send_exception_to_crash_reporter, error_text_str_to_safe_str, versiontuple,
+                   EventListener, event_listener)
 from . import util
 from . import x509
 from . import pem
@@ -600,7 +601,7 @@ def _get_cert_path_for_host(*, config: 'SimpleConfig', host: str) -> str:
     return os.path.join(config.path, 'certs', filename)
 
 
-class Interface(Logger):
+class Interface(Logger, EventListener):
 
     def __init__(self, *, network: 'Network', server: ServerAddr):
         assert isinstance(server, ServerAddr), f"expected ServerAddr, got {type(server)}"
@@ -647,6 +648,8 @@ class Interface(Logger):
         self.debug = False
 
         self.taskgroup = OldTaskGroup()
+
+        self.register_callbacks()
 
         async def spawn_task():
             task = await self.network.taskgroup.spawn(self.run())
@@ -774,6 +777,7 @@ class Interface(Logger):
                 await self.network.connection_down(self)
                 # if was not 'ready' yet, schedule waiting coroutines:
                 self.ready.cancel()
+                self.unregister_callbacks()
         return wrapper_func
 
     @ignore_exceptions  # do not kill network.taskgroup
@@ -1399,6 +1403,31 @@ class Interface(Logger):
 
     def blockchain(self) -> Optional[Blockchain]:
         return self._blockchain
+
+    @event_listener
+    def on_event_blockchain_updated(self, *args):
+        self._maybe_reassign_chain_based_on_tip()
+
+    def _maybe_reassign_chain_based_on_tip(self):
+        """maintain invariant self._blockchain refers to most-work chain that contains our tip"""
+        assert util.get_running_loop() == util.get_asyncio_loop(), f"this must be run on the asyncio thread!"
+        if self.tip_header is None:
+            return
+        # If bhi_lock is taken, and is taken by *this* interface, we exit,
+        # as it is not safe to modify self._blockchain:
+        if self._bhi_lock_taken_time is not None:
+            return  # We will likely get called again soon.
+        # If iface tip is at a lower-height-than the forkpoint of a reorg, the reorg turned
+        # the chain object of the iface into the losing branch. Look up its chain again.
+        #            - O <- P <- Q         iface.blockchain
+        #          /
+        #   .. <- F <- G <- H <- I <- J    check_header(F)
+        #         ^ iface_tip
+        chain = self.bc_mgr.check_header(self.tip_header)
+        if chain and chain != self._blockchain:
+            self.logger.info(f"updated chain. {chain.forkpoint=}, {chain.height()=}")
+            self._blockchain = chain
+            util.trigger_callback('blockchain_updated')  # can recurse, but typically only once
 
     @classmethod
     def client_name(cls) -> str:
