@@ -2424,7 +2424,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if not txid:
             return
         txid = str(txid).strip()
-        tx = self.wallet.adb.get_transaction(txid)
+        tx = self.wallet.db.get_transaction(txid)
         if tx is None:
             raw_tx = self._fetch_tx_from_network(txid, parent=parent)
             if not raw_tx:

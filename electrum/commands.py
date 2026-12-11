@@ -1118,7 +1118,10 @@ class Commands(Logger):
             fx = None
         for item in out:
             if show_addresses:
-                tx = wallet.adb.get_transaction(item['txid'])
+                tx = wallet.db.get_transaction(item['txid'])
+                if isinstance(tx, PartialTransaction):  # the json of an unsigned input includes its height
+                    for txin in tx.inputs():
+                        txin.set_mined_info(wallet.adb.get_tx_height(txin.prevout.txid.hex()))
                 item['inputs'] = list(map(lambda x: x.to_json(), tx.inputs()))
                 item['outputs'] = list(map(lambda x: {'address': x.get_ui_address_str(), 'value_sat': x.value},
                                            tx.outputs()))

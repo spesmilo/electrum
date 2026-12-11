@@ -126,7 +126,7 @@ async def _append_utxos_to_inputs(
         prevout = TxOutpoint.from_str(prevout_str)
         txin = PartialTxInput(prevout=prevout)
         txin.utxo = prev_tx
-        txin.block_height = int(item['height'])
+        txin.block_height = int(item['height'])  # trusts the server, no SPV
         txin.script_descriptor = script_descriptor
         inputs.append(txin)
 
@@ -2793,9 +2793,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         That is, network requests are *not* done to fetch missing prev txs!
         For that, use txin.add_info_from_network.
         """
-        # note: we add input utxos regardless of is_mine
+        # note: we add input utxos and their mined info regardless of is_mine
+        prev_txid = txin.prevout.txid.hex()
+        prev_tx = self.db.get_transaction(prev_txid)
         if txin.utxo is None:
-            txin.utxo = self.db.get_transaction(txin.prevout.txid.hex())
+            txin.utxo = prev_tx
+        if prev_tx:  # otherwise we know nothing
+            txin.set_mined_info(self.adb.get_tx_height(prev_txid))
         if not isinstance(txin, PartialTxInput):
             return
         address = self.adb.get_txin_address(txin)
@@ -2809,7 +2813,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             txin.script_descriptor = desc
         txin.is_mine = True
         self._add_txinout_derivation_info(txin, address, only_der_suffix=only_der_suffix)
-        txin.set_mined_info(self.adb.get_tx_height(txin.prevout.txid.hex()))
 
     def has_support_for_slip_19_ownership_proofs(self) -> bool:
         return False

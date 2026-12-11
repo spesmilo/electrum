@@ -572,7 +572,7 @@ class SwapManager(Logger):
         #       It's an accepted tradeoff and rather unlikely that the swap counterparty manages to make us connect to
         #       their malicious Electrum server, unless they would spin-up some form of sybil attack and the user isn't
         #       using their personal Electrum server.
-        spending_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+        spending_tx = self.wallet.db.get_transaction(swap.spending_txid)
         if spending_tx is None:
             return None
         preimage = self.extract_preimage(swap, spending_tx)
@@ -734,7 +734,7 @@ class SwapManager(Logger):
         self.logger.debug(f"_claim_to_output: {funding_tx_confirmed=} {already_broadcast=}")
 
         # add tx to db so it can be shown as future tx
-        if not self.wallet.adb.get_transaction(tx.txid()):
+        if not self.wallet.db.get_transaction(tx.txid()):
             try:
                 self.wallet.adb.add_transaction(tx)
             except Exception:
@@ -1733,7 +1733,7 @@ class SwapManager(Logger):
                 'group_label': group_label,
             }
             if not swap.is_reverse:
-                claim_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+                claim_tx = self.wallet.db.get_transaction(swap.spending_txid)
                 if claim_tx and not self.extract_preimage(swap, claim_tx):
                     # if the spending_tx is in the wallet, this will add it
                     # to the group (see wallet.get_full_history)
@@ -1744,7 +1744,7 @@ class SwapManager(Logger):
                     }
                     self.wallet._accounting_addresses.add(swap.lockup_address)
             elif swap.is_reverse and swap.claim_to_output:  # submarine payment
-                claim_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+                claim_tx = self.wallet.db.get_transaction(swap.spending_txid)
                 payee_spk = address_to_script(swap.claim_to_output[0])
                 if claim_tx and payee_spk not in (o.scriptpubkey for o in claim_tx.outputs()):
                     # the swapserver must have refunded itself as the claim_tx did not spend

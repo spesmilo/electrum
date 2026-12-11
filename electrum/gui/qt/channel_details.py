@@ -164,7 +164,7 @@ class ChannelDetailsDialog(QtWidgets.QDialog, MessageBoxMixin, QtEventListener):
 
     @QtCore.pyqtSlot(str)
     def show_tx(self, link_text: str):
-        tx = self.wallet.adb.get_transaction(link_text)
+        tx = self.wallet.db.get_transaction(link_text)
         if not tx:
             self.show_error(_("Transaction not found."))
             return

@@ -867,7 +867,7 @@ class TxDialog(QDialog, MessageBoxMixin):
             # note: when not finalized, RBF and locktime changes do not trigger
             #       a make_tx, so the txid is unreliable, hence:
             self.tx_hash_e.setText(_('Unknown'))
-        tx_in_db = bool(self.wallet.adb.get_transaction(txid))
+        tx_in_db = bool(self.wallet.db.get_transaction(txid))
         if not desc and not tx_in_db:
             self.tx_desc.hide()
             self.tx_desc_label.hide()

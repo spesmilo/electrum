@@ -137,7 +137,7 @@ class ToyServerTestCase(ElectrumTestCase):
 
     async def wait_for_tx(self, tx: Transaction) -> Transaction:
         """wait until the wallets tx concerns have it, and are up to date"""
-        await self.wait_until(lambda: any(w.adb.get_transaction(tx.txid()) is not None for w in self.wallets))
+        await self.wait_until(lambda: any(w.db.get_transaction(tx.txid()) is not None for w in self.wallets))
         await self.sync()
         return tx
 

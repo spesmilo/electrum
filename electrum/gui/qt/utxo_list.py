@@ -320,7 +320,7 @@ class UTXOList(MyTreeView):
             utxo = coins[0]
             txid = utxo.prevout.txid.hex()
             # "Details"
-            tx = self.wallet.adb.get_transaction(txid)
+            tx = self.wallet.db.get_transaction(txid)
             if tx:
                 label = self.wallet.get_label_for_txid(txid)
                 menu.addAction(_("Privacy analysis"), lambda: self.main_window.show_utxo(utxo))

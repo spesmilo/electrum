@@ -242,7 +242,7 @@ class TestTxBatcher(ElectrumTestCase):
         wallet = self._create_wallet()
         # fund wallet
         funding_tx = await self._fund_wallet(wallet)
-        assert wallet.adb.get_transaction(funding_tx.txid()) is not None
+        assert wallet.db.get_transaction(funding_tx.txid()) is not None
         self.logger.info(f'wallet balance {wallet.get_balance()}')
         # payment 1 -> tx1(output1)
         output1 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 10_000)
@@ -253,14 +253,14 @@ class TestTxBatcher(ElectrumTestCase):
         output2 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 20_000)
         wallet.txbatcher.add_payment_output('default', output2)
         tx1_prime = await self.network.next_tx()
-        assert wallet.adb.get_transaction(tx1_prime.txid()) is not None
+        assert wallet.db.get_transaction(tx1_prime.txid()) is not None
         assert len(tx1_prime.outputs()) == 3
         assert output1 in tx1_prime.outputs()
         assert output2 in tx1_prime.outputs()
         # tx1 gets confirmed, tx2 gets removed
         mine_tx(wallet, tx1)
-        assert wallet.adb.get_transaction(tx1.txid()) is not None
-        assert wallet.adb.get_transaction(tx1_prime.txid()) is None
+        assert wallet.db.get_transaction(tx1.txid()) is not None
+        assert wallet.db.get_transaction(tx1_prime.txid()) is None
         # txbatcher creates tx2
         tx2 = await self.network.next_tx()
         assert output1 in tx1.outputs()
@@ -296,14 +296,14 @@ class TestTxBatcher(ElectrumTestCase):
         wallet.txbatcher.add_payment_output('default', output2)
         tx1_prime = await self.network.next_tx()
         assert output2 in tx1_prime.outputs()
-        assert wallet.adb.get_transaction(tx1.txid()) is None
-        assert wallet.adb.get_transaction(tx1_prime.txid()) is not None
+        assert wallet.db.get_transaction(tx1.txid()) is None
+        assert wallet.db.get_transaction(tx1_prime.txid()) is not None
         self.network.default_broadcast_outcome = 'rejected'
         output3 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 30_000)
         wallet.txbatcher.add_payment_output('default', output3)
         await asyncio.sleep(10 * wallet.txbatcher.SLEEP_INTERVAL)
         assert self.network.broadcasts[-1] != tx1_prime.txid()
-        assert wallet.adb.get_transaction(self.network.broadcasts[-1]) is None
+        assert wallet.db.get_transaction(self.network.broadcasts[-1]) is None
         # the server tells us about tx1'
         self.network.default_broadcast_outcome = 'ok'
         self.network.sync_delay = False
@@ -339,14 +339,14 @@ class TestTxBatcher(ElectrumTestCase):
         assert output2 in tx1_prime.outputs()
         await asyncio.sleep(10 * wallet.txbatcher.SLEEP_INTERVAL)
         assert self.network._tx_queue.empty()
-        assert wallet.adb.get_transaction(tx1.txid()) is not None
-        assert wallet.adb.get_transaction(tx1_prime.txid()) is None
+        assert wallet.db.get_transaction(tx1.txid()) is not None
+        assert wallet.db.get_transaction(tx1_prime.txid()) is None
         # the server tells us about tx1'
         self.network.sync_delay = False
         self.network.sync()
         self.network.local_height += 1
         await asyncio.sleep(10 * wallet.txbatcher.SLEEP_INTERVAL)
-        assert wallet.adb.get_transaction(tx1.txid()) is None
+        assert wallet.db.get_transaction(tx1.txid()) is None
         assert wallet.txbatcher.tx_batches['default']._base_tx.txid() == tx1_prime.txid()
         assert self.network._tx_queue.empty()
 
@@ -435,7 +435,7 @@ class TestTxBatcher(ElectrumTestCase):
         await batch.run_iteration()
         tx1_prime_txid = self.network.broadcasts[-1]
         self.assertNotEqual(tx1.txid(), tx1_prime_txid)
-        self.assertIsNone(wallet.adb.get_transaction(tx1_prime_txid))
+        self.assertIsNone(wallet.db.get_transaction(tx1_prime_txid))
         self.assertEqual(TX_HEIGHT_LOCAL, wallet.adb.get_tx_height(tx1.txid()).height())
         self.assertEqual(tx1.txid(), batch._base_tx.txid())
         n = len(self.network.broadcasts)
@@ -465,7 +465,7 @@ class TestTxBatcher(ElectrumTestCase):
         output2 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 20_000)
         wallet.txbatcher.add_payment_output('default', output2)
         await batch.run_iteration()
-        self.assertIsNone(wallet.adb.get_transaction(self.network.broadcasts[-1]))
+        self.assertIsNone(wallet.db.get_transaction(self.network.broadcasts[-1]))
         self.assertEqual(tx1.txid(), batch._base_tx.txid())
         # tx1 gets mined
         mine_tx(wallet, tx1)
@@ -483,7 +483,7 @@ class TestTxBatcher(ElectrumTestCase):
         wallet.txbatcher.add_payment_output('default', output2)
         with mock.patch.object(batch, 'sign_transaction', mock.AsyncMock(return_value=None)):
             await batch.run_iteration()
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1.txid()))
         self.assertEqual(tx1.txid(), (await batch.find_base_tx()).txid())
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
@@ -497,7 +497,7 @@ class TestTxBatcher(ElectrumTestCase):
         batch = wallet.txbatcher.tx_batches['default']
         coins = [c.prevout for c in wallet.get_spendable_coins()]
         async def sign_transaction(tx):
-            self.assertIsNone(wallet.adb.get_transaction(tx.txid()))
+            self.assertIsNone(wallet.db.get_transaction(tx.txid()))
             spendable = [c.prevout for c in wallet.get_spendable_coins()]
             self.assertTrue(all(txin.prevout not in spendable for txin in tx.inputs()))
             return None  # the password is not entered
@@ -575,8 +575,8 @@ class TestTxBatcher(ElectrumTestCase):
         self.assertIn(output2, tx2.outputs())
         self.assertNotIn(output1, tx2.outputs())
         self.assertIn(tx1.txid(), [txin.prevout.txid.hex() for txin in tx2.inputs()])
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1.txid()))
-        self.assertIsNotNone(wallet.adb.get_transaction(child.txid()))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1.txid()))
+        self.assertIsNotNone(wallet.db.get_transaction(child.txid()))
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_sweep_of_forgotten_base_is_added_again(self, mock_save_db):
@@ -640,8 +640,8 @@ class TestTxBatcher(ElectrumTestCase):
         output2 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 20_000)
         wallet.txbatcher.add_payment_output('default', output2)
         await batch.run_iteration()
-        self.assertIsNone(wallet.adb.get_transaction(self.network.broadcasts[-1]))
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(self.network.broadcasts[-1]))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1.txid()))
         # the server reports C
         self.network.default_broadcast_outcome = 'ok'
         wallet.adb.receive_tx_callback(child, tx_height=TX_HEIGHT_UNCONFIRMED)
@@ -736,7 +736,7 @@ class TestTxBatcher(ElectrumTestCase):
         wallet.txbatcher.add_payment_output('default', output2)
         tx1_prime = await self.network.next_tx()
         wallet.adb.receive_tx_callback(tx1, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertIsNone(wallet.adb.get_transaction(tx1_prime.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1_prime.txid()))
         output3 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 30_000)
         wallet.txbatcher.add_payment_output('default', output3)
         tx2 = await self.network.next_tx()
@@ -761,8 +761,8 @@ class TestTxBatcher(ElectrumTestCase):
         output2 = PartialTxOutput.from_address_and_value(OUTGOING_ADDRESS, 20_000)
         wallet.txbatcher.add_payment_output('default', output2)
         await batch.run_iteration()
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1.txid()))
-        self.assertIsNone(wallet.adb.get_transaction(self.network.broadcasts[-1]))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(self.network.broadcasts[-1]))
         n = len(self.network.broadcasts)
         await batch.run_iteration()
         self.assertEqual(n, len(self.network.broadcasts))
@@ -803,8 +803,8 @@ class TestTxBatcher(ElectrumTestCase):
         await batch.run_iteration()
         tx1_prime_txid = self.network.broadcasts[-1]
         self.assertNotEqual(tx1.txid(), tx1_prime_txid)
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1.txid()))
-        self.assertIsNone(wallet.adb.get_transaction(tx1_prime_txid))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1_prime_txid))
         n = len(self.network.broadcasts)
         await batch.run_iteration()
         self.assertEqual(n, len(self.network.broadcasts))
@@ -939,10 +939,10 @@ class TestTxBatcher(ElectrumTestCase):
         replacement.invalidate_ser_cache()
         wallet.sign_transaction(replacement, password=None)
         replacement = Transaction(replacement.serialize())
-        spent = [wallet.adb.get_transaction(txin.prevout.txid.hex()).outputs()[txin.prevout.out_idx] for txin in replacement.inputs()]
+        spent = [wallet.db.get_transaction(txin.prevout.txid.hex()).outputs()[txin.prevout.out_idx] for txin in replacement.inputs()]
         verify_transaction(replacement, spent)
         wallet.adb.receive_tx_callback(replacement, tx_height=TX_HEIGHT_UNCONFIRMED)
-        assert wallet.adb.get_transaction(tx1.txid()) is None
+        assert wallet.db.get_transaction(tx1.txid()) is None
         return wallet, batch, tx1, replacement, output1, output2
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
@@ -987,7 +987,7 @@ class TestTxBatcher(ElectrumTestCase):
         self.assertEqual(TX_HEIGHT_LOCAL, wallet.adb.get_tx_height(replacement.txid()).height())
         await batch.run_iteration()
         tx2 = await self.network.next_tx()
-        self.assertIsNone(wallet.adb.get_transaction(replacement.txid()))
+        self.assertIsNone(wallet.db.get_transaction(replacement.txid()))
         self.assertIn(output1, tx2.outputs())
         self.assertIn(output2, tx2.outputs())
         self.assertIn(SWAP_SWEEP_INFO.txin.prevout, [txin.prevout for txin in tx2.inputs()])
@@ -1010,7 +1010,7 @@ class TestTxBatcher(ElectrumTestCase):
         # the sender of u replaces funding_tx2
         funding_tx2_replacement = make_tx(funding_tx2.inputs(), [(wallet.get_receiving_addresses()[1], 199_000)])
         wallet.adb.receive_tx_callback(funding_tx2_replacement, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1.txid()))
         # the next tx paying o1 conflicts with tx1
         tx2 = await self.network.next_tx()
         self.assertIn(output1, tx2.outputs())
@@ -1044,7 +1044,7 @@ class TestTxBatcher(ElectrumTestCase):
         wallet = self._create_wallet()
         # fund wallet
         funding_tx = await self._fund_wallet(wallet)
-        assert wallet.adb.get_transaction(funding_tx.txid()) is not None
+        assert wallet.db.get_transaction(funding_tx.txid()) is not None
         self.logger.info(f'wallet balance1 {wallet.get_balance()}')
 
         # to_self_payment tx1
@@ -1104,7 +1104,7 @@ class TestTxBatcher(ElectrumTestCase):
         self.assertIn(output2, tx2.outputs())
         self.assertNotIn(output_other, tx2.outputs())
         self.assertNotIn(output1, tx2.outputs())
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1_other.txid()))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1_other.txid()))
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_replacement_of_base_tx_with_txout_of_sweep_input(self, mock_save_db):
@@ -1186,7 +1186,7 @@ class TestTxBatcher(ElectrumTestCase):
         their_txin = TxInput(prevout=s1.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
         their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s1.txin.value_sats() - 1000)])  # related, so that adb stores it
         wallet.adb.receive_tx_callback(their_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1.txid()))
         await batch.run_iteration()
         tx2 = await self.network.next_tx()
         self.assertEqual([s2.txin.prevout], [txin.prevout for txin in tx2.inputs()])
@@ -1247,7 +1247,7 @@ class TestTxBatcher(ElectrumTestCase):
         n = len(self.network.broadcasts)
         await batch.run_iteration()
         self.assertEqual([tx1_bumped.txid()], self.network.broadcasts[n:])
-        self.assertIsNotNone(wallet.adb.get_transaction(tx1_bumped.txid()))
+        self.assertIsNotNone(wallet.db.get_transaction(tx1_bumped.txid()))
 
     @mock.patch.object(wallet.Abstract_Wallet, 'save_db')
     async def test_contested_batch_forgets_a_dropped_prevout(self, mock_save_db):
@@ -1298,7 +1298,7 @@ class TestTxBatcher(ElectrumTestCase):
         their_txin = TxInput(prevout=s.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
         their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s.txin.value_sats() - 1000)])  # related, so that adb stores it
         wallet.adb.receive_tx_callback(their_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1.txid()))
         wallet.adb.remove_transaction(their_tx.txid())
         await batch.run_iteration()
         tx2 = await self.network.next_tx()
@@ -1324,7 +1324,7 @@ class TestTxBatcher(ElectrumTestCase):
                 their_txin = TxInput(prevout=s.txin.prevout, script_sig=b'', witness=construct_witness([b'theirs']))
                 their_tx = make_tx([their_txin], [(wallet.get_receiving_address(), s.txin.value_sats() - 1000)])  # related, so that adb stores it
                 mine_tx(wallet, their_tx)
-                self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+                self.assertIsNone(wallet.db.get_transaction(tx1.txid()))
                 for _ in range(2):
                     await batch.run_iteration()
                 self.assertTrue(batch.is_done())
@@ -1376,7 +1376,7 @@ class TestTxBatcher(ElectrumTestCase):
         prevout = tx1.inputs()[0].prevout
         funding_tx2_replacement = make_tx(funding_tx2.inputs(), [(wallet.get_receiving_addresses()[1], 199_000)])
         wallet.adb.receive_tx_callback(funding_tx2_replacement, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertIsNone(wallet.adb.get_transaction(tx1.txid()))
+        self.assertIsNone(wallet.db.get_transaction(tx1.txid()))
         batch = TxBatcher(wallet).tx_batches['default']
         await batch.run_iteration()
         self.assertFalse(batch.is_done())

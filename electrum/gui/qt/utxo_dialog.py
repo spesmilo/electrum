@@ -150,7 +150,7 @@ class UTXODialog(WindowModalDialog):
     def open_tx(self, txid):
         if isinstance(txid, QUrl):
             txid = txid.toString(QUrl.UrlFormattingOption.None_)
-        tx = self.wallet.adb.get_transaction(txid)
+        tx = self.wallet.db.get_transaction(txid)
         if not tx:
             return
         self.main_window.show_transaction(tx)
