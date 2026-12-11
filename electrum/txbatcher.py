@@ -37,7 +37,7 @@
 #
 # A replacement is added to adb once the server has accepted it. Else, its predecessor remains
 # our latest tx, and we create a new replacement at the next block.
-# A tx without predecessor is added to adb whatever the server answers, and rebroadcast once per block.
+# A tx without predecessor is added to adb before it is broadcast, and rebroadcast once per block.
 #
 #
 # Notes:
@@ -487,14 +487,16 @@ class TxBatch(Logger):
             self.logger.info(f'base tx fee too low {base_tx_fee} < {recommended_fee}. we will bump the fee')
         return should_bump_fee
 
-    def _get_parent_txid(self) -> Optional[str]:
-        """Until the first tx of a new batch: the tx whose change (_prevout) our next tx must spend."""
-        return self._prevout.split(':')[0] if self._prevout and not self._batch_txids else None
-
-    def is_done(self):
-        if (parent_txid := self._get_parent_txid()) and self.wallet.adb.get_tx_height(parent_txid).conf <= 0:
-            return False  # a payment added again after a restart must spend its change
-        return len(self.batch_inputs) == 0 and len(self.batch_payments) == 0 and len(self._batch_txids) == 0
+    def is_done(self) -> bool:
+        """Whether nothing is left to pay or sweep, and no coin is left that our next tx must spend."""
+        if self.batch_inputs or self.batch_payments:
+            return False
+        if self._prevout is None:
+            return True
+        if not self._batch_txids:
+            # chained to a tx, before our first tx: a payment added again after a restart must spend its change
+            return self.wallet.adb.get_tx_height(self._prevout.split(':')[0]).conf > 0
+        return False  # a tx of ours is not settled. after a restart, only _prevout leads back to it
 
     def can_sign_inputs(self, tx) -> bool:
         # Fixme: on restart, may return False until self.batch_inputs is populated
@@ -531,8 +533,8 @@ class TxBatch(Logger):
             return None
         elif conf == 0 and tx.has_change() and self.has_only_batch_outputs(tx) and self.can_sign_inputs(tx):
             self.logger.info(f'base tx was replaced by {tx.txid()}')
-            self._batch_txids.append(txid)
-            self._new_base_tx(tx)
+            self._add_batch_tx(tx)
+            self._base_tx = tx
         elif conf < NUM_CONF and not tx.has_change() and not self.is_contested():
             # our next tx would not conflict with the tx it replaced
             self.logger.info(f'base tx was replaced by {txid}, which has no change. waiting until it is mined', only_once=True)
@@ -563,14 +565,20 @@ class TxBatch(Logger):
         return self._base_tx
 
     async def run_iteration(self) -> None:
-        if (parent_txid := self._get_parent_txid()) and not self.wallet.adb.get_transaction(parent_txid):
-            raise TxBatchFailure(f"parent tx missing, dropping batch {len(self.batch_inputs)=}, {len(self.batch_payments)=}")
-        if parent_txid:
-            # no longer bumped, but our next tx spends its change
-            await self._rebroadcast_with_ancestors(parent_txid)
         base_tx = await self.find_base_tx()
         if base_tx and not self.is_mine(base_tx.txid()):
             return  # waiting until it is mined
+        if base_tx is None and self._prevout:
+            # no tx of ours spends _prevout: our next tx needs the tx that created it
+            prev_txid = self._prevout.split(':')[0]
+            if self.wallet.adb.get_transaction(prev_txid):
+                await self._rebroadcast_with_ancestors(prev_txid)
+            elif self.batch_payments:
+                # a payment must spend _prevout, so that it is not made twice
+                raise TxBatchFailure(f"parent tx missing, dropping batch {len(self.batch_inputs)=}, {len(self.batch_payments)=}")
+            else:
+                # our txs are gone with the tx that created _prevout: the sweeps that are left start over
+                self._start_new_batch(None)
         if base_tx and self.wallet.adb.has_children(base_tx.txid()):
             # replacing it would evict its children
             if self._to_pay_after(base_tx) or self._to_sweep_after(base_tx):
@@ -583,6 +591,7 @@ class TxBatch(Logger):
             # e.g. after a restart, before the sweep inputs are added again
             self.logger.info(f'cannot sign all inputs of {base_tx.txid()}: not replacing it', only_once=True)
             return
+
         try:
             tx = self.create_next_transaction(base_tx)
         except NoDynamicFeeEstimates:
@@ -608,21 +617,21 @@ class TxBatch(Logger):
             # Note: A payment removed while we wait for the password is still broadcast
             if not await self.sign_transaction(tx):
                 return
-            # ours, whatever the server answers
-            self._batch_txids.append(tx.txid())
+            # ours from here on, whatever the server answers
+            self._add_batch_tx(tx)
+            if not base_tx:
+                # no predecessor to keep in adb: tx is saved before it is broadcast, and rebroadcast until it is mined
+                self.wallet.adb.add_transaction(tx)
             accepted = await self._broadcast(tx)
-            if base_tx and not accepted:
-                # base_tx stays in adb: our next tx conflicts with tx, even if tx was relayed
+            saved = self.wallet.adb.get_transaction(tx.txid()) is not None
+            if accepted and not saved:
+                # tx displaces its predecessor, or the unmined tx that kept it out of adb
+                saved = self.wallet.adb.add_transaction(tx, replace_mempool=True)
+            if not saved:
+                # what is in adb stays: our next tx conflicts with tx, even if tx was relayed
                 self._retry_height = self.wallet.adb.get_local_height() + 1
                 return
-            # once accepted by the server, tx displaces its predecessor
-            if not self.wallet.adb.add_transaction(tx, replace_mempool=accepted):
-                # a conflicting tx was reported as mined
-                self._batch_txids.remove(tx.txid())
-                self._retry_height = self.wallet.adb.get_local_height() + 1
-                return
-            # save local base_tx
-            self._new_base_tx(tx)
+            self._base_tx = tx
         finally:
             self.wallet.set_reserved_state_of_coins(prevouts, False)
 
@@ -745,7 +754,8 @@ class TxBatch(Logger):
         # in a contested batch or a CPFP of a ctx, the other party could make a coin vanish that it sent us unconfirmed, and evict our tx
         confirmed_only = base_tx or contested or any(s.is_anchor() for s in to_sweep)
         coins = self.wallet.get_spendable_coins(nonlocal_only=True, confirmed_only=True if confirmed_only else None)
-        respend = self._get_parent_txid() or (base_tx is None and (self.batch_payments or (contested and self._is_prevout_ours())))
+        # without a tx of ours in adb, only _prevout makes our next tx conflict with the txs we broadcast
+        respend = base_tx is None and (self.batch_payments or self._is_prevout_ours())
         inputs += [self._create_input_from_prevout(coins)] if respend else []
         tx = self.wallet.make_unsigned_transaction(
             coins=coins,
@@ -782,12 +792,13 @@ class TxBatch(Logger):
         self.storage['prevout'] = self._prevout
 
     @locked
-    def _new_base_tx(self, tx: PartialTransaction) -> None:
+    def _add_batch_tx(self, tx: PartialTransaction) -> None:
+        """Records tx as ours, with the input that leads back to it: find_base_tx looks for the spender of _prevout."""
         prevouts = [txin.prevout for txin in tx.inputs()]
         if self._prevout is None or TxOutpoint.from_str(self._prevout) not in prevouts:
             self._prevout = self._choose_prevout(tx).to_str()
         self.storage['prevout'] = self._prevout
-        self._base_tx = tx
+        self._batch_txids.append(tx.txid())
 
     def _choose_prevout(self, tx: PartialTransaction) -> TxOutpoint:
         """The input that all txs of the batch spend. find_base_tx looks for its spender."""
