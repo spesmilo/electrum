@@ -532,6 +532,9 @@ class SwapManager(Logger):
     def _fail_swap(self, swap: SwapData, reason: str):
         swap._is_cancelled = True
         key = swap.payment_hash.hex()
+        if not swap.is_reverse:
+            # its funding output might still be queued
+            self.wallet.txbatcher.remove_payment_output('swaps', self.create_funding_output(swap))
         lnw, wallet, lnwatcher = self.lnworker, self.wallet, self.lnwatcher
         self.logger.info(f'failing swap {key}: {reason}')
         if not swap.is_reverse and swap.payment_hash in lnw.hold_invoice_callbacks:
@@ -627,6 +630,9 @@ class SwapManager(Logger):
                     # we don't set forward swaps unfunded as this would render us unable to
                     # refund them later on if the funding tx happens to get mined
                     swap.set_unfunded()
+                elif any(txo.value_sats() >= swap.onchain_amount for txo in txos.values()):
+                    # e.g. after a restart, a local tx funds the swap: we keep it, to refund it if that tx gets mined
+                    swap._payment_pending = True
                 if not swap._is_cancelled:  # otherwise we already tried to fail the swap this session
                     self._fail_swap(swap, f'expired: {remaining_time=} blocks')
             return  # not funded yet
@@ -699,7 +705,7 @@ class SwapManager(Logger):
             their_cltv_abs=swap.locktime if swap.is_reverse else 0,
             txout=None,
             name=name,
-            can_be_batched=False,  # both parties can spend
+            can_be_contested=True,
             dust_override=False,
             expiry_height=expiry,
         )
