@@ -5,9 +5,9 @@ from electrum.bip32 import BIP32Node
 from electrum import descriptor
 from electrum import constants
 from electrum.i18n import _
-from electrum.plugin import Device, runs_in_hwd_thread
+from electrum.plugin import Device, DeviceTransport, runs_in_hwd_thread
 from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, Sighash
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
 
 from electrum.hw_wallet import HW_PluginBase
@@ -15,6 +15,7 @@ from electrum.hw_wallet.plugin import is_any_tx_output_on_change_branch, \
     trezor_validate_op_return_output_and_get_data, LibraryFoundButUnusable, OutdatedHwFirmwareException
 
 if TYPE_CHECKING:
+    import usb1
     from electrum.plugin import DeviceInfo
     from electrum.wizard import NewWalletWizard
 
@@ -24,7 +25,12 @@ _logger = get_logger(__name__)
 try:
     import trezorlib
     import trezorlib.transport
-    from trezorlib.transport.bridge import BridgeTransport, call_bridge
+    from trezorlib.transport.bridge import BridgeTransport, get_bridge_version
+    from trezorlib.transport.hid import HidTransport
+    from trezorlib.transport.webusb import WebUsbTransport, INTERFACE as WEBUSB_INTERFACE
+    from trezorlib.transport.udp import UdpTransport
+    from trezorlib.transport.ble import BleTransport
+    from trezorlib.models import ALL_MODELS
 
     from .clientbase import TrezorClientBase, RecoveryDeviceInputMethod
 
@@ -71,15 +77,19 @@ TIM_NEW, TIM_RECOVER = range(2)
 
 TREZOR_PRODUCT_KEY = 'Trezor'
 
+# Trezor Bridge relays THP, the protocol of newer Trezors, from this version on (trezorlib's
+# TREZORD_VERSION_THP_SUPPORT). An older bridge is not used: the devices are reached directly.
+TREZOR_BRIDGE_MIN_VERSION = (3, 1, 0)
+
 
 class TrezorKeyStore(Hardware_KeyStore):
     hw_type = 'trezor'
-    device = TREZOR_PRODUCT_KEY
+    device_name = TREZOR_PRODUCT_KEY
 
     plugin: 'TrezorPlugin'
 
     def decrypt_message(self, sequence, message, password):
-        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device))
+        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
     def sign_message(self, sequence, message, password, *, script_type=None):
         client = self.get_client()
@@ -164,14 +174,27 @@ class TrezorPlugin(HW_PluginBase):
 
     MAX_LABEL_LEN = 32
 
+    icon_unpaired = "trezor_unpaired.png"
+    icon_paired = "trezor.png"
+
     def __init__(self, parent, config, name):
         super().__init__(parent, config, name)
 
         self.libraries_available = self.check_libraries_available()
         if not self.libraries_available:
             return
-        self.device_manager().register_enumerate_func(self.enumerate)
         self._is_bridge_available = None
+        # Trezors use WebUSB; only Trezor One firmware older than 1.7.0 (2018) uses HID.
+        # Don't look for devices over HID.
+        HidTransport.ENABLED = False
+        # webusb devices come from the generic usb enumeration, see
+        # create_device_from_usb_enumeration(). Disabling trezorlib's webusb transport keeps
+        # trezorlib from enumerating them itself, in enumerate() and get_transport().
+        WebUsbTransport.ENABLED = False
+        # the usb ids that trezorlib's webusb enumeration looks for
+        webusb_ids = {usb_id for model in ALL_MODELS for usb_id in model.usb_ids}
+        self.device_manager().register_devices(webusb_ids, plugin=self, transport=DeviceTransport.USB_VENDOR)
+        self.device_manager().register_enumerate_func(self.enumerate)
 
     def get_library_version(self):
         import trezorlib
@@ -190,13 +213,17 @@ class TrezorPlugin(HW_PluginBase):
         # (when it is not), as it is slow to timeout, hence we cache it.
         if self._is_bridge_available is None:
             try:
-                call_bridge("enumerate")
+                version = get_bridge_version()
             except Exception:
                 self._is_bridge_available = False
-                # never again try with Bridge due to slow timeout
-                BridgeTransport.ENABLED = False
             else:
-                self._is_bridge_available = True
+                self._is_bridge_available = version >= TREZOR_BRIDGE_MIN_VERSION
+                if not self._is_bridge_available:
+                    self.logger.info(f"not using Trezor Bridge {'.'.join(map(str, version))}, it is older than "
+                                     f"{'.'.join(map(str, TREZOR_BRIDGE_MIN_VERSION))}")
+            if not self._is_bridge_available:
+                # never again try with Bridge due to slow timeout, and keep trezorlib from using an old one
+                BridgeTransport.ENABLED = False
         return self._is_bridge_available
 
     @runs_in_hwd_thread
@@ -204,7 +231,6 @@ class TrezorPlugin(HW_PluginBase):
         # Set lower timeout for UDP enumeration (used for emulator).
         # The default of 10 sec is very long, and I often hit it for some reason on Windows (no emu running),
         # blocking the whole enumeration.
-        from trezorlib.transport.udp import UdpTransport
         trezorlib.transport.udp.SOCKET_TIMEOUT = 1
         # If there is a bridge, prefer that.
         # On Windows, the bridge runs as Admin (and Electrum usually does not),
@@ -213,31 +239,56 @@ class TrezorPlugin(HW_PluginBase):
         if self.is_bridge_available():
             devices = BridgeTransport.enumerate()
         else:
+            # every transport except hid and webusb, see __init__
             devices = trezorlib.transport.enumerate_devices()
         return [Device(path=d.get_path(),
                        interface_number=-1,
                        id_=d.get_path(),
                        product_key=TREZOR_PRODUCT_KEY,
                        usage_page=0,
-                       transport_ui_string=d.get_path())
+                       transport=self._device_transport(d))
                 for d in devices]
 
-    @runs_in_hwd_thread
-    def create_client(self, device, handler):
-        try:
-            self.logger.info(f"connecting to device at {device.path}")
-            transport = trezorlib.transport.get_transport(device.path)
-        except BaseException as e:
-            self.logger.info(f"cannot connect at {device.path} {e}")
+    @staticmethod
+    def _device_transport(transport: 'trezorlib.transport.Transport') -> Optional[DeviceTransport]:
+        # how a device that trezorlib lists in enumerate() is reached
+        return {
+            BridgeTransport: DeviceTransport.BRIDGE,
+            UdpTransport: DeviceTransport.NET,  # the emulator
+            BleTransport: DeviceTransport.BLE,
+        }.get(type(transport))
+
+    def create_device_from_usb_enumeration(self, dev: 'usb1.USBDevice', *, product_key) -> Optional['Device']:
+        # with the bridge, enumerate() lists the device through the bridge
+        if self.is_bridge_available():
             return None
+        # DEVICE_IDS lists the product key of the devices from enumerate(), not usb ids
+        device = super().create_device_from_usb_enumeration(dev, product_key=TREZOR_PRODUCT_KEY)
+        # trezorlib's WebUsbTransport always claims interface WEBUSB_INTERFACE (0), so that must be the one
+        if device and device.interface_number != WEBUSB_INTERFACE:
+            return None
+        return device
 
-        if not transport:
-            self.logger.info(f"cannot connect at {device.path}")
-            return
+    @runs_in_hwd_thread
+    def create_client(self, device: 'Device'):
+        # doesn't connect: the client does that when the device is first used, see its pair()
+        return TrezorClientBase(device, self)
 
-        self.logger.info(f"connected to device at {device.path}")
-        # note that this call can still raise!
-        return TrezorClientBase(transport, handler, self)
+    @runs_in_hwd_thread
+    def create_transport(self, device: 'Device',
+                         usb_device: Optional['usb1.USBDevice']) -> 'trezorlib.transport.Transport':
+        """The trezorlib transport to talk to the device through. trezorlib opens it while talking.
+        usb_device: for a device from the generic usb enumeration, the libusb device that the handler gave."""
+        if device.transport == DeviceTransport.USB_VENDOR:
+            # constructed from the libusb device, like trezorlib's webusb enumeration does
+            return WebUsbTransport(usb_device)
+        elif device.transport == DeviceTransport.BRIDGE:
+            # looked up in the bridge's current listing, which has the device's session state
+            return BridgeTransport.find_by_path(device.path)
+        elif device.transport == DeviceTransport.NET:
+            return UdpTransport.find_by_path(device.path)
+        else:
+            return trezorlib.transport.get_transport(device.path)
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,
@@ -342,7 +393,7 @@ class TrezorPlugin(HW_PluginBase):
         prev_tx = {bfh(txhash): self.electrum_tx_to_txtype(tx) for txhash, tx in prev_tx.items()}
         client = self.get_client(keystore)
         inputs = self.tx_inputs(tx, for_sig=True, keystore=keystore)
-        outputs = self.tx_outputs(tx, keystore=keystore, firmware_version=client.client.version)
+        outputs = self.tx_outputs(tx, keystore=keystore, firmware_version=client.client_impl().version)
         signatures, _ = client.sign_tx(self.get_coin_name(),
                                        inputs, outputs,
                                        lock_time=tx.locktime,

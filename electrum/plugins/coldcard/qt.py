@@ -7,14 +7,16 @@ from PyQt6.QtWidgets import QPushButton, QLabel, QVBoxLayout, QWidget, QGridLayo
 from electrum.i18n import _
 from electrum.plugin import hook
 from electrum.wallet import Multisig_Wallet
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.util import ChoiceItem
 
 from electrum.hw_wallet.qt import QtHandlerBase, QtPluginBase
 from electrum.hw_wallet.plugin import only_hook_if_libraries_available
 
 from electrum.gui.qt.wizard.wallet import WCScriptAndDerivation, WCHWXPub, WCHWUninitialized, WCHWUnlock
-from electrum.gui.qt.util import WindowModalDialog, CloseButton, getOpenFileName, getSaveFileName, RichLabel
+from electrum.gui.qt.util import (
+    WindowModalDialog, CloseButton, getOpenFileName, getSaveFileName, RichLabel, internal_plugin_icon_path
+)
 from electrum.gui.qt.main_window import ElectrumWindow
 
 from .coldcard import ColdcardPlugin, xfp2str
@@ -26,9 +28,6 @@ CC_DEBUG = False
 
 
 class Plugin(ColdcardPlugin, QtPluginBase):
-    icon_unpaired = "coldcard_unpaired.png"
-    icon_paired = "coldcard.png"
-
     def create_handler(self, window):
         return Coldcard_Handler(window)
 
@@ -82,7 +81,7 @@ class Plugin(ColdcardPlugin, QtPluginBase):
         from ckcc.protocol import CCProtocolPacker
 
         index = main_window.query_choice(
-            _("Please select which {} device to use:").format(self.device),
+            _("Please select which {} device to use:").format(self.device_name),
             [ChoiceItem(key=i, label=ks.label) for i, ks in enumerate(coldcard_keystores)]
         )
         if index is not None:
@@ -97,8 +96,8 @@ class Plugin(ColdcardPlugin, QtPluginBase):
             basename = self.trim_file_suffix(wallet.basename())
             ColdcardPlugin.export_ms_wallet(wallet, sio, basename)
             sio.seek(0)
-            file_len, sha = client.dev.upload_file(sio.read().encode("utf-8"), verify=True)
-            client.dev.send_recv(CCProtocolPacker.multisig_enroll(file_len, sha))
+            file_len, sha = client.client_impl().upload_file(sio.read().encode("utf-8"), verify=True)
+            client.client_impl().send_recv(CCProtocolPacker.multisig_enroll(file_len, sha))
             main_window.show_message('\n'.join([
                 _("Wallet setup file '{}' imported successfully.").format(basename),
                 _("Confirm import on your {} device.").format(selected_keystore.label)
@@ -128,10 +127,22 @@ class Plugin(ColdcardPlugin, QtPluginBase):
     def extend_wizard(self, wizard: 'QENewWalletWizard'):
         super().extend_wizard(wizard)
         views = {
-            'coldcard_start': {'gui': WCScriptAndDerivation},
-            'coldcard_xpub': {'gui': WCHWXPub},
-            'coldcard_not_initialized': {'gui': WCHWUninitialized},
-            'coldcard_unlock': {'gui': WCHWUnlock}
+            'coldcard_start': {
+                'gui': WCScriptAndDerivation,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'coldcard.png')},
+            },
+            'coldcard_xpub': {
+                'gui': WCHWXPub,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'coldcard.png')},
+            },
+            'coldcard_not_initialized': {
+                'gui': WCHWUninitialized,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'coldcard.png')},
+            },
+            'coldcard_unlock': {
+                'gui': WCHWUnlock,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'coldcard.png')},
+            }
         }
         wizard.navmap_merge(views)
 
@@ -146,7 +157,7 @@ class Coldcard_Handler(QtHandlerBase):
 class CKCCSettingsDialog(WindowModalDialog):
 
     def __init__(self, window: ElectrumWindow, plugin, keystore):
-        title = _("{} Settings").format(plugin.device)
+        title = _("{} Settings").format(plugin.device_name)
         super(CKCCSettingsDialog, self).__init__(window, title)
         self.setMaximumWidth(540)
 
@@ -154,7 +165,6 @@ class CKCCSettingsDialog(WindowModalDialog):
 
         devmgr = plugin.device_manager()
         #config = devmgr.config
-        #handler = keystore.handler
         self.thread = thread = keystore.thread
         self.keystore = keystore
         assert isinstance(window, ElectrumWindow), f"{type(window)}"
@@ -168,6 +178,8 @@ class CKCCSettingsDialog(WindowModalDialog):
             client = devmgr.client_by_id(device_id)
             if not client:
                 raise RuntimeError("Device not connected")
+            client.set_keystore(keystore)  # so that connecting goes through the keystore's handler
+            client.ping_check()  # connects the device, if it isn't yet
             return client
 
         body = QWidget()
@@ -228,7 +240,7 @@ class CKCCSettingsDialog(WindowModalDialog):
 
     def show_values(self, client):
 
-        dev = client.dev
+        dev = client.client_impl()
 
         self.xfp.setText('<tt>%s' % xfp2str(dev.master_fingerprint))
         self.serial.setText('<tt>%s' % dev.serial)
@@ -242,7 +254,7 @@ class CKCCSettingsDialog(WindowModalDialog):
 
     def start_upgrade(self, client):
         # ask for a filename (must have already downloaded it)
-        dev = client.dev
+        dev = client.client_impl()
 
         fileName = getOpenFileName(
             parent=self,

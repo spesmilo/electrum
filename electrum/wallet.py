@@ -63,8 +63,9 @@ from .util import (
 )
 from .bitcoin import COIN, is_address, is_minikey, relayfee, dust_threshold, DummyAddress, DummyAddressUsedInTxException
 from .keystore import (
-    load_keystore, Hardware_KeyStore, KeyStore, KeyStoreWithMPK, AddressIndexGeneric, CannotDerivePubkey
+    load_keystore, KeyStore, KeyStoreWithMPK, AddressIndexGeneric, CannotDerivePubkey
 )
+from .hw_wallet.keystore import Hardware_KeyStore
 from .simple_config import SimpleConfig
 from .fee_policy import FeePolicy, FixedFeePolicy, FEE_RATIO_HIGH_WARNING, FEERATE_WARNING_HIGH_FEE
 from .stored_dict import StorageEncryptionVersion
@@ -455,6 +456,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self._reserved_coins = set()  # type: Set[TxOutpoint]  # coins of a tx being signed, not in adb yet
 
         self.load_keystore()
+        for keystore in self.get_keystores():
+            self._link_keystore(None, keystore)
         self.txbatcher = TxBatcher(self)
         self._init_lnworker()
         self._init_requests_rhash_index()
@@ -3522,6 +3525,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def _update_keystore(self, keystore: KeyStore) -> None:
         raise NotImplementedError()
 
+    def _link_keystore(self, old: Optional[KeyStore], new: Optional[KeyStore]) -> None:
+        """Lets hardware keystores find their wallet, e.g. to register a multisig wallet on the device."""
+        if isinstance(old, Hardware_KeyStore):
+            old.set_wallet(None)
+        if isinstance(new, Hardware_KeyStore):
+            new.set_wallet(self)
+
     @abstractmethod
     def has_seed(self) -> bool:
         pass
@@ -4450,11 +4460,15 @@ class Deterministic_Wallet(Abstract_Wallet):
             raise Exception("cannot disable keystore: needed by lightning")
         if hasattr(keystore, 'thread') and keystore.thread:
             keystore.thread.stop()
+            keystore.thread = None
         if self.storage.is_encrypted_with_hw_device():
             password = keystore.get_password_for_storage_encryption()
             self.update_password(password, None, encrypt_storage=False)
         new = keystore.watching_only_keystore()
         self._update_keystore(new)
+        if isinstance(keystore, Hardware_KeyStore):
+            # its window no longer sees it, so it would not be detached when the window closes
+            keystore.plugin.close_keystore(keystore)
         if not self.can_have_keystore_encryption():
             # no keystore left that can be encrypted. Without storage encryption,
             # the wallet no longer has a password.
@@ -4506,6 +4520,7 @@ class Standard_Wallet(Simple_Wallet, Deterministic_Wallet):
     def _update_keystore(self, keystore):
         if self.keystore.get_master_public_key() != keystore.get_master_public_key():
             raise Exception("mismatching xpubs")
+        self._link_keystore(self.keystore, keystore)
         self.keystore = keystore
         self.save_keystore()
 
@@ -4566,6 +4581,7 @@ class Multisig_Wallet(Deterministic_Wallet):
                 break
         else:
             raise Exception('keystore not found')
+        self._link_keystore(k, keystore)
         self.keystores[name] = keystore
         self.keystore = self.keystores['x1']
         self.save_keystore()

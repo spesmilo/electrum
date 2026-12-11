@@ -6,8 +6,8 @@ from electrum import descriptor
 from electrum import constants
 from electrum.i18n import _
 from electrum.transaction import Transaction, PartialTransaction, PartialTxInput, Sighash
-from electrum.keystore import Hardware_KeyStore
-from electrum.plugin import Device, runs_in_hwd_thread
+from electrum.hw_wallet.keystore import Hardware_KeyStore
+from electrum.plugin import Device, runs_in_hwd_thread, DeviceTransport
 
 from electrum.hw_wallet import HW_PluginBase
 from electrum.hw_wallet.plugin import is_any_tx_output_on_change_branch, trezor_validate_op_return_output_and_get_data
@@ -25,12 +25,12 @@ TIM_NEW, TIM_RECOVER, TIM_MNEMONIC, TIM_PRIVKEY = range(0, 4)
 
 class KeepKey_KeyStore(Hardware_KeyStore):
     hw_type = 'keepkey'
-    device = 'KeepKey'
+    device_name = 'KeepKey'
 
     plugin: 'KeepKeyPlugin'
 
     def decrypt_message(self, sequence, message, password):
-        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device))
+        raise UserFacingException(_('Encryption and decryption are not implemented by {}').format(self.device_name))
 
     @runs_in_hwd_thread
     def sign_message(self, sequence, message, password, *, script_type=None):
@@ -60,15 +60,18 @@ class KeepKeyPlugin(HW_PluginBase):
     #
     #  class-static variables: client_class, firmware_URL, handler_class,
     #     libraries_available, libraries_URL, minimum_firmware,
-    #     wallet_class, ckd_public, types, HidTransport
+    #     wallet_class, ckd_public, types
 
     firmware_URL = 'https://www.keepkey.com'
     libraries_URL = 'https://github.com/keepkey/python-keepkey'
-    minimum_firmware = (1, 0, 0)
+    minimum_firmware = (6, 0, 0)
     keystore_class = KeepKey_KeyStore
     SUPPORTED_XTYPES = ('standard', 'p2wpkh-p2sh', 'p2wpkh', 'p2wsh-p2sh', 'p2wsh')
 
     MAX_LABEL_LEN = 32
+
+    icon_paired = "keepkey.png"
+    icon_unpaired = "keepkey_unpaired.png"
 
     def __init__(self, parent, config, name):
         HW_PluginBase.__init__(self, parent, config, name)
@@ -76,110 +79,35 @@ class KeepKeyPlugin(HW_PluginBase):
         try:
             from . import client
             from .keepkeylib import keepkeylib
-            from .keepkeylib.keepkeylib import ckd_public, transport_hid, transport_webusb
+            from .keepkeylib.keepkeylib import ckd_public, transport_webusb
             self.client_class = client.KeepKeyClient
             self.ckd_public = keepkeylib.ckd_public
             self.types = keepkeylib.client.types
-            self.DEVICE_IDS = (keepkeylib.transport_hid.DEVICE_IDS +
-                               keepkeylib.transport_webusb.DEVICE_IDS)
-            # only "register" hid device id:
-            self.device_manager().register_devices(keepkeylib.transport_hid.DEVICE_IDS, plugin=self)
-            # for webusb transport, use custom enumerate function:
-            self.device_manager().register_enumerate_func(self.enumerate)
+            self.DEVICE_IDS = keepkeylib.transport_webusb.DEVICE_IDS
+            self.device_manager().register_devices(keepkeylib.transport_webusb.DEVICE_IDS, plugin=self, transport=DeviceTransport.USB_VENDOR)
             self.libraries_available = True
         except ImportError:
             self.logger.debug("error importing keepkeylib", exc_info=True)
             self.libraries_available = False
 
-    @runs_in_hwd_thread
-    def enumerate(self):
-        from .keepkeylib.keepkeylib.transport_webusb import WebUsbTransport
-        results = []
-        for dev in WebUsbTransport.enumerate():
-            path = self._dev_to_str(dev)
-            results.append(Device(path=path,
-                                  interface_number=-1,
-                                  id_=path,
-                                  product_key=(dev.getVendorID(), dev.getProductID()),
-                                  usage_page=0,
-                                  transport_ui_string=f"webusb:{path}"))
-        return results
-
-    @staticmethod
-    def _dev_to_str(dev: "usb1.USBDevice") -> str:
-        return ":".join(str(x) for x in ["%03i" % (dev.getBusNumber(),)] + dev.getPortNumberList())
-
-    @runs_in_hwd_thread
-    def hid_transport(self, pair):
-        from .keepkeylib.keepkeylib.transport_hid import HidTransport
-        return HidTransport(pair)
-
-    @runs_in_hwd_thread
-    def webusb_transport(self, device):
-        from .keepkeylib.keepkeylib.transport_webusb import WebUsbTransport
-        for dev in WebUsbTransport.enumerate():
-            if device.path == self._dev_to_str(dev):
-                return WebUsbTransport(dev)
-
-    @runs_in_hwd_thread
-    def _try_hid(self, device):
-        self.logger.info("Trying to connect over USB...")
-        if device.interface_number == 1:
-            pair = [None, device.path]
-        else:
-            pair = [device.path, None]
-
-        try:
-            return self.hid_transport(pair)
-        except BaseException as e:
-            # see fdb810ba622dc7dbe1259cbafb5b28e19d2ab114
-            # raise
-            self.logger.info(f"cannot connect at {device.path} {e}")
+    def create_device_from_usb_enumeration(self, dev: 'usb1.USBDevice', *, product_key) -> Optional['Device']:
+        device = super().create_device_from_usb_enumeration(dev, product_key=product_key)
+        # keepkeylib's WebUsbTransport always claims interface 0, so that must be the one
+        if device and device.interface_number != 0:
             return None
+        return device
 
     @runs_in_hwd_thread
-    def _try_webusb(self, device):
-        self.logger.info("Trying to connect over WebUSB...")
-        try:
-            return self.webusb_transport(device)
-        except BaseException as e:
-            self.logger.info(f"cannot connect at {device.path} {e}")
-            return None
+    def webusb_transport(self, usb_device: 'usb1.USBDevice'):
+        # keepkeylib's transport over the libusb device the handler gave. It opens the device only while
+        # talking to it.
+        from .transport import KeepKeyWebUsbTransport
+        return KeepKeyWebUsbTransport(usb_device)
 
     @runs_in_hwd_thread
-    def create_client(self, device, handler):
-        if device.product_key[1] == 2:
-            transport = self._try_webusb(device)
-        else:
-            transport = self._try_hid(device)
-
-        if not transport:
-            self.logger.info("cannot connect to device")
-            return
-
-        self.logger.info(f"connected to device at {device.path}")
-
-        client = self.client_class(transport, handler, self)
-
-        # Try a ping for device sanity
-        try:
-            client.ping('t')
-        except BaseException as e:
-            self.logger.info(f"ping failed {e}")
-            return None
-
-        if not client.atleast_version(*self.minimum_firmware):
-            msg = (_('Outdated {} firmware for device labelled {}. Please '
-                     'download the updated firmware from {}')
-                   .format(self.device, client.label(), self.firmware_URL))
-            self.logger.info(msg)
-            if handler:
-                handler.show_error(msg)
-            else:
-                raise UserFacingException(msg)
-            return None
-
-        return client
+    def create_client(self, device: 'Device'):
+        # doesn't connect: the client does that when the device is first used, see its pair()
+        return self.client_class(device, self)
 
     @runs_in_hwd_thread
     def get_client(self, keystore, force_pair=True, *,
@@ -276,9 +204,6 @@ class KeepKeyPlugin(HW_PluginBase):
         if not self.show_address_helper(wallet, address, keystore):
             return
         client = self.get_client(keystore)
-        if not client.atleast_version(1, 3):
-            keystore.handler.show_error(_("Your device firmware is too old"))
-            return
         deriv_suffix = wallet.get_address_index(address)
         derivation = keystore.get_derivation_prefix()
         address_path = "%s/%d/%d"%(derivation, *deriv_suffix)
@@ -426,6 +351,10 @@ class KeepKeyPlugin(HW_PluginBase):
 
     def wizard_entry_for_device(self, device_info: 'DeviceInfo', *, new_wallet=True) -> str:
         if new_wallet:
+            if device_info.initialized is None:
+                # not connected yet, as listing the devices doesn't connect: connect first, to know whether
+                # it is initialized
+                return 'keepkey_unpaired'
             return 'keepkey_start' if device_info.initialized else 'keepkey_not_initialized'
         else:
             return 'keepkey_unlock'
@@ -449,6 +378,9 @@ class KeepKeyPlugin(HW_PluginBase):
             },
             'keepkey_do_init': {
                 'next': 'keepkey_start',
+            },
+            'keepkey_unpaired': {
+                'next': lambda d: 'keepkey_start' if d['keepkey_initialized'] else 'keepkey_not_initialized',
             },
             'keepkey_unlock': {
                 'last': True

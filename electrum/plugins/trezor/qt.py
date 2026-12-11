@@ -19,7 +19,8 @@ from electrum.hw_wallet.trezor_qt_pinmatrix import PinMatrixWidget
 from electrum.hw_wallet.plugin import only_hook_if_libraries_available, OutdatedHwFirmwareException
 
 from electrum.gui.qt.util import (WindowModalDialog, WWLabel, Buttons, CancelButton,
-                                  OkButton, CloseButton, PasswordLineEdit, getOpenFileName, ChoiceWidget)
+                                  OkButton, CloseButton, PasswordLineEdit, getOpenFileName, ChoiceWidget,
+                                  internal_plugin_icon_path)
 from electrum.gui.qt.wizard.wallet import WCScriptAndDerivation, WCHWUnlock, WCHWXPub, WalletWizardComponent
 
 from .trezor import (TrezorPlugin, TIM_NEW, TIM_RECOVER, TrezorInitSettings,
@@ -121,8 +122,8 @@ class QtHandler(QtHandlerBase):
     matrix_signal = pyqtSignal(object)
     close_matrix_dialog_signal = pyqtSignal()
 
-    def __init__(self, win, pin_matrix_widget_class, device):
-        super(QtHandler, self).__init__(win, device)
+    def __init__(self, win, pin_matrix_widget_class, device_name):
+        super(QtHandler, self).__init__(win, device_name)
         self.pin_signal.connect(self.pin_dialog)
         self.matrix_signal.connect(self.matrix_recovery_dialog)
         self.close_matrix_dialog_signal.connect(self._close_matrix_dialog)
@@ -273,8 +274,8 @@ class InitSettingsLayout(QVBoxLayout):
         if not client:
             raise Exception(_("The device was disconnected."))
         model = client.get_trezor_model()
-        fw_version = client.client.version
-        capabilities = client.client.features.capabilities
+        fw_version = client.client_impl().version
+        capabilities = client.client_impl().features.capabilities
         have_shamir = Capability.Shamir in capabilities
 
         # label
@@ -456,11 +457,8 @@ class InitSettingsLayout(QVBoxLayout):
 
 
 class Plugin(TrezorPlugin, QtPlugin):
-    icon_unpaired = "trezor_unpaired.png"
-    icon_paired = "trezor.png"
-
     def create_handler(self, window):
-        return QtHandler(window, self.pin_matrix_widget_class(), self.device)
+        return QtHandler(window, self.pin_matrix_widget_class(), self.device_name)
 
     @classmethod
     def pin_matrix_widget_class(self):
@@ -470,13 +468,34 @@ class Plugin(TrezorPlugin, QtPlugin):
     def extend_wizard(self, wizard: 'QENewWalletWizard'):
         super().extend_wizard(wizard)
         views = {
-            'trezor_start': {'gui': WCScriptAndDerivation},
-            'trezor_xpub': {'gui': WCTrezorXPub},
-            'trezor_not_initialized': {'gui': WCTrezorInitMethod},
-            'trezor_choose_new_recover': {'gui': WCTrezorInitParams},
-            'trezor_do_init': {'gui': WCTrezorInit},
-            'trezor_unlock': {'gui': WCHWUnlock},
-            'trezor_unpaired': {'gui': WCTrezorPair},
+            'trezor_start': {
+                'gui': WCScriptAndDerivation,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_xpub': {
+                'gui': WCTrezorXPub,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_not_initialized': {
+                'gui': WCTrezorInitMethod,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_choose_new_recover': {
+                'gui': WCTrezorInitParams,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_do_init': {
+                'gui': WCTrezorInit,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_unlock': {
+                'gui': WCHWUnlock,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
+            'trezor_unpaired': {
+                'gui': WCTrezorPair,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'trezor.png')},
+            },
         }
         wizard.navmap_merge(views)
 
@@ -487,13 +506,13 @@ class SettingsDialog(WindowModalDialog):
     their PIN.'''
 
     def __init__(self, window, plugin, keystore, device_id):
-        title = _("{} Settings").format(plugin.device)
+        title = _("{} Settings").format(plugin.device_name)
         super(SettingsDialog, self).__init__(window, title)
         self.setMaximumWidth(540)
 
         devmgr = plugin.device_manager()
         config = devmgr.config
-        handler = keystore.handler
+        handler = keystore.get_handler()
         thread = keystore.thread
         hs_cols, hs_rows = (128, 64)
 
@@ -504,10 +523,11 @@ class SettingsDialog(WindowModalDialog):
                 client = devmgr.client_by_id(device_id)
                 if not client:
                     raise RuntimeError("Device not connected")
+                client.set_keystore(keystore)
                 if method:
                     getattr(client, method)(*args, **kw_args)
                 try:
-                    features = client.features  # some features are set None after unpairing, so store them first
+                    features = client.get_features()  # some features are set None after unpairing, so store them first
                 finally:  # always clean up
                     if unpair_after:
                         devmgr.unpair_id(device_id)
@@ -670,7 +690,7 @@ class SettingsDialog(WindowModalDialog):
         # Settings tab - Label
         label_msg = QLabel(_("Name this {}.  If you have multiple devices "
                              "their labels help distinguish them.")
-                           .format(plugin.device))
+                           .format(plugin.device_name))
         label_msg.setWordWrap(True)
         label_label = QLabel(_("Device Label"))
         label_edit = QLineEdit()
@@ -693,7 +713,7 @@ class SettingsDialog(WindowModalDialog):
         pin_msg = QLabel(_("PIN protection is strongly recommended.  "
                            "A PIN is your only protection against someone "
                            "stealing your bitcoins if they obtain physical "
-                           "access to your {}.").format(plugin.device))
+                           "access to your {}.").format(plugin.device_name))
         pin_msg.setWordWrap(True)
         pin_msg.setStyleSheet("color: red")
         settings_glayout.addWidget(pin_msg, 3, 1, 1, -1)
@@ -757,7 +777,7 @@ class SettingsDialog(WindowModalDialog):
         clear_pin_button.clicked.connect(clear_pin)
         clear_pin_warning = QLabel(
             _("If you disable your PIN, anyone with physical access to your "
-              "{} device can spend your bitcoins.").format(plugin.device))
+              "{} device can spend your bitcoins.").format(plugin.device_name))
         clear_pin_warning.setWordWrap(True)
         clear_pin_warning.setStyleSheet("color: red")
         advanced_glayout.addWidget(clear_pin_button, 0, 2)
@@ -810,7 +830,7 @@ class WCTrezorXPub(WCHWXPub):
 
     def get_xpub_from_client(self, client, derivation, xtype):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
+        _info = client.get_device_info_for_enumeration()
         if xtype not in self.plugin.SUPPORTED_XTYPES:
             raise ScriptTypeNotSupported(_('This type of script is not supported with {}').format(_info.model_name))
         if not client.is_uptodate():
@@ -830,10 +850,10 @@ class WCTrezorInitMethod(WalletWizardComponent, Logger):
 
     def on_ready(self):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
-        self.plugin = self.plugins.get_plugin(_info.plugin_name)
-        device_id = _info.device.id_
+        device_id = current_cosigner['hardware_uid']
         client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
+        self.plugin = client.plugin
+        _info = client.get_device_info_for_enumeration()
         if client.features.bootloader_mode:
             msg = (_("Looks like your device is in bootloader mode. Try reconnecting it.\n"
                      "If you haven't installed a firmware on it yet, you can download it from {}")
@@ -874,8 +894,8 @@ class WCTrezorInitParams(WalletWizardComponent):
 
     def on_ready(self):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
-        self.settings_layout = InitSettingsLayout(self.plugins.device_manager, current_cosigner['trezor_init'], _info.device.id_)
+        device_id = current_cosigner['hardware_uid']
+        self.settings_layout = InitSettingsLayout(self.plugins.device_manager, current_cosigner['trezor_init'], device_id)
         self.layout().addLayout(self.settings_layout)
         self.layout().addStretch(1)
 
@@ -902,10 +922,9 @@ class WCTrezorInit(WalletWizardComponent, Logger):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
         settings = current_cosigner['trezor_settings']
         method = current_cosigner['trezor_init']
-        _name, _info = current_cosigner['hardware_device']
-        device_id = _info.device.id_
+        device_id = current_cosigner['hardware_uid']
         client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
-        client.handler = self.plugin.create_handler(self.wizard)
+        handler = self.wizard.claim_hw_client(client)
 
         def initialize_device_task(settings, method, device_id, handler):
             try:
@@ -922,7 +941,7 @@ class WCTrezorInit(WalletWizardComponent, Logger):
 
         t = threading.Thread(
             target=initialize_device_task,
-            args=(settings, method, device_id, client.handler),
+            args=(settings, method, device_id, handler),
             daemon=True)
         t.start()
 
@@ -939,24 +958,23 @@ class WCTrezorPair(WalletWizardComponent, Logger):
 
     def on_ready(self):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
-        self.plugin = self.plugins.get_plugin(_info.plugin_name)
-
-        device_id = _info.device.id_
+        device_id = current_cosigner['hardware_uid']
         client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
         if client is None:
             self.error = _("Client for hardware device was unpaired.")
             self.busy = False
             return
 
-        client.handler = self.plugin.create_handler(self.wizard)
+        self.plugin = client.plugin
+        self.wizard.claim_hw_client(client)
 
         def pair_task(client):
             try:
+                client.connect()  # the model is known once connected
                 with client.run_flow(f"Confirm pairing with {client.device_model_name()}"):
-                    client.pair_if_needed()
+                    client.pair()
 
-                self.wizard_data['trezor_initialized'] = client.features.initialized
+                self.wizard_data['trezor_initialized'] = client.get_features().initialized
                 self.wizard.requestNext.emit()  # triggers Next GUI thread from event loop
             except Exception as e:
                 self.error = str(e)  # TODO: handle user interaction exceptions (e.g. invalid pin) more gracefully
