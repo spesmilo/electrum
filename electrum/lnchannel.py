@@ -47,10 +47,10 @@ from .lnutil import (Outpoint, ChannelConfig, ChannelKeys, OnlyPubkeyKeypair, Ch
                      sign_and_get_sig_string, RevocationStore, derive_blinded_pubkey, Direction, derive_pubkey,
                      make_htlc_tx_with_open_channel, make_commitment, UpdateAddHtlc,
                      funding_output_script, SENT, RECEIVED, LOCAL, REMOTE, HTLCOwner, make_commitment_outputs,
-                     ScriptHtlc, PaymentFailure, calc_fees_for_commitment_tx, RemoteMisbehaving, make_htlc_output_witness_script,
+                     ScriptHtlc, PaymentFailure, calc_commitment_tx_costs, RemoteMisbehaving, make_htlc_output_witness_script,
                      ShortChannelID, map_htlcs_to_ctx_output_idxs, derive_payment_basepoint,
                      fee_for_htlc_output, offered_htlc_trim_threshold_sat,
-                     received_htlc_trim_threshold_sat, make_commitment_output_to_remote_address, FIXED_ANCHOR_SAT,
+                     received_htlc_trim_threshold_sat, make_commitment_output_to_remote_address,
                      ChannelType, LNProtocolWarning, ZEROCONF_TIMEOUT)
 from .lnsweep import sweep_our_ctx, sweep_their_ctx
 from .lnsweep import sweep_their_htlctx_justice, sweep_our_htlctx, SweepInfo, MaybeSweepInfo
@@ -1653,7 +1653,7 @@ class Channel(AbstractChannel):
             receiver_reserve_msat = self.config[sender].reserve_sat * 1000
             num_htlcs_in_ctx = len(self.included_htlcs(ctx_owner, SENT, ctn=ctn) + self.included_htlcs(ctx_owner, RECEIVED, ctn=ctn))
             feerate = self.get_feerate(ctx_owner, ctn=ctn)
-            ctx_fees_msat = calc_fees_for_commitment_tx(
+            ctx_costs_msat = calc_commitment_tx_costs(
                 num_htlcs=num_htlcs_in_ctx,
                 feerate=feerate,
                 is_local_initiator=self.constraints.is_initiator,
@@ -1670,7 +1670,7 @@ class Channel(AbstractChannel):
             # reserve a fee spike buffer
             # see https://github.com/lightningnetwork/lightning-rfc/pull/740
             if sender == initiator == LOCAL:
-                fee_spike_buffer = calc_fees_for_commitment_tx(
+                fee_spike_buffer = calc_commitment_tx_costs(
                     num_htlcs=num_htlcs_in_ctx + int(not is_htlc_dust) + 1,
                     feerate=2 * feerate,
                     is_local_initiator=self.constraints.is_initiator,
@@ -1679,11 +1679,7 @@ class Channel(AbstractChannel):
                 max_send_msat -= fee_spike_buffer
             # we can't enforce the fee spike buffer on the remote party
             elif sender == initiator == REMOTE:
-                max_send_msat -= ctx_fees_msat[sender]
-
-            # initiator pays for anchor outputs
-            if sender == initiator and self.has_anchors():
-                max_send_msat -= 2 * FIXED_ANCHOR_SAT * 1000
+                max_send_msat -= ctx_costs_msat[sender]
 
             # handle the transaction fees for the HTLC transaction
             if is_htlc_dust:
@@ -1695,9 +1691,7 @@ class Channel(AbstractChannel):
                     return max_send_msat - htlc_fee_msat
                 else:
                     # check if the receiver can afford to pay for the HTLC transaction fees
-                    new_receiver_balance = receiver_balance_msat - receiver_reserve_msat - ctx_fees_msat[receiver] - htlc_fee_msat
-                    if self.has_anchors():
-                        new_receiver_balance -= 2 * FIXED_ANCHOR_SAT * 1000
+                    new_receiver_balance = receiver_balance_msat - receiver_reserve_msat - ctx_costs_msat[receiver] - htlc_fee_msat
                     if new_receiver_balance < 0:
                         return 0
                     return max_send_msat
@@ -1863,13 +1857,13 @@ class Channel(AbstractChannel):
         sender_reserve_msat = self.config[-sender].reserve_sat * 1000
         num_htlcs_in_ctx = len(self.included_htlcs(ctx_owner, SENT, ctn=ctn, feerate=feerate) +
                                self.included_htlcs(ctx_owner, RECEIVED, ctn=ctn, feerate=feerate))
-        ctx_fees_msat = calc_fees_for_commitment_tx(
+        ctx_costs_msat = calc_commitment_tx_costs(
             num_htlcs=num_htlcs_in_ctx,
             feerate=feerate,
             is_local_initiator=self.constraints.is_initiator,
             has_anchors=self.has_anchors()
         )
-        remainder = sender_balance_msat - sender_reserve_msat - ctx_fees_msat[sender]
+        remainder = sender_balance_msat - sender_reserve_msat - ctx_costs_msat[sender]
         if remainder < 0:
             raise Exception(f"Cannot update_fee. {sender} tried to update fee but they cannot afford it. "
                             f"Their balance would go below reserve: {remainder} msat missing.")
@@ -1916,7 +1910,7 @@ class Channel(AbstractChannel):
                     has_anchors=self.has_anchors()), htlc))
         # note: maybe flip initiator here for fee purposes, we want LOCAL and REMOTE
         #       in the resulting dict to correspond to the to_local and to_remote *outputs* of the ctx
-        onchain_fees = calc_fees_for_commitment_tx(
+        ctx_costs_msat = calc_commitment_tx_costs(
             num_htlcs=len(htlcs),
             feerate=feerate,
             is_local_initiator=self.constraints.is_initiator == (subject == LOCAL),
@@ -1940,7 +1934,7 @@ class Channel(AbstractChannel):
             local_amount=local_msat,
             remote_amount=remote_msat,
             dust_limit_sat=this_config.dust_limit_sat,
-            fees_per_participant=onchain_fees,
+            costs_per_participant=ctx_costs_msat,
             htlcs=htlcs,
             has_anchors=self.has_anchors()
         )
@@ -1951,7 +1945,7 @@ class Channel(AbstractChannel):
         assert self.get_state() == ChannelState.SHUTDOWN, f"cannot sign closing tx. {self.get_state()!r}"
         assert not self.has_unsettled_htlcs(), "cannot sign closing tx while there are unsettled htlcs"
         outputs = make_commitment_outputs(
-            fees_per_participant={
+            costs_per_participant={
                 LOCAL: fee_sat * 1000 if self.constraints.is_initiator else 0,
                 REMOTE: fee_sat * 1000 if not self.constraints.is_initiator else 0,
             },
@@ -1961,7 +1955,6 @@ class Channel(AbstractChannel):
             remote_script=remote_script,
             htlcs=[],
             dust_limit_sat=self.config[LOCAL].dust_limit_sat,
-            has_anchors=self.has_anchors(),
             local_anchor_script=None,
             remote_anchor_script=None,
         )
