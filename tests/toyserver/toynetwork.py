@@ -83,7 +83,7 @@ class ToyNetwork:
     def start_gossip(self):
         pass
     def blockchain(self) -> Blockchain:
-        return self.interface.blockchain
+        return self.interface._blockchain
     def is_connected(self) -> bool:
         return True
 
