@@ -586,7 +586,16 @@ def sweep_their_ctx(
         found_to_remote = bool(ctx.get_output_idxs_from_address(to_remote_address))
     else:
         found_to_remote = False
-    if not found_to_local and not found_to_remote:
+    # received HTLCs, in their ctx --> "timeout"
+    # offered HTLCs, in their ctx --> "success"
+    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
+        chan=chan,
+        ctx=ctx,
+        pcp=their_pcp,
+        subject=REMOTE,
+        ctn=ctn)
+    # note: to_local and to_remote can both be below the dust limit, in a ctx that has htlc outputs
+    if not found_to_local and not found_to_remote and not htlc_to_ctx_output_idx_map:
         return {}
     chan.logger.debug(f'(lnsweep) found their ctx: {to_local_address} {to_remote_address}')
 
@@ -686,14 +695,6 @@ def sweep_their_ctx(
                 # (still, in some cases we could batch, see comment in sweep_our_ctx)
                 dust_override=False,
             )
-    # received HTLCs, in their ctx --> "timeout"
-    # offered HTLCs, in their ctx --> "success"
-    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
-        chan=chan,
-        ctx=ctx,
-        pcp=their_pcp,
-        subject=REMOTE,
-        ctn=ctn)
     for (direction, htlc), (ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
         preimage = None
         is_received_htlc = direction == RECEIVED
