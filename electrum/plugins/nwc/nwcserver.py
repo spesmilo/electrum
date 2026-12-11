@@ -473,7 +473,7 @@ class NWCServer(Logger, EventListener):
             message=description,
             exp_delay=expiry,
             address=None
-        )
+        )  # FIXME this can raise, e.g. if 'expiry' is the wrong type or out-of-bounds
         req: Request = self.wallet.get_request(key)
         info = self.wallet.lnworker.get_payment_info(req.payment_hash, direction=RECEIVED)
         try:

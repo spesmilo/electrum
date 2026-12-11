@@ -24,6 +24,12 @@ class InvalidBitcoinURI(Exception):
     pass
 
 
+def is_sane_timestamp_bip21(ts: int) -> bool:
+    # note: if we want to make this range stricter, need to consider doing a wallet upgrade
+    TIMESTAMP_SANE_MAX = 2**35 - 1  # value reused from bolt11, but conceptually it is independent
+    return 0 <= ts <= TIMESTAMP_SANE_MAX
+
+
 def parse_bip21_URI(uri: str) -> dict:
     """Raises InvalidBitcoinURI on malformed URI."""
 
@@ -82,14 +88,20 @@ def parse_bip21_URI(uri: str) -> dict:
         out['memo'] = out['message']
     if 'time' in out:
         try:
-            out['time'] = int(out['time'])
+            time_int = int(out['time'])
         except Exception as e:
             raise InvalidBitcoinURI(f"failed to parse 'time' field: {repr(e)}") from e
+        if not is_sane_timestamp_bip21(time_int):
+            raise InvalidBitcoinURI(f"'time' field is out-of-bounds: {time_int}")
+        out['time'] = time_int
     if 'exp' in out:
         try:
-            out['exp'] = int(out['exp'])
+            exp_int = int(out['exp'])
         except Exception as e:
             raise InvalidBitcoinURI(f"failed to parse 'exp' field: {repr(e)}") from e
+        if not is_sane_timestamp_bip21(exp_int):
+            raise InvalidBitcoinURI(f"'exp' field is out-of-bounds: {exp_int}")
+        out['exp'] = exp_int
     if 'sig' in out:
         try:
             out['sig'] = bitcoin.base_decode(out['sig'], base=58).hex()
