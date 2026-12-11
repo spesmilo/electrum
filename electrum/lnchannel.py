@@ -1633,7 +1633,8 @@ class Channel(AbstractChannel):
         return htlcsum(self.hm.htlcs_by_direction(ctx_owner, direction, ctn).values())
 
     def has_unsettled_htlcs(self) -> bool:
-        return len(self.hm.htlcs(LOCAL)) + len(self.hm.htlcs(REMOTE)) > 0
+        """Whether there is any HTLC, offered by either party, that is not irrevocably removed yet."""
+        return any(self.hm.get_all_not_irrevocably_removed_htlcs(htlc_proposer=proposer) for proposer in (LOCAL, REMOTE))
 
     def available_to_spend(self, subject: HTLCOwner) -> int:
         """The usable balance of 'subject' in msat, after taking reserve and fees (and anchors) into
@@ -1947,6 +1948,8 @@ class Channel(AbstractChannel):
     def make_closing_tx(self, local_script: bytes, remote_script: bytes,
                         fee_sat: int, *, drop_remote = False) -> Tuple[bytes, PartialTransaction]:
         """ cooperative close """
+        assert self.get_state() == ChannelState.SHUTDOWN, f"cannot sign closing tx. {self.get_state()!r}"
+        assert not self.has_unsettled_htlcs(), "cannot sign closing tx while there are unsettled htlcs"
         outputs = make_commitment_outputs(
             fees_per_participant={
                 LOCAL: fee_sat * 1000 if self.constraints.is_initiator else 0,
