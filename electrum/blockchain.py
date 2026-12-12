@@ -333,6 +333,7 @@ class Blockchain(Logger):
         except Exception:
             return False
 
+    @with_lock
     def fork(parent, header: dict) -> 'Blockchain':
         if not parent.can_connect(header, check_height=False):
             raise Exception("forking header does not connect to parent chain")
@@ -360,6 +361,7 @@ class Blockchain(Logger):
 
     @with_lock
     def size(self) -> int:
+        """num headers since the forkpoint"""
         return self._size
 
     @with_lock
