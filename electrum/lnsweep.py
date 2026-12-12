@@ -308,7 +308,8 @@ def sweep_our_ctx(
                 #   - in particular, it would be safe to batch htlcs where
                 #        htlc_direction, htlc.payment_hash, htlc.cltv_abs
                 #     all match. That is, MPP htlcs for the same payment.
-                dust_override=False,
+                # the timeout tx must be mined for a forwarded htlc to be failed upstream
+                dust_override=htlc_direction == SENT,
             )
         else:
             # second-stage
@@ -692,7 +693,8 @@ def sweep_their_ctx(
                 txout=None,
                 can_be_contested=True,
                 # (still, in some cases we could batch, see comment in sweep_our_ctx)
-                dust_override=False,
+                # our offered htlc: the timeout must be mined for a forwarded htlc to be failed upstream
+                dust_override=is_received_htlc and not is_revocation,
             )
     # received HTLCs, in their ctx --> "timeout"
     # offered HTLCs, in their ctx --> "success"
