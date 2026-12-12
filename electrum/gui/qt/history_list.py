@@ -32,7 +32,7 @@ import threading
 import enum
 from decimal import Decimal
 
-from PyQt6.QtGui import QFont, QBrush, QColor
+from PyQt6.QtGui import QFont, QBrush
 from PyQt6.QtCore import (Qt, QPersistentModelIndex, QModelIndex,
                           QSortFilterProxyModel, QVariant, QItemSelectionModel, QDate, QPoint)
 from PyQt6.QtWidgets import (QMenu, QHeaderView, QLabel, QPushButton, QComboBox, QVBoxLayout, QCalendarWidget,
@@ -50,7 +50,7 @@ from electrum.simple_config import SimpleConfig
 from .custom_model import CustomNode, CustomModel
 from .util import (read_QIcon, MONOSPACE_FONT, Buttons, CancelButton, OkButton,
                    filename_field, AcceptFileDragDrop, WindowModalDialog,
-                   CloseButton, webopen, WWLabel)
+                   CloseButton, webopen, WWLabel, ColorScheme)
 from .my_treeview import MyTreeView
 
 if TYPE_CHECKING:
@@ -192,12 +192,10 @@ class HistoryNode(CustomNode):
             #    return QVariant(read_QIcon("seal"))
             elif col in (HistoryColumns.DESCRIPTION, HistoryColumns.AMOUNT) \
                     and role == Qt.ItemDataRole.ForegroundRole and tx_item['value'].value < 0:
-                red_brush = QBrush(QColor("#BC1E1E"))
-                return QVariant(red_brush)
+                return QVariant(QBrush(ColorScheme.RED.as_color()))
             elif col == HistoryColumns.FIAT_VALUE and role == Qt.ItemDataRole.ForegroundRole \
                     and not tx_item.get('fiat_default') and tx_item.get('fiat_value') is not None:
-                blue_brush = QBrush(QColor("#1E1EFF"))
-                return QVariant(blue_brush)
+                return QVariant(QBrush(ColorScheme.BLUE.as_color()))
             return QVariant()
 
         add_thousands_sep = None

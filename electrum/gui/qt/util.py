@@ -10,7 +10,7 @@ from typing import (NamedTuple, Callable, Optional, TYPE_CHECKING, List, Any, Se
 
 from PyQt6 import QtCore
 from PyQt6.QtGui import (QFont, QColor, QCursor, QPixmap, QImage,
-                         QPalette, QIcon, QFontMetrics, QPainter, QContextMenuEvent, QMovie)
+                         QPalette, QIcon, QIconEngine, QFontMetrics, QPainter, QContextMenuEvent, QMovie)
 from PyQt6.QtCore import (Qt, pyqtSignal, QCoreApplication, QSize, QRect, QPoint, QObject)
 from PyQt6.QtWidgets import (QPushButton, QLabel, QMessageBox, QHBoxLayout, QVBoxLayout, QLineEdit,
                              QStyle, QDialog, QGroupBox, QButtonGroup, QRadioButton,
@@ -731,14 +731,37 @@ def filename_field(parent, config, defaultname, select_msg):
     return vbox, filename_e, b1
 
 
+class _ColorSchemeIconEngine(QIconEngine):
+    """Choose the image at paint time so existing buttons follow appearance changes."""
+
+    def __init__(self, light_icon: QIcon, dark_icon: QIcon):
+        super().__init__()
+        self.light_icon = light_icon
+        self.dark_icon = dark_icon
+
+    def clone(self):
+        return _ColorSchemeIconEngine(self.light_icon, self.dark_icon)
+
+    def _icon(self) -> QIcon:
+        return self.dark_icon if ColorScheme.dark_scheme else self.light_icon
+
+    def paint(self, painter, rect, mode, state):
+        self._icon().paint(painter, rect, Qt.AlignmentFlag.AlignCenter, mode, state)
+
+    def pixmap(self, size, mode, state):
+        return self._icon().pixmap(size, mode, state)
+
+
+def _read_color_scheme_icon(light_name: str, dark_name: str) -> QIcon:
+    return QIcon(_ColorSchemeIconEngine(read_QIcon(light_name), read_QIcon(dark_name)))
+
+
 def get_icon_qrcode() -> QIcon:
-    name = "qrcode_white.png" if ColorScheme.dark_scheme else "qrcode.png"
-    return read_QIcon(name)
+    return _read_color_scheme_icon("qrcode.png", "qrcode_white.png")
 
 
 def get_icon_camera() -> QIcon:
-    name = "camera_white.png" if ColorScheme.dark_scheme else "camera_dark.png"
-    return read_QIcon(name)
+    return _read_color_scheme_icon("camera_dark.png", "camera_white.png")
 
 
 def pubkey_to_q_icon(server_pubkey: str) -> QIcon:
@@ -1095,8 +1118,7 @@ class OverlayControlMixin(GenericInputHandler):
             tooltip: Optional[str] = None,
     ):
         if icon is None:
-            icon_name = "menu_vertical_white.png" if ColorScheme.dark_scheme else "menu_vertical.png"
-            icon = read_QIcon(icon_name)
+            icon = _read_color_scheme_icon("menu_vertical.png", "menu_vertical_white.png")
         if tooltip is None:
             tooltip = _("Other options")
         btn = self.addButton(icon, lambda: None, tooltip)
@@ -1176,13 +1198,9 @@ class ColorScheme:
     ORANGE = ColorSchemeItem("#ff9b45", "#ff9b45")
 
     @staticmethod
-    def has_dark_background(widget):
-        brightness = sum(widget.palette().color(QPalette.ColorRole.Window).getRgb()[0:3])
-        return brightness < (255*3/2)
-
-    @staticmethod
-    def update_from_widget(widget, force_dark=False):
-        ColorScheme.dark_scheme = bool(force_dark or ColorScheme.has_dark_background(widget))
+    def update_from_palette(palette: QPalette, *, force_dark=False):
+        brightness = sum(palette.color(QPalette.ColorRole.Window).getRgb()[:3])
+        ColorScheme.dark_scheme = force_dark or brightness < 255 * 3 / 2
 
 
 class AcceptFileDragDrop:
