@@ -120,6 +120,12 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         self.need_update = True
 
     @event_listener
+    def on_event_new_transaction(self, wallet, tx):
+        if wallet != self.wallet:
+            return
+        curses.beep()
+
+    @event_listener
     def on_event_network_updated(self):
         self.need_update = True
 
