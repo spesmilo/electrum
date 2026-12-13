@@ -254,8 +254,12 @@ class TestBaseInvoice(ElectrumTestCase):
             )
         with self.assertRaises(TypeError):
             invoice.time = "asd"
+        with self.assertRaisesRegex(InvoiceError, "'time' field is out-of-bounds"):
+            invoice.time = 2**50
         with self.assertRaises(TypeError):
             invoice.exp = "asd"
+        with self.assertRaisesRegex(InvoiceError, "'exp' field is out-of-bounds"):
+            invoice.exp = 2 ** 50
 
     async def test_malformed_route_tag_is_rejected(self):
         # A bolt11 invoice with a malformed 'r' tag used to decode fine (the tag was silently

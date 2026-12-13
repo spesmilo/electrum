@@ -12,8 +12,8 @@ assert Python3Recipe.python_depends == []
 
 class Python3RecipePinned(util.InheritedRecipeMixin, Python3Recipe):
     # PYTHON_VERSION=    # < line here so that I can grep the codebase and teleport here
-    version = "3.11.16"
-    sha512sum = "430fbf05fa14a1e8fa66bdcd268558d6e816ba756c6b13fe338ff90f6fd55d2ec80ff723d9f9771f40b318d060d9d39cc5e8cddca066324359020cefabeab864"
+    version = "3.14.10"
+    sha512sum = "78e34663a7a08ba397417643a2a9a35a6cd0a2179c669f7e9c2078ca276dd67912eb39961e71899bce52c5d1857dc4f5518c314fc6af981134cffd86049f1754"
 
     # use official releases from python.org that have sigs, instead of auto-generated archives from github
     url = 'https://www.python.org/ftp/python/{version}/Python-{version}.tgz'

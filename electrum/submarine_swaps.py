@@ -75,8 +75,9 @@ SWAP_TX_SIZE = 150  # default tx size, used for mining fee estimation
 # for a server for a given swap (high mempool feerates AND low swap value AND tx_batcher creates tx with many inputs).
 
 MIN_SWAP_AMOUNT_SAT = 20_000
-MAX_PREPAY_RATIO = 0.5
-MAX_PREPAY_FEE_MULTIPLIER = 4
+MAX_PREPAY_RATIO = 0.5  # of the swap amount
+MAX_PREPAY_FEE_MULTIPLIER = 4  # x our own estimate of the provider's mining fee
+MAX_PREPAY_FEE_OFFSET_SAT = 3000  # on top of that: with low fees the estimates of nodes are far apart
 MIN_LOCKTIME_DELTA = 60
 MIN_LOCKTIME_DELTA_FOR_CLAIM = 30  # minimum amt of blocks we want to have left when broadcasting a claim tx
 LOCKTIME_DELTA_REFUND = 70
@@ -531,6 +532,9 @@ class SwapManager(Logger):
     def _fail_swap(self, swap: SwapData, reason: str):
         swap._is_cancelled = True
         key = swap.payment_hash.hex()
+        if not swap.is_reverse:
+            # its funding output might still be queued
+            self.wallet.txbatcher.remove_payment_output('swaps', self.create_funding_output(swap))
         lnw, wallet, lnwatcher = self.lnworker, self.wallet, self.lnwatcher
         self.logger.info(f'failing swap {key}: {reason}')
         if not swap.is_reverse and swap.payment_hash in lnw.hold_invoice_callbacks:
@@ -559,16 +563,23 @@ class SwapManager(Logger):
                     lnw.delete_payment_info(key, direction=SENT)
 
     def _get_public_preimage(self, swap: SwapData) -> Optional[bytes]:
+        # note: we save the preimage and first try to read it, because spending_tx might be evicted
+        if self.lnworker.is_preimage_public(swap.payment_hash):
+            return self.lnworker.get_preimage(swap.payment_hash)
         if swap.spending_txid is None:
             return None
         # note: the used Electrum server could omit the claim tx maliciously, causing us to miss the preimage.
         #       It's an accepted tradeoff and rather unlikely that the swap counterparty manages to make us connect to
         #       their malicious Electrum server, unless they would spin-up some form of sybil attack and the user isn't
         #       using their personal Electrum server.
-        spending_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+        spending_tx = self.wallet.db.get_transaction(swap.spending_txid)
         if spending_tx is None:
             return None
-        return self.extract_preimage(swap, spending_tx)
+        preimage = self.extract_preimage(swap, spending_tx)
+        if preimage:
+            self.logger.info(f'found preimage: {preimage.hex()}')
+            self.lnworker.save_preimage(swap.payment_hash, preimage, mark_as_public=True)
+        return preimage
 
     @classmethod
     def extract_preimage(cls, swap: SwapData, claim_tx: Transaction) -> Optional[bytes]:
@@ -619,6 +630,9 @@ class SwapManager(Logger):
                     # we don't set forward swaps unfunded as this would render us unable to
                     # refund them later on if the funding tx happens to get mined
                     swap.set_unfunded()
+                elif any(txo.value_sats() >= swap.onchain_amount for txo in txos.values()):
+                    # e.g. after a restart, a local tx funds the swap: we keep it, to refund it if that tx gets mined
+                    swap._payment_pending = True
                 if not swap._is_cancelled:  # otherwise we already tried to fail the swap this session
                     self._fail_swap(swap, f'expired: {remaining_time=} blocks')
             return  # not funded yet
@@ -650,8 +664,6 @@ class SwapManager(Logger):
             if swap.preimage is None and spent_height is not None:
                 if public_preimage:  # add it to lnwatcher
                     swap.preimage = public_preimage
-                    self.logger.info(f'found preimage: {public_preimage.hex()}')
-                    self.lnworker.save_preimage(swap.payment_hash, public_preimage, mark_as_public=True)
                 else:
                     # This is our refund tx.
                     if spender_is_final:
@@ -687,14 +699,13 @@ class SwapManager(Logger):
         name = 'swap claim' if swap.is_reverse else 'swap refund'
         # don't attempt to claim too close to the locktime to avoid rbf race against counterparty refund tx
         expiry = swap.locktime - MIN_LOCKTIME_DELTA_FOR_CLAIM if swap.is_reverse and public_preimage is None else None
-        can_be_batched = True
         sweep_info = SweepInfo(
             txin=txin,
             our_cltv_abs=locktime,
             their_cltv_abs=swap.locktime if swap.is_reverse else 0,
             txout=None,
             name=name,
-            can_be_batched=can_be_batched,
+            can_be_contested=True,
             dust_override=False,
             expiry_height=expiry,
         )
@@ -723,7 +734,7 @@ class SwapManager(Logger):
         self.logger.debug(f"_claim_to_output: {funding_tx_confirmed=} {already_broadcast=}")
 
         # add tx to db so it can be shown as future tx
-        if not self.wallet.adb.get_transaction(tx.txid()):
+        if not self.wallet.db.get_transaction(tx.txid()):
             try:
                 self.wallet.adb.add_transaction(tx)
             except Exception:
@@ -773,14 +784,18 @@ class SwapManager(Logger):
                 raise exc
 
     def _sanity_check_prepayment(self, *, prepayment_sat: int, lightning_amount_sat: int):
+        # what a provider with the default fee policy would announce (our own policy says nothing about it)
+        reference_mining_fee = self._get_tx_fee(self.config.cv.FEE_POLICY_SWAPS.get_default_value())
         max_prepayment_sat = min(
             int(MAX_PREPAY_RATIO * lightning_amount_sat),
-            MAX_PREPAY_FEE_MULTIPLIER * self.get_fee_for_txbatcher(),
+            MAX_PREPAY_FEE_MULTIPLIER * reference_mining_fee + MAX_PREPAY_FEE_OFFSET_SAT,
         )
         if prepayment_sat > max_prepayment_sat:
             raise UserFacingException(
-                _("Mining fee prepayment requested by the swap provider is insane.")
-                + f"\n({prepayment_sat=} sat, {max_prepayment_sat=} sat)")
+                _("Mining fee prepayment requested by the swap provider is too high: {} (maximum: {}).").format(
+                    self.config.format_amount_and_units(prepayment_sat),
+                    self.config.format_amount_and_units(max_prepayment_sat))
+                + "\n" + _("Please select a different swap provider."))
 
     def get_swap(self, payment_hash: bytes) -> Optional[SwapData]:
         # for history
@@ -1718,7 +1733,7 @@ class SwapManager(Logger):
                 'group_label': group_label,
             }
             if not swap.is_reverse:
-                claim_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+                claim_tx = self.wallet.db.get_transaction(swap.spending_txid)
                 if claim_tx and not self.extract_preimage(swap, claim_tx):
                     # if the spending_tx is in the wallet, this will add it
                     # to the group (see wallet.get_full_history)
@@ -1729,7 +1744,7 @@ class SwapManager(Logger):
                     }
                     self.wallet._accounting_addresses.add(swap.lockup_address)
             elif swap.is_reverse and swap.claim_to_output:  # submarine payment
-                claim_tx = self.lnwatcher.adb.get_transaction(swap.spending_txid)
+                claim_tx = self.wallet.db.get_transaction(swap.spending_txid)
                 payee_spk = address_to_script(swap.claim_to_output[0])
                 if claim_tx and payee_spk not in (o.scriptpubkey for o in claim_tx.outputs()):
                     # the swapserver must have refunded itself as the claim_tx did not spend

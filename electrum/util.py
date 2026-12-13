@@ -62,6 +62,7 @@ from contextlib import nullcontext, suppress
 import traceback
 import inspect
 import weakref
+import queue
 
 import aiohttp
 from aiohttp_socks import ProxyConnector, ProxyType
@@ -71,8 +72,9 @@ import certifi
 import dns.asyncresolver
 
 from .i18n import _
-from .logging import get_logger, Logger
-from . import crandom
+from .logging import get_logger, Logger, describe_os_version
+from .version import ELECTRUM_VERSION, PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_MAX
+from . import platform
 
 if TYPE_CHECKING:
     from .network import Network, ProxySettings
@@ -155,11 +157,6 @@ class NotEnoughFunds(Exception):
         return _("Insufficient funds")
 
 
-class UneconomicFee(Exception):
-    def __str__(self):
-        return _("The fee for the transaction is higher than the funds gained from it.")
-
-
 class NoDynamicFeeEstimates(Exception):
     def __str__(self):
         return _('Dynamic fee estimates not available')
@@ -189,9 +186,19 @@ class UnrelatedTransactionException(AddTransactionException):
         return _("Transaction is unrelated to this wallet.")
 
 
-class InvalidTxSignature(AddTransactionException):
+class UnverifiedTxSignature(AddTransactionException):
+    """An input of the tx that spends one of our coins did not pass script verification."""
+
+
+class InvalidTxSignature(UnverifiedTxSignature):
     def __str__(self):
         return _("Transaction has an invalid signature.")
+
+
+class UnverifiableTxSignature(UnverifiedTxSignature):
+    """We could not determine whether the signatures are valid. This is NOT proof that the tx is invalid."""
+    def __str__(self):
+        return _("The signatures of this transaction cannot be verified.")
 
 
 class FileImportFailed(Exception):
@@ -423,7 +430,7 @@ class DaemonThread(threading.Thread, Logger):
             self.wake_up_event.clear()
 
     def on_stop(self):
-        if 'ANDROID_DATA' in os.environ:
+        if platform.is_android():
             import jnius
             jnius.detach()
             self.logger.info("jnius detach")
@@ -494,35 +501,35 @@ _profiler_logger = _logger.getChild('profiler')
 
 
 def profiler(func=None, *, min_threshold: Union[int, float, None] = None):
-    """Function decorator that logs execution time.
+    """Function decorator that logs execution time, also if the function raises.
 
     min_threshold: if set, only log if time taken is higher than threshold
     """
     if func is None:  # to make "@profiler(...)" work. (in addition to bare "@profiler")
         return partial(profiler, min_threshold=min_threshold)
-    t0 = None  # type: Optional[float]
 
-    def timer_start():
-        nonlocal t0
-        t0 = time.time()
-
-    def timer_done():
-        t = time.time() - t0
-        if min_threshold is None or t > min_threshold:
-            _profiler_logger.debug(f"{func.__qualname__} {t:,.4f} sec")
+    @contextlib.contextmanager
+    def log_duration():
+        t0 = time.perf_counter()
+        raised = ""
+        try:
+            yield
+        except BaseException as e:
+            raised = f" (raised {type(e).__name__})"
+            raise
+        finally:
+            t = time.perf_counter() - t0
+            if min_threshold is None or t > min_threshold:
+                _profiler_logger.debug(f"{func.__qualname__} {t:,.4f} sec{raised}")
 
     if inspect.iscoroutinefunction(func):
         async def do_profile(*args, **kw_args):
-            timer_start()
-            o = await func(*args, **kw_args)
-            timer_done()
-            return o
+            with log_duration():
+                return await func(*args, **kw_args)
     else:
         def do_profile(*args, **kw_args):
-            timer_start()
-            o = func(*args, **kw_args)
-            timer_done()
-            return o
+            with log_duration():
+                return func(*args, **kw_args)
     return do_profile
 
 
@@ -644,18 +651,18 @@ def is_hidden_wallet_path(wallet_path: Any) -> bool:
 
 
 def is_android_debug_apk() -> bool:
-    is_android = 'ANDROID_DATA' in os.environ
-    if not is_android:
+    if not platform.is_android():
         return False
     from jnius import autoclass
-    pkgname = get_android_package_name()
-    build_config = autoclass(f"{pkgname}.BuildConfig")
-    return bool(build_config.DEBUG)
+    from android.config import ACTIVITY_CLASS_NAME
+    activity = autoclass(ACTIVITY_CLASS_NAME).mActivity
+    ApplicationInfo = autoclass('android.content.pm.ApplicationInfo')
+    app_flags = activity.getApplicationInfo().flags
+    return bool(app_flags & ApplicationInfo.FLAG_DEBUGGABLE)
 
 
 def get_android_package_name() -> str:
-    is_android = 'ANDROID_DATA' in os.environ
-    assert is_android
+    assert platform.is_android()
     from jnius import autoclass
     from android.config import ACTIVITY_CLASS_NAME
     activity = autoclass(ACTIVITY_CLASS_NAME).mActivity
@@ -718,7 +725,7 @@ def xor_bytes(a: bytes, b: bytes) -> bytes:
 def user_dir():
     if "ELECTRUMDIR" in os.environ:
         return os.environ["ELECTRUMDIR"]
-    elif 'ANDROID_DATA' in os.environ:
+    elif platform.is_android():
         return android_data_dir()
     elif os.name == 'posix':
         return os.path.join(os.environ["HOME"], ".electrum")
@@ -934,7 +941,12 @@ def timestamp_to_datetime(timestamp: Union[int, float, None], *, utc: bool = Fal
     tz = DEFAULT_TIMEZONE
     if utc:
         tz = timezone.utc
-    return datetime.fromtimestamp(timestamp, tz=tz)
+    try:
+        return datetime.fromtimestamp(timestamp, tz=tz)
+    # This can raise at least (ValueError, OverflowError, OSError) for insanely large timestamps,
+    # depending on value and platform... Let's just catch generic Exception:
+    except Exception:
+        return None
 
 
 def format_time(timestamp: Union[int, float, None]) -> str:
@@ -953,10 +965,13 @@ def age(
     target_tz=None,
     include_seconds: bool = False,
 ) -> str:
-    """Takes a timestamp and returns a string with the approximation of the age"""
+    """Takes a timestamp and returns a string with the approximation of the age.
+
+    This method MUST NOT raise.
+    """
+    from_date = timestamp_to_datetime(from_date)
     if from_date is None:
         return _("Unknown")
-    from_date = datetime.fromtimestamp(from_date)
     if since_date is None:
         since_date = datetime.now(target_tz)
     distance_in_time = from_date - since_date
@@ -1182,6 +1197,37 @@ def send_exception_to_crash_reporter(e: BaseException):
 
 def versiontuple(v):
     return tuple(map(int, (v.split("."))))
+
+
+def get_version_info() -> dict[str, Optional[str]]:
+    ret = {
+        "electrum.version": ELECTRUM_VERSION,
+        "electrum.protocol_version": f"[{PROTOCOL_VERSION_MIN}, {PROTOCOL_VERSION_MAX}]",
+        "electrum.path": os.path.dirname(os.path.realpath(__file__)),
+        "python.version": sys.version,
+        "python.path": sys.executable,
+        "os.version": describe_os_version(),
+    }
+    # Add shared libs (.so/.dll), and non-pure-python dependencies.
+    # Such deps can be installed in various ways - often via the Linux distro's pkg manager,
+    # instead of using pip, hence it is useful to list them for debugging.
+    from .gui import common_qt
+    ret.update(common_qt.version_info())
+    from electrum_ecc import ecc_fast
+    ret.update(ecc_fast.version_info())
+    from . import qrreader
+    ret.update(qrreader.version_info())
+    from .plugin import DeviceMgr
+    ret.update(DeviceMgr.version_info())
+    from . import crypto
+    ret.update(crypto.version_info())
+    # add some special cases
+    ret["aiohttp.version"] = aiohttp.__version__
+    ret["aiorpcx.version"] = aiorpcx._version_str
+    ret["certifi.version"] = certifi.__version__
+    ret["dnspython.version"] = dns.__version__
+    ret["openssl.version"] = ssl.OPENSSL_VERSION
+    return ret
 
 
 def read_json_file(path):
@@ -1451,7 +1497,7 @@ class OldTaskGroup(aiorpcx.TaskGroup):
         await group.spawn(task1())
         await group.spawn(task2())
     ```
-    # TODO see if we can migrate to asyncio.timeout, introduced in python 3.11, and use stdlib instead of aiorpcx.curio...
+    # TODO see if we can migrate to asyncio.TaskGroup, introduced in python 3.11, and use stdlib instead of aiorpcx.curio...
     """
     async def join(self):
         if self._wait is all:
@@ -1552,22 +1598,7 @@ async def wait_for2(fut: Awaitable, timeout: Union[int, float, None]):
             return await asyncio.ensure_future(fut, loop=get_running_loop())
 
 
-if hasattr(asyncio, 'timeout'):  # python 3.11+
-    async_timeout = asyncio.timeout
-else:
-    class TimeoutAfterAsynciolike(aiorpcx.curio.TimeoutAfter):
-        async def __aexit__(self, exc_type, exc_value, tb):
-            try:
-                await super().__aexit__(exc_type, exc_value, tb)
-            except (aiorpcx.TaskTimeout, aiorpcx.UncaughtTimeoutError):
-                raise asyncio.TimeoutError from None
-            except aiorpcx.TimeoutCancellationError:
-                raise asyncio.CancelledError from None
-
-    def async_timeout(delay: Union[int, float, None]):
-        if delay is None:
-            return nullcontext()
-        return TimeoutAfterAsynciolike(delay)
+async_timeout = asyncio.timeout
 
 
 class NetworkJobOnDefaultServer(Logger, ABC):
@@ -1868,6 +1899,66 @@ def run_sync_function_on_asyncio_thread(func: Callable[[], Any], *, block: bool)
             fut.add_done_callback(on_done)
 
 
+class AsyncPriorityLock:
+    """Like asyncio.Lock() but instead of FIFO order, allows custom priorities for waiting tasks.
+    (lowest numeric priority first)
+
+    Based on https://gist.github.com/timofurrer/db44ad05ffffd74f73384e2eb0bfb682, by <tuxtimo@gmail.com>
+    """
+    class _Context:
+        def __init__(self, lock: 'AsyncPriorityLock', priority: int | float):
+            self._lock = lock
+            self._priority = priority
+
+        async def __aenter__(self):
+            await self._lock.acquire(self._priority)
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            self._lock.release()
+
+    def __init__(self):
+        self._acquire_queue = asyncio.PriorityQueue()
+        self._locked = False
+        self._num_ever_acquired = 0
+
+    def locked(self) -> bool:
+        return self._locked
+
+    async def acquire(self, priority: int | float):
+        self._num_ever_acquired += 1
+        if not self._locked:
+            self._locked = True
+            return True
+        fut = get_running_loop().create_future()
+        prio_with_tiebreaker = (priority, self._num_ever_acquired)  # FIFO tie-breaker
+        self._acquire_queue.put_nowait((prio_with_tiebreaker, fut))
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if not fut.cancelled() and not fut.exception() and fut.result() is True:
+                # we were *just* given the mutex, but was immediately cancelled after.
+                # need to pass it on to someone else:
+                self.release()
+            raise
+        return True
+
+    def release(self):
+        assert get_running_loop() == get_asyncio_loop(), f"this must be run on the asyncio thread!"
+        while True:
+            try:
+                _, fut = self._acquire_queue.get_nowait()
+            except asyncio.queues.QueueEmpty:
+                self._locked = False  # no more waiters
+                return
+            if fut.cancelled():
+                continue  # skip already dead waiter
+            fut.set_result(True)  # found a live waiter, give them the mutex
+            return
+
+    def __call__(self, *, priority: int | float):
+        return self._Context(self, priority)
+
+
 class OrderedDictWithIndex(OrderedDict):
     """An OrderedDict that keeps track of the positions of keys.
 
@@ -1943,6 +2034,9 @@ class OrderedSet(typing.MutableSet[T]):
 
     def discard(self, value: T) -> None:
         self._d.pop(value, None)
+
+    def copy(self) -> "OrderedSet":  # shallow copy
+        return OrderedSet(self._d.copy())
 
     def __contains__(self, value: object) -> bool:
         return self._d.__contains__(value)

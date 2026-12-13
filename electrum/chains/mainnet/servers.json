@@ -49,18 +49,6 @@
         "t": "50001",
         "version": "1.4.2"
     },
-    "2AZZARITA.hopto.org": {
-        "pruning": "-",
-        "s": "50002",
-        "t": "50001",
-        "version": "1.4.2"
-    },
-    "2electrumx.hopto.me": {
-        "pruning": "-",
-        "s": "56022",
-        "t": "56021",
-        "version": "1.4.2"
-    },
     "2ex.digitaleveryware.com": {
         "pruning": "-",
         "s": "50002",
@@ -281,12 +269,6 @@
         "s": "50002",
         "t": "50001",
         "version": "1.4.2"
-    },
-    "electrumx.erbium.eu": {
-        "pruning": "-",
-        "s": "50002",
-        "t": "50001",
-        "version": "1.4"
     },
     "electrumx.schulzemic.net": {
         "pruning": "-",

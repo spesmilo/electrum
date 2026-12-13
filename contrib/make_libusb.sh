@@ -1,7 +1,7 @@
 #!/bin/bash
 
-LIBUSB_VERSION="d52e355daa09f17ce64819122cb067b8a2ee0d4b"
-# ^ tag v1.0.27
+LIBUSB_VERSION="87a55632db62c9bdc58cd31d3ccfa673f1bb017f"
+# ^ tag v1.0.30
 
 set -e
 
@@ -48,7 +48,6 @@ info "Building $pkgname..."
             || fail "Could not configure $pkgname. Please make sure you have a C compiler installed and try again."
     fi
     make "-j$CPU_COUNT" || fail "Could not build $pkgname"
-    make install || warn "Could not install $pkgname"
     . "$here/$pkgname/libusb/.libs/libusb-1.0.la"
     host_strip "$here/$pkgname/libusb/.libs/$dlname"
     TARGET_NAME="$dlname"

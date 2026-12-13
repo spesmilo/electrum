@@ -45,7 +45,6 @@ import electrum_ecc as ecc
 
 from . import util
 from .lnmsg import OnionWireSerializer
-from .lnworker import LN_P2P_NETWORK_TIMEOUT
 from .logging import Logger
 from .onion_message import create_blinded_path, send_onion_message_to
 from .submarine_swaps import NostrTransport
@@ -71,11 +70,10 @@ from .address_synchronizer import TX_HEIGHT_LOCAL
 from .mnemonic import Mnemonic
 from .lnutil import (channel_id_from_funding_tx, LnFeatures, SENT, RECEIVED, MIN_FINAL_CLTV_DELTA_ACCEPTED,
                      PaymentFeeBudget, NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE)
-from .plugin import run_hook, DeviceMgr, Plugins
+from .plugin import run_hook, Plugins
 from .version import ELECTRUM_VERSION
 from .simple_config import SimpleConfig
 from .fee_policy import FeePolicy, FEE_ETA_TARGETS, FEERATE_DEFAULT_RELAY
-from . import GuiImportError
 from . import crypto
 from . import constants
 from . import descriptor
@@ -785,43 +783,7 @@ class Commands(Logger):
     @command('')
     async def version_info(self):
         """Return information about dependencies, such as their version and path."""
-        ret = {
-            "electrum.version": ELECTRUM_VERSION,
-            "electrum.path": os.path.dirname(os.path.realpath(__file__)),
-            "python.version": sys.version,
-            "python.path": sys.executable,
-        }
-        # add currently running GUI
-        if self.daemon and self.daemon.gui_object:
-            ret.update(self.daemon.gui_object.version_info())
-        # always add Qt GUI, so we get info even when running this from CLI
-        try:
-            from .gui.qt import ElectrumGui as QtElectrumGui
-            ret.update(QtElectrumGui.version_info())
-        except GuiImportError:
-            pass
-        # Add shared libs (.so/.dll), and non-pure-python dependencies.
-        # Such deps can be installed in various ways - often via the Linux distro's pkg manager,
-        # instead of using pip, hence it is useful to list them for debugging.
-        from electrum_ecc import ecc_fast
-        ret.update(ecc_fast.version_info())
-        from . import qrreader
-        ret.update(qrreader.version_info())
-        ret.update(DeviceMgr.version_info())
-        ret.update(crypto.version_info())
-        # add some special cases
-        import aiohttp
-        ret["aiohttp.version"] = aiohttp.__version__
-        import aiorpcx
-        ret["aiorpcx.version"] = aiorpcx._version_str
-        import certifi
-        ret["certifi.version"] = certifi.__version__
-        import dns
-        ret["dnspython.version"] = dns.__version__
-        import ssl
-        ret["openssl.version"] = ssl.OPENSSL_VERSION
-
-        return ret
+        return util.get_version_info()
 
     @command('w')
     async def getmpk(self, wallet: Abstract_Wallet = None):
@@ -1156,7 +1118,10 @@ class Commands(Logger):
             fx = None
         for item in out:
             if show_addresses:
-                tx = wallet.adb.get_transaction(item['txid'])
+                tx = wallet.db.get_transaction(item['txid'])
+                if isinstance(tx, PartialTransaction):  # the json of an unsigned input includes its height
+                    for txin in tx.inputs():
+                        txin.set_mined_info(wallet.adb.get_tx_height(txin.prevout.txid.hex()))
                 item['inputs'] = list(map(lambda x: x.to_json(), tx.inputs()))
                 item['outputs'] = list(map(lambda x: {'address': x.get_ui_address_str(), 'value_sat': x.value},
                                            tx.outputs()))
@@ -1741,9 +1706,8 @@ class Commands(Logger):
         lnworker = self.network.lngossip if gossip else wallet.lnworker
         peer = await lnworker.lnpeermgr.add_peer(connection_string)
         try:
-            await util.wait_for2(peer.initialized, timeout=LN_P2P_NETWORK_TIMEOUT)
+            await peer.initialized
         except (CancelledError, Exception) as e:
-            #  FIXME often simply CancelledError and real cause (e.g. timeout) remains hidden
             raise UserFacingException(f"Connection failed: {repr(e)}")
         return True
 
@@ -2096,15 +2060,6 @@ class Commands(Logger):
                     'payment_hash': htlc_with_status.htlc.payment_hash.hex()
                 })
         return folders
-
-    @command('wnl')
-    async def get_watchtower_ctn(self, channel_point, wallet: Abstract_Wallet = None):
-        """
-        Return the local watchtower's ctn of channel. used in regtests
-
-        arg:str:channel_point:Channel outpoint (txid:index)
-        """
-        return wallet.lnworker.get_watchtower_ctn(channel_point)
 
     @command('wnpl')
     async def rebalance_channels(self, from_scid, dest_scid, amount, password=None, wallet: Abstract_Wallet = None):

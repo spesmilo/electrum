@@ -992,6 +992,8 @@ class Transaction:
         if n_vin < 1:
             raise SerializationError('tx needs to have at least 1 input')
         txins = [parse_input(vds) for i in range(n_vin)]
+        if len(set(txin.prevout for txin in txins)) != n_vin:
+            raise SerializationError('tx has duplicate inputs')
         n_vout = vds.read_compact_size()
         if n_vout < 1:
             raise SerializationError('tx needs to have at least 1 output')
@@ -1173,30 +1175,6 @@ class Transaction:
             preimage = nVersion + txins + txouts + nLocktime + nHashType
             return preimage
         raise Exception("should not reach this")
-
-    def verify_sig_for_txin(
-        self,
-        *,
-        txin_index: int,
-        pubkey_bytes: bytes,
-        sig: bytes,
-        sighash_cache: SighashCache | None = None,
-        strict: bool = True,  # enforce policy/standardness
-    ) -> bool:
-        txin = self.inputs()[txin_index]
-        if txin.is_taproot():
-            raise Exception("not implemented")  # TODO
-        else:
-            der_sig, sighash = sig[:-1], sig[-1]
-            if not txin.is_segwit() and sighash & 0x1f == Sighash.SINGLE and txin_index >= len(self.outputs()):
-                msg_hash = (1).to_bytes(32, byteorder="little")  # legacy consensus quirk
-            else:
-                pre_hash = self.serialize_preimage(
-                    txin_index, sighash=sighash, sighash_cache=sighash_cache, strict=strict)
-                msg_hash = sha256d(pre_hash)
-            pubkey = ecc.ECPubkey(pubkey_bytes)
-            sig64 = ecc.ecdsa_sig64_from_der_sig(der_sig)
-            return pubkey.ecdsa_verify(sig64, msg_hash)
 
     def is_any_segwit(self, *, guess_for_address: bool = False) -> bool:
         # If any input is segwit, the tx needs to serialized with a witness and it will have a wtxid != txid,
@@ -2615,7 +2593,7 @@ class PartialTransaction(Transaction):
 
         `signatures` is expected to be a list of sigs with signatures[i]
         intended for self._inputs[i].
-        This is used by the Trezor, KeepKey and Safe-T plugins.
+        This is used by the Trezor and KeepKey plugins.
         """
         if self.is_complete():
             return

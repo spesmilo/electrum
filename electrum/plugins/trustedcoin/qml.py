@@ -146,5 +146,6 @@ class Plugin(TrustedCoinPlugin):
     def billing_info_retrieved(self, wallet):
         self.logger.info('billing_info_retrieved')
         qewallet = QEWallet.getInstanceFor(wallet)
-        qewallet.billingInfoChanged.emit()
+        if qewallet is not None:  # else the GUI has not opened the wallet yet
+            qewallet.billingInfoChanged.emit()
         self.so.updateBillingInfo(wallet)

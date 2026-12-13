@@ -8,7 +8,7 @@ from collections import OrderedDict, defaultdict
 import asyncio
 import os
 import time
-from typing import Tuple, Dict, TYPE_CHECKING, Optional, Union, Set, Callable, Coroutine, List, Any
+from typing import Tuple, Dict, TYPE_CHECKING, Optional, Union, Set, Callable, Coroutine, List, Any, AsyncIterator
 from datetime import datetime
 import functools
 from functools import partial
@@ -40,7 +40,7 @@ from .lnchannel import Channel, RevokeAndAck, ChannelState, PeerState, ChanClose
 from . import lnutil
 from .lnutil import (Outpoint, RECEIVED, UpdateAddHtlc,
                      ChannelConfig, ChannelKeys, LnFeatureContexts,
-                     OnlyPubkeyKeypair, ChannelConstraints, RevocationStore,
+                     OnlyPubkeyKeypair, ChannelConstraints,
                      funding_output_script, PaymentFailure, LnFeatures,
                      LOCAL, REMOTE, HTLCOwner,
                      ln_compare_features, MIN_FINAL_CLTV_DELTA_ACCEPTED,
@@ -97,7 +97,6 @@ class Peer(Logger, EventListener):
         self.network = lnworker.network
         self.asyncio_loop = self.network.asyncio_loop
         self.is_channel_backup = is_channel_backup
-        self._sent_init = False  # type: bool
         self._received_init = False  # type: bool
         self.initialized = self.asyncio_loop.create_future()
         self.got_disconnected = asyncio.Event()
@@ -106,7 +105,7 @@ class Peer(Logger, EventListener):
         self.pubkey = pubkey  # remote pubkey
         self.privkey = self.transport.privkey  # local privkey
         self.features = self.lnworker.features  # type: LnFeatures
-        forwarding = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS
+        forwarding = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
         if lnworker == lnworker.network.lngossip \
                 or self.config.ZEROCONF_TRUSTED_NODE \
                 and pubkey != lnworker.trusted_zeroconf_node_id \
@@ -173,19 +172,13 @@ class Peer(Logger, EventListener):
             # saving now, to ensure replaying updates works (in case of channel reestablishment)
             self.lnworker.save_channel(chan)
 
-    def maybe_set_initialized(self):
-        if self.initialized.done():
-            return
-        if self._sent_init and self._received_init:
-            self.initialized.set_result(True)
-
     def is_initialized(self) -> bool:
         return (self.initialized.done()
                 and not self.initialized.cancelled()
                 and self.initialized.exception() is None
                 and self.initialized.result() is True)
 
-    async def initialize(self):
+    async def initialize(self, messages: AsyncIterator[bytes]) -> None:
         # If outgoing transport, do handshake now. For incoming, it has already been done.
         if isinstance(self.transport, LNTransport):
             await self.transport.handshake()
@@ -199,8 +192,13 @@ class Peer(Logger, EventListener):
                 'networks':
                 {'chains': constants.net.rev_genesis_bytes()}
             })
-        self._sent_init = True
-        self.maybe_set_initialized()
+        # now wait for their init reponse
+        async for msg in messages:
+            await self._process_message(msg)
+            if self._received_init:
+                break
+        if not self.initialized.done():  # a canceled waiter might have canceled this future too
+            self.initialized.set_result(True)
 
     @property
     def channels(self) -> Dict[bytes, Channel]:
@@ -424,11 +422,7 @@ class Peer(Logger, EventListener):
         except IncompatibleOrInsaneFeatures as e:
             raise GracefulDisconnect(f"remote sent insane features: {repr(e)}")
         # check if features are compatible, and set self.features to what we negotiated
-        try:
-            self.features = ln_compare_features(self.features, self.their_features)
-        except IncompatibleLightningFeatures as e:
-            self.initialized.set_exception(e)
-            raise GracefulDisconnect(f"{str(e)}")
+        self.features = ln_compare_features(self.features, self.their_features)  # raises if incompatible
         self.logger.info(
             f"received INIT with features={str(self.their_features.get_names())}. "
             f"negotiated={str(self.features)}")
@@ -437,11 +431,11 @@ class Peer(Logger, EventListener):
         if their_networks:
             their_chains = list(chunks(their_networks["chains"], 32))
             if constants.net.rev_genesis_bytes() not in their_chains:
-                raise GracefulDisconnect(f"no common chain found with remote. (they sent: {their_chains})")
+                self.logger.info(f"remote is on other chains: {[chain.hex() for chain in their_chains]}")
+                raise GracefulDisconnect("no common chain found with remote")
         # all checks passed
         self.lnworker.lnpeermgr.on_peer_successfully_established(self)
         self._received_init = True
-        self.maybe_set_initialized()
 
     def on_node_announcement(self, payload):
         if self.lnworker.uses_trampoline():
@@ -567,10 +561,7 @@ class Peer(Logger, EventListener):
     async def main_loop(self):
         async with self.taskgroup as group:
             await group.spawn(self._message_loop())  # initializes connection
-            try:
-                await util.wait_for2(self.initialized, LN_P2P_NETWORK_TIMEOUT)
-            except Exception as e:
-                raise GracefulDisconnect(f"Failed to initialize: {e!r}") from e
+            await self.initialized  # if init failed, the taskgroup re-raises what _message_loop failed with
             await group.spawn(self._monitor_connection())
             await group.spawn(self._query_gossip())
             await group.spawn(self._process_gossip())
@@ -907,12 +898,22 @@ class Peer(Logger, EventListener):
             encoded_short_ids=prefix+s)
 
     async def _message_loop(self):
+        messages = self._read_messages()
         try:
-            await util.wait_for2(self.initialize(), LN_P2P_NETWORK_TIMEOUT)
-        except (OSError, asyncio.TimeoutError, HandshakeFailed) as e:
-            raise GracefulDisconnect(f'initialize failed: {repr(e)}') from e
-        async for msg in self.transport.read_messages():
+            await util.wait_for2(self.initialize(messages), LN_P2P_NETWORK_TIMEOUT)
+        except Exception as e:
+            if not self.initialized.done():  # see initialize()
+                self.initialized.set_exception(e)  # forward exc so waiters can fail too
+            if isinstance(e, (OSError, asyncio.TimeoutError, HandshakeFailed)):
+                raise GracefulDisconnect(f'initialize failed: {repr(e)}') from e
+            raise
+        async for msg in messages:
             await self._process_message(msg)
+
+    async def _read_messages(self) -> AsyncIterator[bytes]:
+        """Yields the messages sent by the remote and throttles processing speed"""
+        async for msg in self.transport.read_messages():
+            yield msg
             if self.DELAY_INC_MSG_PROCESSING_SLEEP:
                 # rate-limit message-processing a bit, to make it harder
                 # for a single peer to bog down the event loop / cpu:
@@ -938,7 +939,6 @@ class Peer(Logger, EventListener):
         try:
             if self.transport:
                 self.transport.close()
-                # could `await self.transport.writer.wait_closed()` with a timeout?  but not async
         except Exception:
             pass
         self.lnworker.lnpeermgr.peer_closed(self)
@@ -1015,7 +1015,7 @@ class Peer(Logger, EventListener):
             raise Exception('This wallet cannot create new channels')
 
         # will raise if init fails
-        await util.wait_for2(self.initialized, LN_P2P_NETWORK_TIMEOUT)
+        await self.initialized
         # trampoline is not yet in features
         if self.lnworker.uses_trampoline() and not self.lnworker.is_trampoline_peer(self.pubkey):
             raise Exception('Not a trampoline node: ' + str(self.their_features))
@@ -1307,7 +1307,7 @@ class Peer(Logger, EventListener):
         if is_zeroconf:
             if self.pubkey != self.lnworker.trusted_zeroconf_node_id:
                 raise Exception(f"not accepting zeroconf from node {self.pubkey}")
-            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS or self.config.EXPERIMENTAL_LN_FORWARD_TRAMPOLINE_PAYMENTS:
+            if self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS:
                 raise Exception(f"not accepting zeroconf as a forwarding node")
 
         if self.lnworker.has_recoverable_channels() and not is_zeroconf:
@@ -1676,8 +1676,7 @@ class Peer(Logger, EventListener):
         if oldest_unrevoked_remote_ctn == 0:
             last_rev_secret = 0
         else:
-            last_rev_index = oldest_unrevoked_remote_ctn - 1
-            last_rev_secret = chan.revocation_store.retrieve_secret(RevocationStore.START_INDEX - last_rev_index)
+            last_rev_secret = chan.revocation_store.get_secret(oldest_unrevoked_remote_ctn - 1)
         self.send_message(
             "channel_reestablish",
             channel_id=chan_id,
@@ -1729,7 +1728,6 @@ class Peer(Logger, EventListener):
         chan.peer_state = PeerState.REESTABLISHING
         util.trigger_callback('channel', self.lnworker.wallet, chan)
         # ctns
-        oldest_unrevoked_local_ctn = chan.get_oldest_unrevoked_ctn(LOCAL)
         next_local_ctn = chan.get_next_ctn(LOCAL)
         oldest_unrevoked_remote_ctn = chan.get_oldest_unrevoked_ctn(REMOTE)
         # BOLT-02: "A node [...] upon disconnection [...] MUST reverse any uncommitted updates sent by the other side"
@@ -1762,15 +1760,6 @@ class Peer(Logger, EventListener):
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replayed {len(replayed_msgs)} unacked messages. '
                              f'{[decode_msg(raw_upd_msg)[0] for raw_upd_msg in replayed_msgs]}')
 
-        def resend_revoke_and_ack():
-            last_secret, last_point = chan.get_secret_and_point(LOCAL, oldest_unrevoked_local_ctn - 1)
-            next_secret, next_point = chan.get_secret_and_point(LOCAL, oldest_unrevoked_local_ctn + 1)
-            self.send_message(
-                "revoke_and_ack",
-                channel_id=chan.channel_id,
-                per_commitment_secret=last_secret,
-                next_per_commitment_point=next_point)
-
         # We need to preserve relative order of last revack and commitsig.
         # note: it is not possible to recover and reestablish a channel if we are out-of-sync by
         # more than one ctns, i.e. we will only ever retransmit up to one commitment_signed message.
@@ -1779,11 +1768,11 @@ class Peer(Logger, EventListener):
         was_revoke_last = chan.hm.was_revoke_last()
         if we_must_resend_revoke_and_ack and not was_revoke_last:
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replaying a revoke_and_ack first.')
-            resend_revoke_and_ack()
+            self._send_last_revoke_and_ack(chan)
         replay_updates_and_commitsig()
         if we_must_resend_revoke_and_ack and was_revoke_last:
             self.logger.info(f'channel_reestablish ({chan.get_id_for_log()}): replaying a revoke_and_ack last.')
-            resend_revoke_and_ack()
+            self._send_last_revoke_and_ack(chan)
 
         chan.peer_state = PeerState.GOOD
         self._chan_reest_finished[chan.channel_id].set()
@@ -2054,14 +2043,21 @@ class Peer(Logger, EventListener):
 
     def send_revoke_and_ack(self, chan: Channel) -> None:
         assert chan.can_progress_ctx(), chan.get_state()
-        self.logger.info(f'send_revoke_and_ack. chan {chan.short_channel_id}. ctn: {chan.get_oldest_unrevoked_ctn(LOCAL)}')
-        rev = chan.revoke_current_commitment()
-        self.lnworker.save_channel(chan)
-        self.send_message("revoke_and_ack",
-            channel_id=chan.channel_id,
-            per_commitment_secret=rev.per_commitment_secret,
-            next_per_commitment_point=rev.next_per_commitment_point)
+        chan.revoke_current_commitment()
+        self._send_last_revoke_and_ack(chan)
         self.maybe_send_commitment(chan)
+
+    def _send_last_revoke_and_ack(self, chan: Channel) -> None:
+        ctn = chan.get_oldest_unrevoked_ctn(LOCAL)
+        self.logger.info(f'sending revoke_and_ack: {chan.short_channel_id=}, {ctn=}')
+        last_secret, _ = chan.get_secret_and_point(LOCAL, ctn - 1)
+        _, next_point = chan.get_secret_and_point(LOCAL, ctn + 1)
+        self.lnworker.save_channel(chan)
+        self.send_message(
+            "revoke_and_ack",
+            channel_id=chan.channel_id,
+            per_commitment_secret=last_secret,
+            next_per_commitment_point=next_point)
 
     def on_commitment_signed(self, chan: Channel, payload) -> None:
         self.logger.info(f'on_commitment_signed. chan {chan.short_channel_id}. ctn: {chan.get_next_ctn(LOCAL)}.')
@@ -2469,6 +2465,8 @@ class Peer(Logger, EventListener):
                 f"on_revoke_and_ack. illegal action. "
                 f"chan={chan.get_id_for_log()}. {chan.get_state()=!r}. {chan.peer_state=!r}")
             raise RemoteMisbehaving("received revack when not allowed")
+        if not chan.hm.is_revack_pending(REMOTE):
+            raise RemoteMisbehaving('received revoke_and_ack without pending commitment_signed')
         rev = RevokeAndAck(payload["per_commitment_secret"], payload["next_per_commitment_point"])
         chan.receive_revocation(rev)
         self.lnworker.save_channel(chan)
@@ -2700,7 +2698,7 @@ class Peer(Logger, EventListener):
 
     @log_exceptions
     async def _shutdown(self, chan: Channel, payload, *, is_local: bool):
-        # wait until no HTLCs remain in either commitment transaction
+        # wait until no HTLCs remain in any commitment transaction
         while chan.has_unsettled_htlcs():
             self.logger.info(f'(chan: {chan.short_channel_id}) waiting for htlcs to settle...')
             await asyncio.sleep(1)

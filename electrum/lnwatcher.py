@@ -176,7 +176,7 @@ class LNWatcher(Logger, EventListener):
         closing_height = self.adb.get_tx_height(closing_txid)
         if closing_txid:
             self.adb.subscribe_to_outputs(closing_txid)
-            closing_tx = self.adb.get_transaction(closing_txid)
+            closing_tx = self.adb.db.get_transaction(closing_txid)
             if closing_tx:
                 keep_watching = await self.sweep_commitment_transaction(funding_outpoint, closing_tx)
                 if not keep_watching:
@@ -261,13 +261,13 @@ class LNWatcher(Logger, EventListener):
         if isinstance(sweep_info, KeepWatchingTXO):  # haven't yet decided if we want to sweep
             return sweep_info.until_height > local_height
         assert isinstance(sweep_info, SweepInfo), sweep_info
-        if not self.adb.get_transaction(prev_txid):
+        if not self.adb.db.get_transaction(prev_txid):
             # do not keep watching if prevout does not exist
             self.logger.info(f'prevout does not exist for {name}: {prevout}')
             return False
         watch_sweep_info = self.maybe_redeem(sweep_info)
         spender_txid = self.adb.get_spender(prevout)  # note: LOCAL spenders don't count
-        spender_tx = self.adb.get_transaction(spender_txid) if spender_txid else None
+        spender_tx = self.adb.db.get_transaction(spender_txid) if spender_txid else None
         if spender_tx:
             # the spender might be the remote, revoked or not
             htlc_sweepinfo = chan.maybe_sweep_htlcs(closing_tx, spender_tx)
@@ -331,7 +331,7 @@ class LNWatcher(Logger, EventListener):
         )
 
     def maybe_add_accounting_address(self, spender_txid: str, sweep_info: 'SweepInfo'):
-        spender_tx = self.adb.get_transaction(spender_txid) if spender_txid else None
+        spender_tx = self.adb.db.get_transaction(spender_txid) if spender_txid else None
         if not spender_tx:
             return
         for i, txin in enumerate(spender_tx.inputs()):
@@ -354,7 +354,7 @@ class LNWatcher(Logger, EventListener):
                 return
         self.logger.info(f'adding txin address {sweep_info.name}, {txin.prevout.to_str()}')
         prev_txid, prev_index = txin.prevout.to_str().split(':')
-        prev_tx = self.adb.get_transaction(prev_txid)
+        prev_tx = self.adb.db.get_transaction(prev_txid)
         txout = prev_tx.outputs()[int(prev_index)]
         self.lnworker.wallet._accounting_addresses.add(txout.address)
 

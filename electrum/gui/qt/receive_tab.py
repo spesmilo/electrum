@@ -184,7 +184,10 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
 
     def update_expiry_text(self):
         expiry = self.config.WALLET_PAYREQ_EXPIRY_SECONDS
-        text = pr_expiration_values()[expiry]
+        try:
+            text = pr_expiration_values()[expiry]
+        except KeyError:  # can happen if user used CLI to set custom value for configvar
+            text = _("{} seconds").format(expiry)
         self.expiry_button.setText(text)
 
     def expiry_dialog(self):

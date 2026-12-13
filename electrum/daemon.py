@@ -40,8 +40,7 @@ import aiohttp
 from aiohttp import web, client_exceptions
 from aiorpcx import ignore_after
 
-from . import crandom
-from . import util
+from . import crandom, util, GuiImportError, platform
 from .network import Network
 from .util import (
     json_decode, to_bytes, to_string, profiler, standardize_path, constant_time_compare, InvalidPassword,
@@ -54,7 +53,6 @@ from .commands import known_commands, Commands
 from .simple_config import SimpleConfig
 from .exchange_rate import FxThread
 from .logging import get_logger, Logger
-from . import GuiImportError
 from .plugin import run_hook, Plugins
 
 if TYPE_CHECKING:
@@ -78,7 +76,7 @@ def get_rpcsock_default_type(config: SimpleConfig):
     # Use unix domain sockets when available,
     # with the extra paranoia that in case windows "implements" them,
     # we want to test it before making it the default there.
-    if hasattr(socket, 'AF_UNIX') and sys.platform != 'win32':
+    if hasattr(socket, 'AF_UNIX') and not platform.is_windows():
         return 'unix'
     return 'tcp'
 
@@ -208,14 +206,35 @@ class AuthenticationCredentialsInvalid(AuthenticationError):
     pass
 
 
-class AuthenticatedServer(Logger):
+class CommandsServer(Logger):
 
-    def __init__(self, rpc_user, rpc_password):
+    def __init__(self, daemon: 'Daemon', fd, *, only_minimal_jsonrpc: bool):
         Logger.__init__(self)
-        self.rpc_user = rpc_user
-        self.rpc_password = rpc_password
+        self.rpc_user, self.rpc_password = get_rpc_credentials(daemon.config)
         self.auth_lock = asyncio.Lock()
         self._methods = {}  # type: Dict[str, Callable]
+        self.daemon = daemon
+        self.fd = fd
+        self._only_minimal_jsonrpc = only_minimal_jsonrpc
+        self.config = daemon.config
+        sockettype = self.config.RPC_SOCKET_TYPE
+        self.socktype = sockettype if sockettype != 'auto' else get_rpcsock_default_type(self.config)
+        self.sockpath = self.config.RPC_SOCKET_FILEPATH or get_rpcsock_defaultpath(self.config)
+        self.host = self.config.RPC_HOST
+        self.port = self.config.RPC_PORT
+        self.cmd_runner = Commands(config=self.config, network=self.daemon.network, daemon=self.daemon)
+        self.app = web.Application()
+        self.app.router.add_post("/", self.handle)
+        # First add always-enabled commands that are also available for "minimal" rpc server.
+        # - "ping" RPC is needed for the lockfile fd to work.
+        self.register_method('ping', self.ping)
+        # - "gui" RPC is needed for URI handling. (TODO restrict further: disallow opening arbitrary file paths)
+        self.register_method('gui', self.gui)
+        # Add other commands:
+        if not only_minimal_jsonrpc:
+            for cmdname in known_commands:
+                self.register_method(cmdname, getattr(self.cmd_runner, cmdname))
+            self.register_method('run_cmdline', self.run_cmdline)
 
     def register_method(self, name: str, f):
         assert name not in self._methods, f"name collision for {name}"
@@ -285,35 +304,6 @@ class AuthenticatedServer(Logger):
             }
         return web.json_response(response)
 
-
-class CommandsServer(AuthenticatedServer):
-
-    def __init__(self, daemon: 'Daemon', fd, *, only_minimal_jsonrpc: bool):
-        rpc_user, rpc_password = get_rpc_credentials(daemon.config)
-        AuthenticatedServer.__init__(self, rpc_user, rpc_password)
-        self.daemon = daemon
-        self.fd = fd
-        self._only_minimal_jsonrpc = only_minimal_jsonrpc
-        self.config = daemon.config
-        sockettype = self.config.RPC_SOCKET_TYPE
-        self.socktype = sockettype if sockettype != 'auto' else get_rpcsock_default_type(self.config)
-        self.sockpath = self.config.RPC_SOCKET_FILEPATH or get_rpcsock_defaultpath(self.config)
-        self.host = self.config.RPC_HOST
-        self.port = self.config.RPC_PORT
-        self.cmd_runner = Commands(config=self.config, network=self.daemon.network, daemon=self.daemon)
-        self.app = web.Application()
-        self.app.router.add_post("/", self.handle)
-        # First add always-enabled commands that are also available for "minimal" rpc server.
-        # - "ping" RPC is needed for the lockfile fd to work.
-        self.register_method('ping', self.ping)
-        # - "gui" RPC is needed for URI handling. (TODO restrict further: disallow opening arbitrary file paths)
-        self.register_method('gui', self.gui)
-        # Add other commands:
-        if not only_minimal_jsonrpc:
-            for cmdname in known_commands:
-                self.register_method(cmdname, getattr(self.cmd_runner, cmdname))
-            self.register_method('run_cmdline', self.run_cmdline)
-
     def _socket_config_str(self) -> str:
         if self.socktype == 'unix':
             return f"<socket type={self.socktype}, path={self.sockpath}>"
@@ -328,6 +318,7 @@ class CommandsServer(AuthenticatedServer):
         if self.socktype == 'unix':
             site = web.UnixSite(self.runner, self.sockpath)
         elif self.socktype == 'tcp':
+            # FIXME limit max number of open file descriptors?
             site = web.TCPSite(self.runner, self.host, self.port)
         else:
             raise Exception(f"unknown socktype '{self.socktype!r}'")

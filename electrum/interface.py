@@ -82,6 +82,11 @@ assert PREFERRED_NETWORK_PROTOCOL in KNOWN_ELEC_PROTOCOL_TRANSPORTS
 MAX_NUM_HEADERS_PER_REQUEST = 2016
 assert MAX_NUM_HEADERS_PER_REQUEST >= CHUNK_SIZE
 
+MAX_SERVER_BANNER_LEN = 2000  # in chars
+
+BHI_LOCK_PRIO_HIGH = 0
+BHI_LOCK_PRIO_MEDIUM = 100
+BHI_LOCK_PRIO_LOW = 200
 
 class NetworkTimeout:
     # seconds
@@ -606,9 +611,9 @@ class Interface(Logger):
         Logger.__init__(self)
         assert network.config.path
         self.cert_path = _get_cert_path_for_host(config=network.config, host=self.host)
-        self.blockchain = None  # type: Optional[Blockchain]
+        self._blockchain = None  # type: Optional[Blockchain]
         self.bc_mgr = network.bc_mgr
-        self._requested_chunks = set()  # type: Set[int]
+        self.requested_chunks = set()  # type: Set[int]
         self.network = network
         self.session = None  # type: Optional[NotificationSession]
         self._ipaddr_bucket = None
@@ -629,8 +634,9 @@ class Interface(Logger):
         # Failing verification will get the interface closed.
         self.tip_header = None  # type: Optional[dict]
         self.tip = 0
+        self._bhi_lock_taken_time = None  # type: float | int | None
 
-        self._headers_cache = {}  # type: Dict[int, bytes]
+        self._headers_cache = LRUCache(maxsize=3*MAX_NUM_HEADERS_PER_REQUEST)  # type: LRUCache[int, bytes]
         self._rawtx_cache = LRUCache(maxsize=20)  # type: LRUCache[str, bytes]  # txid->rawtx
 
         self.fee_estimates_eta = {}  # type: Dict[int, int]
@@ -800,12 +806,12 @@ class Interface(Logger):
         assert self.tip_header
         chain = self.bc_mgr.check_header(self.tip_header)
         if not chain:
-            self.blockchain = self.bc_mgr.get_best_chain()
+            self._blockchain = self.bc_mgr.get_best_chain()  # FIXME would be cleaner to leave as None
         else:
-            self.blockchain = chain
-        assert self.blockchain is not None
+            self._blockchain = chain
+        assert self._blockchain is not None
 
-        self.logger.info(f"set blockchain with height {self.blockchain.height()}")
+        self.logger.info(f"set blockchain with height {self._blockchain.height()}")
 
         self.ready.set_result(1)
 
@@ -866,6 +872,14 @@ class Interface(Logger):
             raise ErrorSSLCertFingerprintMismatch('Refusing to connect to server due to cert fingerprint mismatch')
         self.logger.info("cert fingerprint verification passed")
 
+    def _is_holding_bhi_lock_too_long(self) -> bool:
+        if self.is_main_server():
+            return False
+        if self._bhi_lock_taken_time is None:
+            return False
+        timeout = self.network.get_network_timeout_seconds()
+        return time.monotonic() - self._bhi_lock_taken_time > timeout
+
     async def _maybe_warm_headers_cache(self, *, from_height: int, to_height: int, mode: ChainResolutionMode) -> None:
         """Populate header cache for block heights in range [from_height, to_height]."""
         assert from_height <= to_height, (from_height, to_height)
@@ -885,6 +899,8 @@ class Interface(Logger):
         if not is_non_negative_integer(height):
             raise Exception(f"{repr(height)} is not a block height")
         #self.logger.debug(f'get_block_header() {height} in {mode=}')
+        if self._is_holding_bhi_lock_too_long():
+            raise RequestTimedOut("held bhi_lock too long")
         # use lower timeout as we usually have network.bhi_lock here
         timeout = self.network.get_network_timeout_seconds(NetworkTimeout.Urgent)
         if raw_header := self._headers_cache.get(height):
@@ -910,6 +926,8 @@ class Interface(Logger):
             raise Exception(f"{repr(start_height)} is not a block height")
         if not is_non_negative_integer(count) or not (0 < count <= MAX_NUM_HEADERS_PER_REQUEST):
             raise Exception(f"{repr(count)} not an int in range ]0, {MAX_NUM_HEADERS_PER_REQUEST}]")
+        if self._is_holding_bhi_lock_too_long():
+            raise RequestTimedOut("held bhi_lock too long")
         self.logger.info(
             f"requesting block headers: [{start_height}, {start_height+count-1}], {count=}"
             + (f" (in {mode=})" if mode is not None else "")
@@ -959,15 +977,15 @@ class Interface(Logger):
             raise Exception(f"{repr(height)} is not a block height")
         assert height <= constants.net.max_checkpoint(), f"{height=} must be <= cp={constants.net.max_checkpoint()}"
         index = height // CHUNK_SIZE
-        if index in self._requested_chunks:
+        if index in self.requested_chunks:
             return None
         self.logger.debug(f"requesting chunk from height {height}")
         try:
-            self._requested_chunks.add(index)
+            self.requested_chunks.add(index)
             headers = await self.get_block_headers(start_height=index * CHUNK_SIZE, count=CHUNK_SIZE)
         finally:
-            self._requested_chunks.discard(index)
-        conn = self.blockchain.connect_chunk(index, data=b"".join(headers))
+            self.requested_chunks.discard(index)
+        conn = self._blockchain.connect_chunk(index, data=b"".join(headers))
         if not conn:
             raise RequestCorrupted(f"chunk ({index=}, for {height=}) does not connect to blockchain")
         return None
@@ -1004,12 +1022,13 @@ class Interface(Logger):
                     break
                 end_height = min(start_height + CHUNK_SIZE - 1, tip)
                 size = end_height - start_height + 1
-                tasks.append((index, await group.spawn(self.get_block_headers(start_height=start_height, count=size))))
+                coro = self.get_block_headers(start_height=start_height, count=size, mode=ChainResolutionMode.CATCHUP)
+                tasks.append((index, await group.spawn(coro)))
         # try to connect chunks
         num_headers = 0
         for index, task in tasks:
             headers = task.result()
-            conn = self.blockchain.connect_chunk(index, data=b"".join(headers))
+            conn = self._blockchain.connect_chunk(index, data=b"".join(headers))
             if not conn:
                 break
             num_headers += len(headers)
@@ -1156,11 +1175,11 @@ class Interface(Logger):
             assert len(resp_header) == 2, f"resp_header contains redundant fields. got {resp_header.keys()}"
             header_dict = blockchain.deserialize_header(header_bytes, height)
             # process header
+            if height < constants.net.max_checkpoint():
+                raise GracefulDisconnect(
+                    f"server tip below max checkpoint. ({height} < {constants.net.max_checkpoint()})")
             self.tip_header = header_dict  # TODO assert it got changed to something different?
             self.tip = height
-            if self.tip < constants.net.max_checkpoint():
-                raise GracefulDisconnect(
-                    f"server tip below max checkpoint. ({self.tip} < {constants.net.max_checkpoint()})")
             self._mark_ready()
             self._headers_cache.clear()  # tip changed, so assume anything could have happened with chain
             self._headers_cache[height] = header_bytes
@@ -1186,12 +1205,17 @@ class Interface(Logger):
         True - new header we didn't have, or reorg
         """
         height, header = self.tip, self.tip_header
-        async with self.network.bhi_lock:
-            if self.blockchain.height() >= height and self.blockchain.check_header(header):
-                # another interface amended the blockchain
-                return False
-            await self.sync_until(height)
-            return True
+        priority = BHI_LOCK_PRIO_HIGH if self.is_main_server() else BHI_LOCK_PRIO_LOW
+        try:
+            async with self.network.bhi_lock(priority=priority):
+                self._bhi_lock_taken_time = time.monotonic()
+                if self._blockchain.height() >= height and self._blockchain.check_header(header):
+                    # another interface amended the blockchain
+                    return False
+                await self.sync_until(height)
+                return True
+        finally:
+            self._bhi_lock_taken_time = None
 
     async def sync_until(
         self,
@@ -1244,7 +1268,7 @@ class Interface(Logger):
 
         chain = self.bc_mgr.check_header(header)
         if chain:
-            self.blockchain = chain
+            self._blockchain = chain
             # note: there is an edge case here that is not handled.
             # we might know the blockhash (enough for check_header) but
             # not have the header itself. e.g. regtest chain with only genesis.
@@ -1260,8 +1284,8 @@ class Interface(Logger):
             assert chain or can_connect
         if can_connect:
             height += 1
-            self.blockchain = can_connect
-            self.blockchain.save_header(header)
+            self._blockchain = can_connect
+            self._blockchain.save_header(header)
             return ChainResolutionMode.CATCHUP, height
 
         good, bad, bad_header = await self._search_headers_binary(height, bad, bad_header, chain)
@@ -1277,7 +1301,7 @@ class Interface(Logger):
         assert bad == bad_header['block_height']
         self._assert_header_does_not_check_against_any_chain(bad_header)
 
-        self.blockchain = chain
+        self._blockchain = chain
         good = height
         while True:
             assert 0 <= good < bad, (good, bad)
@@ -1289,7 +1313,7 @@ class Interface(Logger):
             header = await self.get_block_header(height, mode=ChainResolutionMode.BINARY)
             chain = self.bc_mgr.check_header(header)
             if chain:
-                self.blockchain = chain
+                self._blockchain = chain
                 good = height
             else:
                 bad = height
@@ -1297,7 +1321,7 @@ class Interface(Logger):
             if good + 1 == bad:
                 break
 
-        if not self.blockchain.can_connect(bad_header, check_height=False):
+        if not self._blockchain.can_connect(bad_header, check_height=False):
             raise Exception('unexpected bad header during binary: {}'.format(bad_header))
         self._assert_header_does_not_check_against_any_chain(bad_header)
 
@@ -1316,7 +1340,7 @@ class Interface(Logger):
         # 'good' is the height of a block 'good_header', somewhere in self.blockchain.
         # bad_header connects to good_header; bad_header itself is NOT in self.blockchain.
 
-        bh = self.blockchain.height()
+        bh = self._blockchain.height()
         assert bh >= good, (bh, good)
         if bh == good:
             height = good + 1
@@ -1326,8 +1350,8 @@ class Interface(Logger):
         # this is a new fork we don't yet have
         height = bad + 1
         self.logger.info(f"new fork at bad height {bad}")
-        b = self.blockchain.fork(bad_header)  # type: Blockchain
-        self.blockchain = b
+        b = self._blockchain.fork(bad_header)  # type: Blockchain
+        self._blockchain = b
         assert b.forkpoint == bad
         return ChainResolutionMode.FORK, height
 
@@ -1372,6 +1396,9 @@ class Interface(Logger):
         self._assert_header_does_not_check_against_any_chain(bad_header)
         self.logger.info(f"exiting backward mode at {height}")
         return height, header, bad, bad_header
+
+    def blockchain(self) -> Optional[Blockchain]:
+        return self._blockchain
 
     @classmethod
     def client_name(cls) -> str:
@@ -1616,6 +1643,13 @@ class Interface(Logger):
         # check response
         if not isinstance(res, str):
             raise RequestCorrupted(f'{res!r} should be a str')
+        # Qt is slow to render some specific characters (e.g. emojis), limit the size
+        # and allow only printable ascii characters to prevent DoS and unicode tricks
+        if len(res) > MAX_SERVER_BANNER_LEN:
+            self.logger.info(f"server banner too long ({len(res)} chars), truncating")
+            res = res[:MAX_SERVER_BANNER_LEN] + f" [truncated, {MAX_SERVER_BANNER_LEN=}]"
+        res = res.replace('\r\n', '\n')  # normalize CRLF, so Windows line endings don't become '?'
+        res = re.sub(r'[^\x20-\x7e\n]', '?', res)  # keep only printable ASCII and newlines
         return res
 
     async def get_donation_address(self) -> str:

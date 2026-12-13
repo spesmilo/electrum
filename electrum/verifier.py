@@ -30,8 +30,8 @@ from .util import TxMinedInfo, NetworkJobOnDefaultServer
 from .crypto import sha256d
 from .bitcoin import hash_decode, hash_encode
 from .transaction import Transaction
-from .blockchain import hash_header
-from .interface import GracefulDisconnect
+from .blockchain import hash_header, CHUNK_SIZE
+from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
 from . import constants
 
 if TYPE_CHECKING:
@@ -49,8 +49,11 @@ class LeftSiblingDuplicate(MerkleVerificationFailure): pass
 class SPV(NetworkJobOnDefaultServer):
     """ Simple Payment Verification """
 
+    MAX_PENDING_MERKLE_TASKS = 100
+
     def __init__(self, network: 'Network', wallet: 'AddressSynchronizer'):
         self.wallet = wallet
+        self.blockchain = network.blockchain()  # not reset on server switch, so that we undo verifications
         NetworkJobOnDefaultServer.__init__(self, network)
 
     def _reset(self):
@@ -67,7 +70,6 @@ class SPV(NetworkJobOnDefaultServer):
         return self.wallet.diagnostic_name()
 
     async def main(self):
-        self.blockchain = self.network.blockchain()
         while True:
             await self._maybe_undo_verifications()
             await self._request_proofs()
@@ -76,6 +78,7 @@ class SPV(NetworkJobOnDefaultServer):
     async def _request_proofs(self):
         local_height = self.blockchain.height()
         unverified = self.wallet.get_unverified_txs()
+        chunks_without_headers = set()  # chunk indexes, each one is requested only once per call
 
         for tx_hash, tx_height in unverified.items():
             # do not request merkle branch if we already requested it
@@ -85,15 +88,21 @@ class SPV(NetworkJobOnDefaultServer):
             if not (0 < tx_height <= local_height):
                 continue
             # if it's in the checkpoint region, we still might not have the header
-            header = self.blockchain.read_header(tx_height)
+            chunk_idx = tx_height // CHUNK_SIZE
+            if chunk_idx in chunks_without_headers or chunk_idx in self.interface.requested_chunks:
+                continue
+            header = self.blockchain.read_header(tx_height)  # somewhat expensive, hence early returns before.
             if header is None:
                 if tx_height <= constants.net.max_checkpoint():
                     # FIXME these requests are not counted (self._requests_sent += 1)
+                    chunks_without_headers.add(chunk_idx)
                     await self.taskgroup.spawn(self.interface.request_chunk_below_max_checkpoint(height=tx_height))
                 continue
             # request now
-            self.logger.info(f'requested merkle {tx_hash}')
+            if len(self.requested_merkle) >= self.MAX_PENDING_MERKLE_TASKS:
+                return
             self.requested_merkle.add(tx_hash)
+            self.logger.info(f'requested merkle {tx_hash}')
             await self.taskgroup.spawn(self._request_and_verify_single_proof, tx_hash, tx_height)
 
     async def _request_and_verify_single_proof(self, tx_hash, tx_height):
@@ -103,6 +112,8 @@ class SPV(NetworkJobOnDefaultServer):
                 merkle = await self.interface.get_merkle_for_transaction(tx_hash, tx_height)
         except aiorpcx.jsonrpc.RPCError:
             self.logger.info(f'tx {tx_hash} not at height {tx_height}')
+            # This can happen if e.g. adb.undo_verifications() incorrectly guessed the height
+            # after a reorg; or if there was a reorg just now, after we received the height.
             self.wallet.remove_unverified_tx(tx_hash, tx_height)
             self.requested_merkle.discard(tx_hash)
             return
@@ -117,7 +128,7 @@ class SPV(NetworkJobOnDefaultServer):
         pos = merkle.get('pos')
         merkle_branch = merkle.get('merkle')
         # we need to wait if header sync/reorg is still ongoing, hence lock:
-        async with self.network.bhi_lock:
+        async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
             header = self.network.blockchain().read_header(tx_height)
         try:
             verify_tx_is_in_block(tx_hash, merkle_branch, pos, header, tx_height)
@@ -194,11 +205,10 @@ class SPV(NetworkJobOnDefaultServer):
 
     def remove_spv_proof_for_tx(self, tx_hash):
         self.merkle_roots.pop(tx_hash, None)
-        self.requested_merkle.discard(tx_hash)
 
     def is_up_to_date(self):
         return (not self.requested_merkle
-                and not self.wallet.unverified_tx)
+                and not self.wallet.get_unverified_txs())
 
 
 def verify_tx_is_in_block(tx_hash: str, merkle_branch: Sequence[str],

@@ -39,11 +39,12 @@ except Exception as e:
         "you may try 'sudo apt-get install python3-pyqt6'") from e
 
 from PyQt6.QtGui import QGuiApplication, QCursor
-from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QWidget, QMenu, QMessageBox, QDialog, QToolTip, QLabel
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QWidget, QMenu, QMessageBox, QDialog, QToolTip, QLabel, QTextEdit
 from PyQt6.QtCore import QObject, pyqtSignal, QTimer, Qt, QEvent
 
 import PyQt6.QtCore as QtCore
 
+from electrum import platform
 from electrum.logging import Logger, get_logger
 _logger = get_logger(__name__)
 
@@ -58,7 +59,7 @@ except (ImportError, RuntimeError) as e:
 else:
     _logger.debug(f"successfully preloaded optional dependency: PyQt6.QtMultimedia")
 
-if sys.platform == "linux" and os.environ.get("APPIMAGE"):
+if platform.is_appimage():
     # For AppImage, we default to xcb qt backend, for better support of older system.
     # qt6 normally defaults to QT_QPA_PLATFORM=wayland instead of QT_QPA_PLATFORM=xcb.
     # However, the wayland QPA plugin requires libwayland-client0>=1.19, which is too new
@@ -125,7 +126,8 @@ class ScreenshotProtectionEventFilter(QObject):
 
 
 class InjectNoRichTextEventFilter(QObject):
-    """Set the default textFormat of all QLabels to PlainText.
+    """Set the default textFormat of all QLabels to PlainText,
+    and force QTextEdit to display plain text.
 
     note: this also affects e.g. QMessageBox as it uses a QLabel internally.
     FIXME if obj is a QLabel and it contains rich text, has the rich text already been parsed
@@ -145,12 +147,12 @@ class InjectNoRichTextEventFilter(QObject):
             # > This function [QStyle.polish()] is called for every widget at some point after
             # > it has been fully created but just before it is shown for the very first time.
             return False
-        if not isinstance(obj, QLabel):
-            return False
-        if obj.textFormat() != Qt.TextFormat.AutoText:
-            # non-default textFormat => we leave it alone
-            return False
-        obj.setTextFormat(Qt.TextFormat.PlainText)
+        if isinstance(obj, QLabel):
+            if obj.textFormat() == Qt.TextFormat.AutoText:
+                obj.setTextFormat(Qt.TextFormat.PlainText)
+        elif isinstance(obj, QTextEdit):
+            obj._orig_setText = obj.setText
+            obj.setText = obj.setPlainText
         return False
 
 
@@ -189,7 +191,7 @@ class ElectrumGui(BaseElectrumGui, Logger):
         self.app = QElectrumApplication(sys.argv)
         self.app.installEventFilter(self.open_file_efilter)
         self.screenshot_protection_efilter = ScreenshotProtectionEventFilter()
-        if sys.platform in ['win32', 'windows'] and self.config.GUI_QT_SCREENSHOT_PROTECTION:
+        if platform.is_windows() and self.config.GUI_QT_SCREENSHOT_PROTECTION:
             self.app.installEventFilter(self.screenshot_protection_efilter)
         self.efilter_no_rich_text = InjectNoRichTextEventFilter()
         self.app.installEventFilter(self.efilter_no_rich_text)
@@ -636,16 +638,6 @@ class ElectrumGui(BaseElectrumGui, Logger):
     def stop(self):
         self.logger.info('closing GUI')
         self.app.quit_signal.emit()
-
-    @classmethod
-    def version_info(cls):
-        ret = {
-            "qt.version": QtCore.QT_VERSION_STR,
-            "pyqt.version": QtCore.PYQT_VERSION_STR,
-        }
-        if hasattr(PyQt6, "__path__"):
-            ret["pyqt.path"] = ", ".join(PyQt6.__path__ or [])
-        return ret
 
     def do_copy(self, text: str, *, title: str | None = None) -> None:
         self.app.clipboard().setText(text)

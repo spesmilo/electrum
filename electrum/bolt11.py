@@ -139,6 +139,8 @@ def int_to_data5(val: int, *, bit_len: int | None = None) -> Sequence[int]:
     """Represent big-endian number with as many 0-31 values as it takes.
     If `bit_len` is set, use exactly bit_len//5 values (left-padded with zeroes).
     """
+    if val < 0:
+        raise ValueError(f"cannot encode negative int: {val=}")
     if bit_len is not None:
         assert bit_len % 5 == 0, bit_len
         if val.bit_length() > bit_len:
@@ -171,6 +173,11 @@ def pull_tagged(data5: bytearray) -> Tuple[str, Sequence[int]]:
     ret = (CHARSET[data5[0]], data5[3:3+length])
     del data5[:3 + length]    # much faster than: data5=data5[offset:]
     return ret
+
+
+def is_sane_timestamp_bolt11(ts: int) -> bool:
+    # note: if we want to make this range stricter, need to consider doing a wallet upgrade
+    return 0 <= ts <= TIMESTAMP_SANE_MAX
 
 
 def encode_bolt11_invoice(addr: 'BOLT11Addr', privkey) -> str:
@@ -221,6 +228,8 @@ def encode_bolt11_invoice(addr: 'BOLT11Addr', privkey) -> str:
             # truncate to max length: 1024*5 bits = 639 bytes, drop trailing, sliced utf-8 char
             data5 += tagged8('d', v.encode()[0:639].decode('utf-8', errors='ignore').encode())
         elif k == 'x':
+            if not is_sane_timestamp_bolt11(v):
+                raise BOLT11EncodeException(f"'expiry' is out-of-bounds: {v}")
             expirybits = int_to_data5(v)
             data5 += tagged5('x', expirybits)
         elif k == 'h':
@@ -318,8 +327,8 @@ class BOLT11Addr:
         if isinstance(value, float):
             # e.g. from time.time()
             value = int(value)
-        if not 0 <= value <= TIMESTAMP_SANE_MAX:
-            raise BOLT11InvoiceException(f"date must be in [0; {TIMESTAMP_SANE_MAX!r}]: {value}")
+        if not is_sane_timestamp_bolt11(value):
+            raise BOLT11InvoiceException(f"'date' is out-of-bounds: {value}")
         self._date = value
 
     def get_amount_sat(self) -> Optional[Decimal]:
@@ -578,7 +587,10 @@ def decode_bolt11_invoice(invoice: str, *, verbose=False, net=None) -> BOLT11Add
         elif tag == 'x':
             # MUST use the minimum data_length possible
             _check_minimal_data5(tag, tagdata)
-            addr.tags.append(('x', int_from_data5(tagdata)))
+            expiry_int = int_from_data5(tagdata)
+            if not is_sane_timestamp_bolt11(expiry_int):
+                raise BOLT11DecodeException(f"'expiry' is out-of-bounds: {expiry_int}")
+            addr.tags.append(('x', expiry_int))
         elif tag == 'p':
             # MUST include exactly one 'p' field
             if addr.paymenthash is not None:

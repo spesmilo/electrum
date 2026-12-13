@@ -37,7 +37,8 @@ from .util import bfh, NetworkJobOnDefaultServer
 from .lnutil import funding_output_script_from_keys, ShortChannelID
 from .verifier import verify_tx_is_in_block, MerkleVerificationFailure
 from .transaction import Transaction
-from .interface import GracefulDisconnect
+from .interface import GracefulDisconnect, BHI_LOCK_PRIO_MEDIUM
+from .blockchain import CHUNK_SIZE
 from .crypto import sha256d
 from .lnmsg import decode_msg, encode_msg
 
@@ -92,6 +93,7 @@ class LNChannelVerifier(NetworkJobOnDefaultServer):
         with self.lock:
             unverified_channel_info = list(self.unverified_channel_info)
 
+        chunks_without_headers = set()  # chunk indexes, each one is requested only once per call
         for short_channel_id in unverified_channel_info:
             if short_channel_id in self.started_verifying_channel:
                 continue
@@ -99,9 +101,13 @@ class LNChannelVerifier(NetworkJobOnDefaultServer):
             # only resolve short_channel_id if headers are available.
             if block_height <= 0 or block_height > local_height:
                 continue
+            chunk_idx = block_height // CHUNK_SIZE
+            if chunk_idx in chunks_without_headers or chunk_idx in self.interface.requested_chunks:
+                continue
             header = blockchain.read_header(block_height)
             if header is None:
                 if block_height <= constants.net.max_checkpoint():
+                    chunks_without_headers.add(chunk_idx)
                     await self.taskgroup.spawn(self.interface.request_chunk_below_max_checkpoint(height=block_height))
                 continue
             self.started_verifying_channel.add(short_channel_id)
@@ -123,7 +129,7 @@ class LNChannelVerifier(NetworkJobOnDefaultServer):
         tx_hash = result['tx_hash']
         merkle_branch = result['merkle']
         # we need to wait if header sync/reorg is still ongoing, hence lock:
-        async with self.network.bhi_lock:
+        async with self.network.bhi_lock(priority=BHI_LOCK_PRIO_MEDIUM):
             header = self.network.blockchain().read_header(block_height)
         try:
             verify_tx_is_in_block(tx_hash, merkle_branch, short_channel_id.txpos, header, block_height)

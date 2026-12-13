@@ -49,8 +49,7 @@ import electrum_ecc as ecc
 
 import electrum
 from electrum.gui import messages
-from electrum import (keystore, constants, util, bitcoin, commands,
-                      lnutil)
+from electrum import keystore, constants, util, bitcoin, commands, lnutil, platform
 from electrum.bitcoin import COIN, is_address, DummyAddress
 from electrum.plugin import run_hook
 from electrum.i18n import _
@@ -818,7 +817,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
 
         self.tools_menu = menubar.addMenu(_("&Tools"))  # type: QMenu
         preferences_action = self.tools_menu.addAction(_("Preferences"), self.settings_dialog)  # type: QAction
-        if sys.platform == 'darwin':
+        if platform.is_mac():
             # "Settings"/"Preferences" are all reserved keywords in macOS.
             # preferences_action will get picked up based on name (and put into a standardized location,
             # and given a standard reserved hotkey)
@@ -842,7 +841,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.raw_transaction_menu = raw_transaction_menu
 
         self.help_menu = menubar.addMenu(_("&Help"))
-        if sys.platform != 'darwin':
+        if not platform.is_mac():
             self.help_menu.addAction(_("&About"), self.show_about)
         else:
             # macOS reserves the "About" menu item name, similarly to "Preferences" (see above).
@@ -1244,7 +1243,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
 
     def get_contact_payto(self, key):
         _type, label = self.contacts.get(key)
-        return label + '  <' + key + '>' if _type == 'address' else key
+        return PaymentIdentifier.format_payto(label, key) if _type == 'address' else key
 
     def update_completions(self):
         l = [self.get_contact_payto(key) for key in self.contacts.keys()]
@@ -2425,7 +2424,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if not txid:
             return
         txid = str(txid).strip()
-        tx = self.wallet.adb.get_transaction(txid)
+        tx = self.wallet.db.get_transaction(txid)
         if tx is None:
             raw_tx = self._fetch_tx_from_network(txid, parent=parent)
             if not raw_tx:

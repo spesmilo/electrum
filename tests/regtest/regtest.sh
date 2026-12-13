@@ -608,16 +608,27 @@ if [[ $1 == "breach_with_unspent_htlc" ]]; then
     fi
     ctx=$($alice get_channel_ctx $channel --iknowwhatimdoing)
     $bob enable_htlc_settle true
-    unsettled=$($alice list_channels | jq '.[] | .local_unsettled_sent')
-    if [[ "$unsettled" != "0" ]]; then
-        echo "enable_htlc_settle did not work, $unsettled"
-        exit 1
-    fi
-    echo "alice breaches with old ctx"
-    $bitcoin_cli sendrawtransaction $ctx
+    wait_until_htlcs_settled alice
+    ctx_id=$($bitcoin_cli sendrawtransaction $ctx)
+    echo "alice breaches with old ctx:" $ctx_id
     new_blocks 1
     wait_for_balance bob 1.14
-    # bob has now spent the htlc output with a justice tx. He must keep processing the
+    # bob's balance includes his justice txs as soon as they are saved in his wallet, which
+    # is before he broadcasts them. wait until they are in the mempool, otherwise the blocks
+    # mined below might not include them, and they would never become deeply mined.
+    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
+        # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
+        # htlcs: 2 and 3 (alice is forced to use MPP), to_local: 4
+        wait_until_spent $ctx_id 2
+        wait_until_spent $ctx_id 3
+        wait_until_spent $ctx_id 4
+    else  # srk
+        # htlcs: 0 and 1, to_local: 2
+        wait_until_spent $ctx_id 0
+        wait_until_spent $ctx_id 1
+        wait_until_spent $ctx_id 2
+    fi
+    # bob has now spent the htlc outputs with justice txs. He must keep processing the
     # outputs of the ctx after seeing it, else the channel never gets marked as redeemed.
     new_blocks 25
     wait_until_channel_state bob REDEEMED
@@ -665,8 +676,9 @@ if [[ $1 == "breach_with_spent_htlc" ]]; then
     echo "alice spends to_local and htlc outputs"
     if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
         # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
-        # htlc: 2, to_local: 3
+        # htlcs: 2 and 3 (alice uses mpp), to_local: 4
         wait_until_spent $ctx_id 2
+        new_blocks 1  # each htlc tx needs a confirmed coin: the second one spends the change of the first one
         wait_until_spent $ctx_id 3
     else  # srk
         # htlc: 0, to_local: 1
@@ -680,43 +692,6 @@ if [[ $1 == "breach_with_spent_htlc" ]]; then
     $bob load_wallet
     wait_for_balance bob 1.039
     $bob getbalance
-fi
-
-if [[ $1 == "watchtower" ]]; then
-    wait_for_balance alice 1
-    echo "alice opens channel"
-    bob_node=$($bob nodeid)
-    channel=$($alice open_channel $bob_node 0.15 --password='')
-    echo "channel outpoint: $channel"
-    new_blocks 3
-    wait_until_channel_open alice
-    echo "alice pays bob"
-    invoice1=$($bob add_request 0.01 --lightning --memo "invoice1" | jq -r ".lightning_invoice")
-    $alice lnpay $invoice1
-    ctx=$($alice get_channel_ctx $channel --iknowwhatimdoing)
-    echo "alice pays bob again"
-    invoice2=$($bob add_request 0.01 --lightning --memo "invoice2" | jq -r ".lightning_invoice")
-    $alice lnpay $invoice2
-    bob_ctn=$($bob list_channels | jq '.[0].local_ctn')
-    msg="waiting until watchtower is synchronized"
-    # watchtower needs to be at latest revoked ctn
-    while watchtower_ctn=$($bob get_watchtower_ctn $channel) && [[ $watchtower_ctn != $((bob_ctn-1)) ]]; do
-        sleep 0.1
-        printf "$msg $bob_ctn $watchtower_ctn\r"
-    done
-    printf "\n"
-    echo "stopping alice and bob"
-    $bob stop
-    $alice stop
-    ctx_id=$($bitcoin_cli sendrawtransaction $ctx)
-    echo "alice breaches with old ctx:" $ctx_id
-    echo "watchtower publishes justice transaction"
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        output_index=3
-    else  # srk
-        output_index=1
-    fi
-    wait_until_spent $ctx_id $output_index  # alice's to_local gets punished
 fi
 
 if [[ $1 == "fw_fail_htlc" ]]; then

@@ -249,14 +249,14 @@ class AbstractChannel(Logger, ABC):
         if (funding_item := self.get_funding_height()) is None:
             return True
         funding_txid, funding_height, funding_timestamp = funding_item
-        if self.lnworker.wallet.adb.get_transaction(funding_txid) is None:
+        if self.lnworker.wallet.db.get_transaction(funding_txid) is None:
             return True
         # check we have closing tx
         # note: tx might not be directly related to the wallet, e.g. local-fclose
         if (closing_item := self.get_closing_height()) is None:
             return True
         closing_txid, closing_height, closing_timestamp = closing_item
-        if self.lnworker.wallet.adb.get_transaction(closing_txid) is None:
+        if self.lnworker.wallet.db.get_transaction(closing_txid) is None:
             return True
         return False
 
@@ -480,7 +480,7 @@ class AbstractChannel(Logger, ABC):
 
     def get_funding_tx(self) -> Optional[Transaction]:
         funding_txid = self.funding_outpoint.txid
-        return self.lnworker.lnwatcher.adb.get_transaction(funding_txid)
+        return self.lnworker.wallet.db.get_transaction(funding_txid)
 
     @abstractmethod
     def get_sweep_address(self) -> str:
@@ -1480,11 +1480,13 @@ class Channel(AbstractChannel):
             # new_ctn is now our oldest unrevoked ctn
             self.config[LOCAL].current_per_commitment_point = cur_point
             self.config[LOCAL].next_per_commitment_point = next_point
-        return RevokeAndAck(last_secret, next_point)
+        return RevokeAndAck(last_secret, next_point)  # only used in unittests
 
     def receive_revocation(self, revocation: RevokeAndAck):
         self.logger.info("receive_revocation")
         assert not self.is_closed(), self.get_state()
+        assert self.hm.is_revack_pending(REMOTE)
+        assert self.revocation_store.last_ctn() == self.get_oldest_unrevoked_ctn(REMOTE) - 1
         new_ctn = self.get_latest_ctn(REMOTE)
         cur_point = self.config[REMOTE].current_per_commitment_point
         derived_point = ecc.ECPrivkey(revocation.per_commitment_secret).get_public_key_bytes(compressed=True)
@@ -1498,6 +1500,7 @@ class Channel(AbstractChannel):
             self.config[REMOTE].next_per_commitment_point=revocation.next_per_commitment_point
         assert new_ctn == self.get_oldest_unrevoked_ctn(REMOTE)
         # lnworker callbacks
+        # order matters, report fulfilled htlcs before failed ones so invoices get set PR_PAID before failures are handled
         sent = self.hm.sent_in_ctn(new_ctn)
         for htlc in sent:
             self.lnworker.htlc_fulfilled(self, htlc.payment_hash, htlc.htlc_id)
@@ -1630,7 +1633,8 @@ class Channel(AbstractChannel):
         return htlcsum(self.hm.htlcs_by_direction(ctx_owner, direction, ctn).values())
 
     def has_unsettled_htlcs(self) -> bool:
-        return len(self.hm.htlcs(LOCAL)) + len(self.hm.htlcs(REMOTE)) > 0
+        """Whether there is any HTLC, offered by either party, that is not irrevocably removed yet."""
+        return any(self.hm.get_all_not_irrevocably_removed_htlcs(htlc_proposer=proposer) for proposer in (LOCAL, REMOTE))
 
     def available_to_spend(self, subject: HTLCOwner) -> int:
         """The usable balance of 'subject' in msat, after taking reserve and fees (and anchors) into
@@ -1751,21 +1755,16 @@ class Channel(AbstractChannel):
                 secret = None
                 point = conf.current_per_commitment_point
             else:
-                secret = self.revocation_store.retrieve_secret(RevocationStore.START_INDEX - ctn)
+                secret = self.revocation_store.get_secret(ctn)
                 point = secret_to_pubkey(int.from_bytes(secret, 'big'))
         else:
             secret = self.keys.per_commitment_secret(ctn)
             point = secret_to_pubkey(int.from_bytes(secret, 'big'))
         return secret, point
 
-    def get_secret_and_commitment(self, subject: HTLCOwner, *, ctn: int) -> Tuple[Optional[bytes], PartialTransaction]:
-        secret, point = self.get_secret_and_point(subject, ctn)
-        ctx = self.make_commitment(subject, point, ctn)
-        return secret, ctx
-
     def get_commitment(self, subject: HTLCOwner, *, ctn: int) -> PartialTransaction:
-        secret, ctx = self.get_secret_and_commitment(subject, ctn=ctn)
-        return ctx
+        _secret, point = self.get_secret_and_point(subject, ctn)
+        return self.make_commitment(subject, point, ctn)
 
     def get_next_commitment(self, subject: HTLCOwner) -> PartialTransaction:
         ctn = self.get_next_ctn(subject)
@@ -1778,27 +1777,6 @@ class Channel(AbstractChannel):
     def get_oldest_unrevoked_commitment(self, subject: HTLCOwner) -> PartialTransaction:
         ctn = self.get_oldest_unrevoked_ctn(subject)
         return self.get_commitment(subject, ctn=ctn)
-
-    def create_sweeptxs_for_watchtower(self, ctn: int) -> List[Transaction]:
-        from .lnsweep import sweep_their_ctx_watchtower
-        from .fee_policy import FeePolicy
-        from .transaction import PartialTxOutput, PartialTransaction
-        secret, ctx = self.get_secret_and_commitment(REMOTE, ctn=ctn)
-        txs = []
-        txins = sweep_their_ctx_watchtower(self, ctx, secret)
-        fee_policy = FeePolicy('eta:2')
-        for txin in txins:
-            output_idx = txin.prevout.out_idx
-            value = ctx.outputs()[output_idx].value
-            tx_size_bytes = 121
-            fee = fee_policy.estimate_fee(tx_size_bytes, network=self.lnworker.network, allow_fallback_to_static_rates=True)
-            outvalue = value - fee
-            sweep_outputs = [PartialTxOutput.from_address_and_value(self.get_sweep_address(), outvalue)]
-            sweep_tx = PartialTransaction.from_io([txin], sweep_outputs, version=2)
-            sig = sweep_tx.sign_txin(0, txin.privkey)
-            txin.witness = txin.make_witness(sig)
-            txs.append(sweep_tx)
-        return txs
 
     def get_oldest_unrevoked_ctn(self, subject: HTLCOwner) -> int:
         return self.hm.ctn_oldest_unrevoked(subject)
@@ -1970,6 +1948,8 @@ class Channel(AbstractChannel):
     def make_closing_tx(self, local_script: bytes, remote_script: bytes,
                         fee_sat: int, *, drop_remote = False) -> Tuple[bytes, PartialTransaction]:
         """ cooperative close """
+        assert self.get_state() == ChannelState.SHUTDOWN, f"cannot sign closing tx. {self.get_state()!r}"
+        assert not self.has_unsettled_htlcs(), "cannot sign closing tx while there are unsettled htlcs"
         outputs = make_commitment_outputs(
             fees_per_participant={
                 LOCAL: fee_sat * 1000 if self.constraints.is_initiator else 0,
@@ -2099,7 +2079,7 @@ class Channel(AbstractChannel):
             return False
         assert conf > 0 or self.is_zeroconf()
         # check funding_tx amount and script
-        funding_tx = self.lnworker.lnwatcher.adb.get_transaction(funding_txid)
+        funding_tx = self.lnworker.wallet.db.get_transaction(funding_txid)
         if not funding_tx:
             self.logger.info(f"no funding_tx {funding_txid}")
             return False

@@ -29,7 +29,6 @@ from PyQt6.QtCore import pyqtSignal, pyqtSlot
 from electrum.i18n import _
 from electrum.plugin import hook
 
-from electrum.gui.qml.qewallet import QEWallet
 from electrum.gui.common_qt.plugins import PluginQObject
 
 from .labels import LabelsPlugin
@@ -135,10 +134,6 @@ class Plugin(LabelsPlugin):
                 self._app.appController.userNotify.emit(repr(e))
 
         threading.Thread(target=pull_thread, args=[wallet]).start()
-
-    def on_pulled(self, wallet):
-        _wallet = QEWallet.getInstanceFor(wallet)
-        self.logger.debug('wallet ' + ('found' if _wallet else 'not found'))
 
     @hook
     def init_qml(self, app):

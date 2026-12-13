@@ -495,7 +495,7 @@ class TestLNUtil(ElectrumTestCase):
                 secret = bytes.fromhex(insert["secret"])
                 index = insert["index"]
                 if insert["successful"]:
-                    self.assertEqual(secret, receiver.retrieve_secret(index))
+                    self.assertEqual(secret, receiver.get_secret(RevocationStore.START_INDEX - index))
 
             print("Passed ({})".format(test["name"]))
 

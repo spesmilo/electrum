@@ -8,13 +8,13 @@ import threading
 from functools import partial
 from typing import TYPE_CHECKING, Set, List, Optional, Callable
 
-from PyQt6.QtCore import (pyqtSlot, pyqtSignal, pyqtProperty, QObject, QT_VERSION_STR, PYQT_VERSION_STR,
+from PyQt6.QtCore import (pyqtSlot, pyqtSignal, pyqtProperty, QObject,
                           qInstallMessageHandler, QTimer, QSortFilterProxyModel)
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtQml import qmlRegisterType, QQmlApplicationEngine
 
 import electrum
-from electrum import version, constants
+from electrum import version, constants, platform
 from electrum.i18n import _
 from electrum.logging import Logger, get_logger
 from electrum.bip21 import BITCOIN_BIP21_URI_SCHEME, LIGHTNING_URI_SCHEME
@@ -47,6 +47,7 @@ from .qewizard import QENewWalletWizard, QEServerConnectWizard, QETermsOfUseWiza
 from .qemodelfilter import QEFilterProxyModel
 from .qebip39recovery import QEBip39RecoveryListModel
 from .qebiometrics import QEBiometrics
+from .qeversioninfo import QEVersionInfo
 
 if TYPE_CHECKING:
     from electrum.simple_config import SimpleConfig
@@ -54,7 +55,7 @@ if TYPE_CHECKING:
     from electrum.daemon import Daemon
     from electrum.plugin import Plugins
 
-if 'ANDROID_DATA' in os.environ:
+if platform.is_android():
     from jnius import autoclass, cast
     from android import activity, permissions
 
@@ -386,7 +387,7 @@ class QEAppController(BaseCrashReporter, QObject):
 
     @pyqtSlot(result=bool)
     def isAndroid(self):
-        return 'ANDROID_DATA' in os.environ
+        return platform.is_android()
 
     @pyqtSlot(result='QVariantMap')
     def crashData(self):
@@ -509,6 +510,10 @@ class QEAppController(BaseCrashReporter, QObject):
     def getNavigationBarHeight(self) -> int:
         return self._getSystemBarHeight('navigation')
 
+    @pyqtSlot(str, result=str)
+    def escapeHtmlStr(self, rich_text: str):
+        return html.escape(rich_text)
+
 
 class ElectrumQmlApplication(QGuiApplication):
 
@@ -549,6 +554,7 @@ class ElectrumQmlApplication(QGuiApplication):
         qmlRegisterType(QETxSweepFinalizer, 'org.electrum', 1, 0, 'SweepFinalizer')
         qmlRegisterType(QEBip39RecoveryListModel, 'org.electrum', 1, 0, 'Bip39RecoveryListModel')
         qmlRegisterType(FeeSlider, 'org.electrum', 1, 0, 'FeeSlider')
+        qmlRegisterType(QEVersionInfo, 'org.electrum', 1, 0, 'VersionInfo')
         # TODO QT6: these were declared as uncreatable, but that doesn't seem to work for pyqt6
         # qmlRegisterUncreatableType(QEAmount, 'org.electrum', 1, 0, 'Amount', 'Amount can only be used as property')
         # qmlRegisterUncreatableType(QENewWalletWizard, 'org.electrum', 1, 0, 'QNewWalletWizard', 'QNewWalletWizard can only be used as property')
@@ -592,9 +598,6 @@ class ElectrumQmlApplication(QGuiApplication):
         self.context.setContextProperty('Biometrics', self.biometrics)
         self.context.setContextProperty('BUILD', {
             'electrum_version': version.ELECTRUM_VERSION,
-            'protocol_version': f"[{version.PROTOCOL_VERSION_MIN}, {version.PROTOCOL_VERSION_MAX}]",
-            'qt_version': QT_VERSION_STR,
-            'pyqt_version': PYQT_VERSION_STR
         })
         self.context.setContextProperty('UI_UNIT_NAME', {
             "FEERATE_SAT_PER_VBYTE": electrum.util.UI_UNIT_NAME_FEERATE_SAT_PER_VBYTE,
@@ -654,7 +657,10 @@ class Exception_Hook(QObject, Logger):
             cls._INSTANCE.wallet_types_seen.add(wallet.wallet_type)
 
     def handler(self, *exc_info):
-        self.logger.error('exception caught by crash reporter', exc_info=exc_info)
+        if len(exc_info) == 1:  # threading.excepthook passes a single ExceptHookArgs
+            args = exc_info[0]
+            exc_info = (args.exc_type, args.exc_value, args.exc_traceback)
+        self.logger.error(f'exception caught by crash reporter {repr(exc_info[1])}', exc_info=exc_info)
         groupid_hash = BaseCrashReporter.get_traceback_groupid_hash(*exc_info)
         if groupid_hash in self.exception_ids_seen:
             return  # to avoid annoying the user, only show crash reporter once per exception groupid

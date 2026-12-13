@@ -298,7 +298,7 @@ def is_standard_path(
 def get_chain() -> 'Chain':
     if constants.net.NET_NAME == "mainnet":
         return Chain.MAIN
-    elif constants.net.NET_NAME == "testnet":
+    elif constants.net.NET_NAME in ("testnet", "testnet4"):
         return Chain.TEST
     elif constants.net.NET_NAME == "signet":
         return Chain.SIGNET

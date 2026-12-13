@@ -11,6 +11,7 @@ from electrum.wallet_db import WalletDB
 from electrum.storage import WalletStorage
 from electrum import SimpleConfig
 from electrum import util
+from electrum.blockchain import deserialize_header
 from electrum.address_synchronizer import TX_HEIGHT_UNCONFIRMED, TX_HEIGHT_UNCONF_PARENT, TX_HEIGHT_LOCAL, TX_HEIGHT_FUTURE
 from electrum.wallet import (sweep, sweep_preparations, Multisig_Wallet, Standard_Wallet, Imported_Wallet,
                              Abstract_Wallet, CannotBumpFee, BumpFeeStrategy,
@@ -1132,7 +1133,7 @@ class TestWalletSending(ElectrumTestCase):
             bitcoin.construct_witness(items).hex(), bitcoin.construct_witness(swapped_items).hex()))
         self.assertEqual(txid, swapped_tx.txid())
         with self.assertRaises(InvalidTxSignature):
-            wallet1a.adb.receive_tx_callback(swapped_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
+            wallet1a.adb.add_transaction(swapped_tx)
 
         wallet1a.adb.receive_tx_callback(tx, tx_height=TX_HEIGHT_UNCONFIRMED)
         wallet2a.adb.receive_tx_callback(tx, tx_height=TX_HEIGHT_UNCONFIRMED)
@@ -2349,7 +2350,6 @@ class TestWalletSending(ElectrumTestCase):
                          str(tx1))
         wallet.adb.receive_tx_callback(tx1, tx_height=TX_HEIGHT_UNCONFIRMED)
         self.assertEqual((0, 298_000, 0), wallet.get_balance())
-        tx1_raw = str(tx1)  # make_unsigned_transaction mutates base_tx
 
         # second payment to dest_addr  (merged)
         outputs2 = [PartialTxOutput.from_address_and_value(dest_addr, 100_000)]
@@ -2366,7 +2366,7 @@ class TestWalletSending(ElectrumTestCase):
         self.assertEqual((0, 197_000, 0), wallet.get_balance())
 
         # remove tx2 from wallet, by replacing it with tx1
-        wallet.adb.receive_tx_callback(tx_from_any(tx1_raw), tx_height=TX_HEIGHT_UNCONFIRMED)
+        wallet.adb.receive_tx_callback(tx1, tx_height=TX_HEIGHT_UNCONFIRMED)
         self.assertEqual((0, 298_000, 0), wallet.get_balance())
 
         # second payment to dest_addr  (not merged, just duplicate outputs)
@@ -2455,19 +2455,11 @@ class TestWalletSending(ElectrumTestCase):
         wallet_faucet.sign_transaction(funding_tx, password=None)
         mywallet.adb.receive_tx_callback(funding_tx, tx_height=TX_HEIGHT_UNCONFIRMED)
 
-        def make_tx(addr) -> Transaction:
-            tx = mywallet.make_unsigned_transaction(
-                outputs=[PartialTxOutput.from_address_and_value(addr, 30_000)],
-                fee_policy=FixedFeePolicy(200), locktime=4_000_001, rbf=True,
-            )
-            mywallet.sign_transaction(tx, password=None)
-            return Transaction(tx.serialize())
-
         external_addr = wallet_faucet.get_receiving_addresses()[0]
-        return mywallet, make_tx, external_addr
+        return mywallet, external_addr
 
     def _unsigned_parent_and_signed_child(self):
-        mywallet, make_tx, external_addr = self._funded_wallet_setup()
+        mywallet, external_addr = self._funded_wallet_setup()
         parent_tx = mywallet.make_unsigned_transaction(
             outputs=[PartialTxOutput.from_address_and_value(external_addr, 30_000)],
             fee_policy=FixedFeePolicy(200), locktime=4_000_001, rbf=True,
@@ -2497,18 +2489,6 @@ class TestWalletSending(ElectrumTestCase):
         mywallet.adb.add_transaction(parent_tx)
         self.assertIsNotNone(mywallet.db.get_transaction(child_tx.txid()))
         self.assertEqual(1, len(mywallet.db.get_txi_addresses(child_tx.txid())))
-
-    async def test_tx_with_huge_witness(self):
-        mywallet, make_tx, external_addr = self._funded_wallet_setup()
-        tx = make_tx(external_addr)
-        sig, pubkey = tx.inputs()[0].witness_elements()
-        tx.inputs()[0].witness = bitcoin.construct_witness([sig] * 1000 + [pubkey])
-        tx = Transaction(tx.serialize_to_network())
-        with mock.patch.object(Transaction, 'verify_sig_for_txin', autospec=True,
-                               side_effect=Transaction.verify_sig_for_txin) as verify_sig:
-            with self.assertRaises(InvalidTxSignature):
-                mywallet.adb.receive_tx_callback(tx, tx_height=TX_HEIGHT_UNCONFIRMED)
-        self.assertLessEqual(verify_sig.call_count, 1)
 
     async def test_join_psbts__merge_duplicate_outputs(self):
         """txos paying to the same address might be merged into a single output with a larger value"""
@@ -4886,11 +4866,17 @@ class TestWalletHistory_CacheInvalidation(ElectrumTestCase):
             TxMinedInfo(_height=1001, timestamp=1700000001, txpos=7, header_hash="01"*32))
         return w
 
+    def reorg_out_funding_tx(self, w: Abstract_Wallet) -> None:
+        w.adb.network = mock.Mock()
+        w.adb.network.get_local_height.return_value = 1010
+        w.adb.network.blockchain.return_value.read_header.return_value = deserialize_header(bytes(80), 1001)
+
     async def test_caches_are_invalidated_when_mined_tx_goes_back_to_mempool(self):
         w = self.create_wallet_with_mined_funding_tx()
         self.assertEqual((1999890, 0, 0), w.get_balance())
         self.assertEqual('1001x7x0', str(w.get_utxos()[0].short_id))
         # the server tells us the tx is in the mempool again (e.g. after a reorg)
+        self.reorg_out_funding_tx(w)
         w.adb.add_unverified_or_unconfirmed_tx(self.FUNDING_TXID, TX_HEIGHT_UNCONF_PARENT)
         self.assertEqual((0, 1999890, 0), w.get_balance())
         utxo = w.get_utxos()[0]
@@ -4922,6 +4908,7 @@ class TestWalletHistory_CacheInvalidation(ElectrumTestCase):
         utxo = w.get_utxos()[0]
         self.assertEqual(1001, utxo.block_height)
         # the server no longer knows the tx at all (e.g. reorged out and evicted from the mempool)
+        self.reorg_out_funding_tx(w)
         w.adb.receive_history_callback(utxo.address, [], {})
         self.assertEqual(TX_HEIGHT_LOCAL, w.adb.get_tx_height(self.FUNDING_TXID).height())
         self.assertEqual((0, 1999890, 0), w.get_balance())
@@ -4932,6 +4919,7 @@ class TestWalletHistory_CacheInvalidation(ElectrumTestCase):
         # tx is built, the funding tx is back in the mempool.
         w = self.create_wallet_with_mined_funding_tx()
         coins = w.get_spendable_coins(None)  # fills the utxo cache
+        self.reorg_out_funding_tx(w)
         w.adb.add_unverified_or_unconfirmed_tx(self.FUNDING_TXID, TX_HEIGHT_UNCONF_PARENT)
         outputs = [PartialTxOutput.from_address_and_value("tb1qgh5c088he4d559wl0hw27hrdeg8p2z96pefn4q", 100_000)]
         tx = w.make_unsigned_transaction(outputs=outputs, coins=coins, fee_policy=FixedFeePolicy(5000))

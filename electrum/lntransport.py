@@ -204,6 +204,8 @@ class LNPeerAddr:
 
 
 class LNTransportBase:
+    CLOSE_TIMEOUT_SEC = 2
+
     reader: StreamReader
     writer: StreamWriter
     privkey: bytes
@@ -288,8 +290,16 @@ class LNTransportBase:
         self.r_ck = ck
         self.s_ck = ck
 
-    def close(self):
+    def close(self) -> None:
+        if self.writer.is_closing():
+            return
         self.writer.close()
+        asyncio.get_running_loop().call_later(self.CLOSE_TIMEOUT_SEC, self._abort_if_not_flushed)
+
+    def _abort_if_not_flushed(self) -> None:
+        # The socket stays open until the write buffer is flushed. Abort if the peer stopped reading.
+        if self.writer.transport.get_write_buffer_size() > 0:
+            self.writer.transport.abort()
 
     def is_closing(self) -> bool:
         return self.writer.is_closing()
