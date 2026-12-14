@@ -46,8 +46,8 @@ cosigner = sys.argv[1]
 version = version_win = version_mac = version_android = ELECTRUM_VERSION
 
 files = {
-    "tgz": f"Electrum-{version}.tar.gz",
-    "tgz_srconly": f"Electrum-sourceonly-{version}.tar.gz",
+    "tgz": f"electrum-{version}.tar.gz",
+    "tgz_srconly": f"electrum-sourceonly-{version}.tar.gz",
     "appimage": f"electrum-{version}-x86_64.AppImage",
     "mac": f"electrum-{version_mac}-x86_64.dmg",  # Intel Macs
     "mac_arm64": f"electrum-{version_mac}-arm64.dmg",  # Apple silicon Macs
