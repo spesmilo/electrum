@@ -2944,9 +2944,12 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     @check_returned_address_for_corruption
     def get_unused_address(self) -> Optional[str]:
         """Get an unused receiving address, if there is one.
-        Note: there might NOT be one available!
+        Note: 
+        there might NOT be one available!
+        Frozen addresses are excluded: they must not be handed out for new
+        incoming payments (e.g. by the Receive button).
         """
-        addrs = self.get_unused_addresses()
+        addrs = [addr for addr in self.get_unused_addresses() if not self.is_frozen_address(addr)]
         if addrs:
             return addrs[0]
 

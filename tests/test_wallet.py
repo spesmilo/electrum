@@ -541,3 +541,28 @@ class TestTxParents(WalletTestCase):
         expected = {f1: 1, f2: 1, s1: 2, s2: 3, s3: 4, u1: 5, u2: 6}
         for txid, num_parents in expected.items():
             self.assertEqual(num_parents, len(wallet.get_tx_parents(txid)))
+
+class TestFrozenAddresses(WalletTestCase):
+
+    async def test_get_unused_address_excludes_frozen(self):
+        text = 'indoor example soon marriage castle now nothing jewel hand problem diesel grab'
+        d = restore_wallet_from_text__for_unittest(text, path=self.wallet_path, config=self.config)
+        wallet = d['wallet']  # type: Standard_Wallet
+        addrs = wallet.get_unused_addresses()
+        self.assertEqual(2, len(addrs))
+        addr0, addr1 = addrs
+        self.assertEqual(addr0, wallet.get_unused_address())
+
+        # The Receive button (wallet.get_unused_address()) must not hand out a
+        # frozen address for new incoming payments.
+        wallet.set_frozen_state_of_addresses([addr0], freeze=True)
+        # get_unused_address() skips the frozen addres:
+        self.assertEqual(addr1, wallet.get_unused_address())
+        # but get_unused_addresses() is a pure "no history + no request"
+        # primitive still used by plugins (e.g. timelock_recovery).. so it keeps
+        # reporting the frozen address as unused.
+        self.assertEqual([addr0, addr1], list(wallet.get_unused_addresses()))
+
+        wallet.set_frozen_state_of_addresses([addr0], freeze=False)
+        self.assertEqual(addr0, wallet.get_unused_address())
+        await wallet.stop()
