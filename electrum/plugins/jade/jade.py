@@ -2,6 +2,7 @@ import os
 import base64
 import json
 from contextlib import nullcontext
+from functools import wraps
 from typing import Optional, TYPE_CHECKING
 
 from electrum import bip32, constants
@@ -11,7 +12,7 @@ from electrum.i18n import _
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction, Transaction
 from electrum.wallet import Multisig_Wallet
-from electrum.util import UserFacingException
+from electrum.util import UserCancelled, UserFacingException
 from electrum.logging import get_logger
 from electrum.plugin import runs_in_hwd_thread, Device, DeviceTransport, HardwareClientFeature
 from electrum.network import Network
@@ -38,6 +39,7 @@ try:
     # Do imports
     from .jadepy import jade
     from .jadepy.jade import JadeAPI
+    from .jadepy.jade_error import JadeError
     from .jadepy.jade_serial import JadeSerialImpl
     from serial.tools import list_ports
 except ImportError as e:
@@ -129,6 +131,21 @@ def _http_request(params):
     return {'body': json.loads(json_response)}
 
 
+def map_exceptions(func):
+    """Decorator for the Jade_Client methods that wait on the user on the Jade, e.g. to confirm an operation, or to
+    enter the PIN. Raises UserCancelled if the user declines or cancels it on the Jade: the Jade answers with error code
+    USER_CANCELLED, on which jadepy raises JadeError."""
+    @wraps(func)
+    def wrapper(self: 'Jade_Client', *args, **kwargs):
+        try:
+            return func(self, *args, **kwargs)
+        except JadeError as e:
+            if e.code != JadeError.USER_CANCELLED:
+                raise
+            raise UserCancelled() from e
+    return wrapper
+
+
 class Jade_Client(HardwareClientBase):
     """Doesn't connect when it is created: pair() connects, through the handler, when the device is
     first used."""
@@ -218,6 +235,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def authenticate(self):
         # Ensure Jade unlocked - always call hw unit at least once
         # If the hw is already unlocked, this call returns immediately/no-op
@@ -285,6 +303,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device
+    @map_exceptions
     def get_xpub(self, bip32_path, xtype):
         self.fail_if_not_initialized()
         self.authenticate()
@@ -299,6 +318,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_message(self, bip32_path_prefix, sequence, message):
         self.authenticate()
 
@@ -314,6 +334,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_psbt(self, psbt_bytes):
         self.authenticate()
 
@@ -322,6 +343,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def show_address(self, bip32_path_prefix, sequence, txin_type):
         self.authenticate()
         path = bip32.convert_bip32_strpath_to_intpath(bip32_path_prefix)
@@ -332,6 +354,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def register_multisig(self, multisig_name, txin_type, sorted, threshold, signers):
         self.authenticate()
         variant = self._convertAddrType(txin_type, multisig=True)
@@ -339,6 +362,7 @@ class Jade_Client(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def show_address_multi(self, multisig_name, paths):
         self.authenticate()
         return self._client_impl.get_receive_address(self._network(), paths, multisig_name=multisig_name)

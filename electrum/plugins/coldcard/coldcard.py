@@ -4,6 +4,7 @@
 #
 import os
 import time
+from functools import wraps
 from typing import TYPE_CHECKING, Optional, Sequence
 import struct
 
@@ -16,7 +17,7 @@ from electrum.keystore import KeyStoreWithMPK
 from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.transaction import PartialTransaction
 from electrum.wallet import Standard_Wallet, Multisig_Wallet, Abstract_Wallet
-from electrum.util import bfh, versiontuple, UserFacingException
+from electrum.util import bfh, versiontuple, UserCancelled, UserFacingException
 from electrum.logging import get_logger
 
 from electrum.hw_wallet import HW_PluginBase, HardwareClientBase, with_paired_device
@@ -63,6 +64,19 @@ except ImportError as e:
     CKCC_PID     = 0xcc10
 
 CKCC_SIMULATED_PID = CKCC_PID ^ 0x55aa
+
+
+def map_exceptions(func):
+    """Decorator for the CKCCClient methods that collect the outcome of an operation that the Coldcard waits on the
+    user for. Raises UserCancelled if the user refuses the operation on the Coldcard, on which ckcc raises
+    CCUserRefused."""
+    @wraps(func)
+    def wrapper(self: 'CKCCClient', *args, **kwargs):
+        try:
+            return func(self, *args, **kwargs)
+        except CCUserRefused as e:
+            raise UserCancelled() from e
+    return wrapper
 
 
 class CKCCClient(HardwareClientBase):
@@ -308,6 +322,7 @@ class CKCCClient(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_message_poll(self):
         # poll device... if user has approved, will get tuple: (addr, sig) else None
         return self._client_impl.send_recv(CCProtocolPacker.get_signed_msg(), timeout=None)
@@ -331,6 +346,7 @@ class CKCCClient(HardwareClientBase):
 
     @runs_in_hwd_thread
     @with_paired_device(do_pair=False)
+    @map_exceptions
     def sign_transaction_poll(self):
         # poll device... if user has approved, will get tuple: (length, checksum) else None
         return self._client_impl.send_recv(CCProtocolPacker.get_signed_txn(), timeout=None)
@@ -486,7 +502,9 @@ class Coldcard_KeyStore(Hardware_KeyStore):
 
             return raw_sig
 
-        except (CCUserRefused, CCBusyError) as exc:
+        except UserCancelled:
+            raise
+        except CCBusyError as exc:
             handler.show_error(str(exc))
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
@@ -529,7 +547,9 @@ class Coldcard_KeyStore(Hardware_KeyStore):
                 # download the resulting txn.
                 raw_resp = client.download_file(rlen, rsha)
 
-        except (CCUserRefused, CCBusyError) as exc:
+        except UserCancelled:
+            raise
+        except CCBusyError as exc:
             self.logger.info(f'Did not sign: {exc}')
             handler.show_error(str(exc))
             return

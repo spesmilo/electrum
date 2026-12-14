@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 import base64
+from functools import wraps
 import hashlib
 from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
@@ -18,7 +19,7 @@ from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
 from electrum.plugin import runs_in_hwd_thread, DeviceTransport, HardwareClientFeature
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
-from electrum.util import bfh, UserFacingException, versiontuple
+from electrum.util import bfh, UserCancelled, UserFacingException, versiontuple
 from electrum.wallet import Standard_Wallet
 
 from electrum.hw_wallet import HardwareClientBase, HW_PluginBase, with_paired_device
@@ -144,21 +145,32 @@ def convert_xpub(xpub: str, xtype='standard') -> str:
         child_number=bip32node.child_number).to_xpub()
 
 
-def test_pin_unlocked(func):
-    """Function decorator to test the Ledger for being unlocked, and if not,
-    raise a human-readable exception.
-    """
-    def catch_exception(self, *args, **kwargs):
+def map_exceptions(func):
+    """Decorator for the Ledger client methods that talk to the device. Raises
+    - UserCancelled if the user declines the operation on the Ledger: the Bitcoin app answers with status 0x6985, on
+      which ledger_bitcoin raises DenyError, and btchip (the legacy client) BTChipException;
+    - UserFacingException if the Ledger is locked: status 0x6982, on which ledger_bitcoin raises
+      SecurityStatusNotSatisfiedError, and btchip BTChipException; or if talking to it fails (OSError)."""
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
         try:
             return func(self, *args, **kwargs)
+        except DenyError as e:
+            raise UserCancelled() from e
         except SecurityStatusNotSatisfiedError:
             raise UserFacingException(_('Your Ledger is locked. Please unlock it.'))
+        except BTChipException as e:
+            if e.sw == 0x6985:
+                raise UserCancelled() from e
+            if e.sw == 0x6982:
+                raise UserFacingException(_('Your Ledger is locked. Please unlock it.')) from e
+            raise
         except OSError as e:
             _logger.exception('')
             raise UserFacingException(
                 _('Communication with Ledger failed. Open the Bitcoin app and try again.') + f'\n{str(e)}',
             )
-    return catch_exception
+    return wrapper
 
 
 # from HWI
@@ -406,19 +418,19 @@ class Ledger_Client(HardwareClientBase):
         return self.get_master_fingerprint().hex()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @with_paired_device
     def get_xpub(self, bip32_path: str, xtype) -> str:
         return self._client_impl.get_xpub(bip32_path, xtype)
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @with_paired_device
     def request_root_fingerprint_from_device(self) -> str:
         return self._client_impl.request_root_fingerprint_from_device()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @with_paired_device
     def get_master_fingerprint(self) -> bytes:
         return self._client_impl.get_master_fingerprint()
@@ -570,7 +582,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
         return True
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def get_xpub(self, bip32_path, xtype):
         self.checkDevice()
         # bip32_path is of the form 44'/0'/1'
@@ -653,7 +665,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
         return True, response, response
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @set_and_unset_signing
     def show_address(self, address_path: str, txin_type: str):
         handler = self.get_handler()
@@ -664,7 +676,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
             self.dongleObject.getWalletPublicKey(address_path, showOnScreen=True, segwit=segwit, segwitNative=segwitNative)
         except BTChipException as e:
             if e.sw == 0x6985:  # cancelled by user
-                pass
+                raise  # map_exceptions raises UserCancelled
             elif e.sw == 0x6982:
                 raise  # pin lock. decorator will catch it
             elif e.sw == 0x6b00:  # hw.1 raises this
@@ -682,7 +694,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
             handler.finished()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @set_and_unset_signing
     def sign_transaction(self, keystore: Hardware_KeyStore, tx: PartialTransaction, password: str):
         handler = self.get_handler()
@@ -845,7 +857,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
             return
         except BTChipException as e:
             if e.sw in (0x6985, 0x6d00):  # cancelled by user
-                return
+                raise UserCancelled() from e
             elif e.sw == 0x6982:
                 raise  # pin lock. decorator will catch it
             else:
@@ -858,7 +870,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
             handler.finished()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     @set_and_unset_signing
     def sign_message(
             self,
@@ -883,7 +895,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
                                 "Only alphanumerical messages shorter than 140 characters are supported. "
                                 "Please remove any extra characters (tab, carriage return) and retry.")
             elif e.sw == 0x6985:  # cancelled by user
-                return b''
+                raise  # map_exceptions raises UserCancelled
             elif e.sw == 0x6982:
                 raise  # pin lock. decorator will catch it
             else:
@@ -940,7 +952,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
         return True
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def get_xpub(self, bip32_path: str, xtype):
         # try silently first; if not a standard path, repeat with on-screen display
 
@@ -964,14 +976,14 @@ class Ledger_Client_New(Ledger_ClientImpl):
         return self.client.get_master_fingerprint().hex()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def get_master_fingerprint(self) -> bytes:
         if self.master_fingerprint is None:
             self.master_fingerprint = self.client.get_master_fingerprint()
         return self.master_fingerprint
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def get_singlesig_default_wallet_policy(self, addr_type: 'AddressType', account: int) -> 'WalletPolicy':
         assert account >= HARDENED_FLAG
 
@@ -995,7 +1007,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
         return WalletPolicy(name="", descriptor_template=template, keys_info=[key_str])
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def get_singlesig_policy_for_path(self, path: str, xtype: str, master_fp: bytes) -> Optional['WalletPolicy']:
         path = path.replace("h", "'")
         path_parts = path.split("/")
@@ -1050,7 +1062,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
         return wallet_policy.id, self._registered_policies[wallet_policy.id]
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def show_address(self, address_path: str, txin_type: str):
         handler = self.get_handler()
         client_ledger = self.client
@@ -1070,7 +1082,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
 
             self.client.get_wallet_address(wallet_policy, wallet_hmac, change, addr_index, True)
         except DenyError:
-            pass  # cancelled by user
+            raise  # cancelled by user: map_exceptions raises UserCancelled
         except BaseException as e:
             _logger.exception('Error while showing an address')
             handler.show_error(str(e))
@@ -1078,7 +1090,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
             handler.finished()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def sign_transaction(self, keystore: Hardware_KeyStore, tx: PartialTransaction, password: str):
         handler = self.get_handler()
         if tx.is_complete():
@@ -1251,7 +1263,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
                     tx.add_signature_to_txin(
                         txin_idx=idx, signing_pubkey=part_sig.pubkey, sig=part_sig.signature)
         except DenyError:
-            pass  # cancelled by user
+            raise  # cancelled by user: map_exceptions raises UserCancelled
         except BaseException as e:
             _logger.exception('Error while signing')
             handler.show_error(str(e))
@@ -1259,7 +1271,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
             handler.finished()
 
     @runs_in_hwd_thread
-    @test_pin_unlocked
+    @map_exceptions
     def sign_message(
             self,
             address_path: str,
@@ -1279,7 +1291,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
             sig_str = self.client.sign_message(message, address_path)
             result = base64.b64decode(sig_str, validate=True)
         except DenyError:
-            pass  # cancelled by user
+            raise  # cancelled by user: map_exceptions raises UserCancelled
         except BaseException as e:
             _logger.exception('')
             handler.show_error(str(e))
