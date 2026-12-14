@@ -657,7 +657,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
     @set_and_unset_signing
     def show_address(self, address_path: str, txin_type: str):
         handler = self.get_handler()
-        handler.show_message(_("Showing address ..."))
+        self.hw_client.show_device_prompt(_("Showing address ..."))
         segwit = is_segwit_script_type(txin_type)
         segwitNative = txin_type == 'p2wpkh'
         try:
@@ -774,7 +774,8 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
         try:
             # Get trusted inputs from the original transactions
             for input_idx, utxo in enumerate(inputs):
-                handler.show_message(_("Preparing transaction inputs...") + f" (phase1, {input_idx}/{len(inputs)})")
+                self.hw_client.show_device_prompt(
+                    _("Preparing transaction inputs...") + f" (phase1, {input_idx}/{len(inputs)})")
                 sequence = int.to_bytes(utxo[5], length=4, byteorder="little", signed=False).hex()
                 if segwitTransaction and not self.supports_segwit_trustedInputs():
                     tmp = bfh(utxo[3])[::-1]
@@ -799,7 +800,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
                     chipInputs.append({'value': tmp, 'sequence': sequence})
                     redeemScripts.append(bfh(utxo[2]))
 
-            handler.show_message(_("Confirm Transaction on your Ledger device..."))
+            self.hw_client.show_device_prompt(_("Confirm Transaction on your Ledger device..."))
             # Sign all inputs
             firstTransaction = True
             inputIndex = 0
@@ -810,7 +811,8 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
                 # as we only care about the alternateEncoding==True branch
                 outputData = self.dongleObject.finalizeInput(b'', 0, 0, changePath, bfh(rawTx))
                 while inputIndex < len(inputs):
-                    handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
+                    self.hw_client.show_device_prompt(
+                        _("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
                     singleInput = [chipInputs[inputIndex]]
                     self.dongleObject.startUntrustedTransaction(False, 0,
                                                                 singleInput, redeemScripts[inputIndex], version=tx.version)
@@ -823,7 +825,8 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
                     inputIndex = inputIndex + 1
             else:
                 while inputIndex < len(inputs):
-                    handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
+                    self.hw_client.show_device_prompt(
+                        _("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
                     self.dongleObject.startUntrustedTransaction(firstTransaction, inputIndex, chipInputs, redeemScripts[inputIndex], version=tx.version)
                     # we don't set meaningful outputAddress, amount and fees
                     # as we only care about the alternateEncoding==True branch
@@ -869,7 +872,7 @@ class Ledger_Client_Legacy(Ledger_ClientImpl):
         message = message.encode('utf8')
         message_hash = hashlib.sha256(message).hexdigest().upper()
 
-        handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
+        self.hw_client.show_device_prompt("Signing message ...\r\nMessage hash: " + message_hash)
         try:
             info = self.dongleObject.signMessagePrepare(address_path, message)
             pin = ""
@@ -1051,7 +1054,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
     def show_address(self, address_path: str, txin_type: str):
         handler = self.get_handler()
         client_ledger = self.client
-        handler.show_message(_("Showing address ..."))
+        self.hw_client.show_device_prompt(_("Showing address ..."))
 
         # TODO: generalize for multisignature
 
@@ -1235,7 +1238,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
                         if key == psbt_in.tap_internal_key and origin.fingerprint == master_fp:
                             process_origin(origin)
 
-            handler.show_message(_("Confirm Transaction on your Ledger device..."))
+            self.hw_client.show_device_prompt(_("Confirm Transaction on your Ledger device..."))
 
             if len(wallets) == 0:
                 # Could not find a WalletPolicy to sign with
@@ -1269,7 +1272,7 @@ class Ledger_Client_New(Ledger_ClientImpl):
         message = message.encode('utf8')
         message_hash = hashlib.sha256(message).hexdigest().upper()
         # prompt for the PIN before displaying the dialog if necessary
-        handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
+        self.hw_client.show_device_prompt("Signing message ...\r\nMessage hash: " + message_hash)
 
         result = b''
         try:

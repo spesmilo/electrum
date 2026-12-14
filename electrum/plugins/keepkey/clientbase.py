@@ -15,7 +15,7 @@ from electrum.hw_wallet.plugin import HardwareClientBase, with_paired_device
 
 
 class GuiMixin(object):
-    # Requires: self.proto, self.device_name, self.get_handler()
+    # Requires: self.proto, self.device_name, self.get_handler(), self.show_device_prompt()
 
     messages = {
         3: _("Confirm the transaction output on your {} device"),
@@ -45,7 +45,7 @@ class GuiMixin(object):
         message = self.msg
         if not message:
             message = self.messages.get(msg.code, self.messages['default'])
-        self.get_handler().show_message(message.format(self.device_name), self.cancel)
+        self.show_device_prompt(message.format(self.device_name))
         return self.proto.ButtonAck()
 
     def callback_PinMatrixRequest(self, msg):

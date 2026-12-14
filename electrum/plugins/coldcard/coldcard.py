@@ -461,9 +461,7 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         cl = None
         try:
             cl = self.get_client()
-            try:
-                handler.show_message("Signing message (using %s)..." % path)
-
+            with cl.device_prompt("Signing message (using %s)..." % path):
                 cl.sign_message_start(path, msg, addr_fmt)
 
                 while 1:
@@ -473,9 +471,6 @@ class Coldcard_KeyStore(Hardware_KeyStore):
                     resp = cl.sign_message_poll()
                     if resp is not None:
                         break
-
-            finally:
-                handler.finished()
 
             assert len(resp) == 2
             addr, raw_sig = resp
@@ -518,9 +513,7 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         raw_psbt = tx.serialize_as_bytes()
 
         try:
-            try:
-                handler.show_message("Authorize Transaction...")
-
+            with client.device_prompt("Authorize Transaction..."):
                 client.sign_transaction_start(raw_psbt)
 
                 while 1:
@@ -535,9 +528,6 @@ class Coldcard_KeyStore(Hardware_KeyStore):
 
                 # download the resulting txn.
                 raw_resp = client.download_file(rlen, rsha)
-
-            finally:
-                handler.finished()
 
         except (CCUserRefused, CCBusyError) as exc:
             self.logger.info(f'Did not sign: {exc}')
@@ -572,11 +562,8 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         address_path = self.get_derivation_prefix()[2:] + "/%d/%d"%sequence
         addr_fmt = self._encode_txin_type(txin_type)
         try:
-            try:
-                handler.show_message(_("Showing address ..."))
+            with client.device_prompt(_("Showing address ...")):
                 dev_addr = client.show_address(address_path, addr_fmt)
-            finally:
-                handler.finished()
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
             handler.show_error(self._recheck_device(client, '{}\n\n{}'.format(
@@ -598,12 +585,9 @@ class Coldcard_KeyStore(Hardware_KeyStore):
         client = self.get_client()
         addr_fmt = self._encode_txin_type(txin_type)
         try:
-            try:
-                handler.show_message(_("Showing address ..."))
+            with client.device_prompt(_("Showing address ...")):
                 dev_addr = client.show_p2sh_address(M, xfp_paths, script, addr_fmt=addr_fmt)
                 # we could double check address here
-            finally:
-                handler.finished()
         except CCProtoError as exc:
             self.logger.exception('Error showing address')
             handler.show_error(self._recheck_device(client, '{}.\n{}\n\n{}'.format(

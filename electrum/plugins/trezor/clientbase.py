@@ -60,8 +60,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
     first used, and pairs it over THP. Until then it has no trezorlib client."""
     # Connecting needs no interaction with the device, pairing a THP device does: the user enters the code it
     # shows. So get_soft_device_id connects without pairing, and a THP device tells its id only once paired.
-    # Connecting to the device adds what it can do by its model and firmware, as far as its passphrase settings
-    # allow: CONCURRENT_ROOTS, PASSPHRASE_ON_HOST and PASSPHRASE_ON_DEVICE, see _update_feature_flags().
+    # Connecting to the device adds what it can do by its model and firmware: HOST_CAN_CANCEL_DEVICE_OP, and as far
+    # as its passphrase settings allow, CONCURRENT_ROOTS, PASSPHRASE_ON_HOST and PASSPHRASE_ON_DEVICE, see
+    # _update_feature_flags().
     feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
 
     def __init__(self, device: 'Device', plugin):
@@ -134,7 +135,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
         thp = isinstance(client, TrezorClientThp)
         protocol = 'THP' if thp else f"firmware {'.'.join(map(str, client.version))}"
         self.logger.info(f"connected to device at {self.device.path}: {model.internal_name}, {protocol}, "
-                         f"by model and firmware: {self._device_flags.name or 'no passphrase features'}")
+                         f"by model and firmware: {self._device_flags.name or 'none'}")
         self._update_feature_flags(None if thp else client.features)
 
     @staticmethod
@@ -143,7 +144,11 @@ class TrezorClientBase(HardwareClientBase, Logger):
         firmware with THP support multiple sessions, the only way trezorlib takes a passphrase. With them:
         - the device serves several passphrases, i.e. roots, at the same time, a session each: over protocol v1
           the firmware caches them, over THP each has its own id on the channel;
-        - the passphrase can be entered on the host, and on the device on all models but the Trezor One."""
+        - the passphrase can be entered on the host, and on the device on all models but the Trezor One.
+        The host can cancel an operation the device waits on the user for on the models in CANCEL_SUPPORTED."""
+        flags = HardwareClientFeature(0)
+        if client.model in CANCEL_SUPPORTED:
+            flags |= HardwareClientFeature.HOST_CAN_CANCEL_DEVICE_OP
         if isinstance(client, TrezorClientThp):
             supports_sessions = True  # the firmware version is only known once paired
         elif client.model in models.LEGACY_MODELS:
@@ -153,8 +158,8 @@ class TrezorClientBase(HardwareClientBase, Logger):
         else:
             supports_sessions = False  # an unknown model
         if not supports_sessions:
-            return HardwareClientFeature(0)
-        flags = HardwareClientFeature.CONCURRENT_ROOTS | HardwareClientFeature.PASSPHRASE_ON_HOST
+            return flags
+        flags |= HardwareClientFeature.CONCURRENT_ROOTS | HardwareClientFeature.PASSPHRASE_ON_HOST
         if client.model not in models.LEGACY_MODELS:
             flags |= HardwareClientFeature.PASSPHRASE_ON_DEVICE
         return flags
@@ -162,8 +167,9 @@ class TrezorClientBase(HardwareClientBase, Logger):
     def _update_feature_flags(self, features: Optional[Features]) -> None:
         """Takes the passphrase settings from features, if they tell them, and sets feature_flags: what the device
         can do by its model and firmware, as far as its passphrase settings allow. With passphrases disabled, or
-        before the settings are known, it has none of these flags: it serves one root, the standard wallet. With
-        the passphrase always entered on the device, not on the host."""
+        before the settings are known, it has none of the passphrase flags (CONCURRENT_ROOTS, PASSPHRASE_ON_HOST,
+        PASSPHRASE_ON_DEVICE): it serves one root, the standard wallet. With the passphrase always entered on the
+        device, not on the host."""
         if features is not None:
             if features.passphrase_protection is not None:
                 self._passphrase_enabled = features.passphrase_protection
@@ -461,6 +467,12 @@ class TrezorClientBase(HardwareClientBase, Logger):
             self.logger.info("closing: %s", session)
             session.close()
 
+    def cancel(self) -> None:
+        # trezorlib sends Cancel to the device, on which the operation fails with Cancelled, see __exit__
+        client = self._client
+        if client is not None:
+            client.cancel()
+
     @runs_in_hwd_thread
     @with_paired_device
     def is_uptodate(self):
@@ -565,8 +577,7 @@ class TrezorClientBase(HardwareClientBase, Logger):
 
     def button_request(self, br):
         message = self.msg or MESSAGES.get(br.code) or MESSAGES['default']
-        on_cancel = self._client.cancel if self._client.model in CANCEL_SUPPORTED else None
-        self.get_handler().show_message(message.format(self.device_name), on_cancel)
+        self.show_device_prompt(message.format(self.device_name))
 
     def get_pin(self, code=None):
         show_strength = True
