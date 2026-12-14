@@ -194,7 +194,13 @@ class BlockchainManager(Logger):
         filename = b.path()
         length = HEADER_SIZE * len(constants.net.CHECKPOINTS) * CHUNK_SIZE
         if not filename.exists() or filename.stat().st_size < length:
-            with open(filename, 'wb') as f:
+            # keep full chunks if they match the checkpoints. a partial chunk may have a stale tip
+            num_chunks = b.size() // CHUNK_SIZE
+            header = b.read_header(num_chunks * CHUNK_SIZE - 1)
+            if num_chunks > 0 and hash_header(header) != constants.net.CHECKPOINTS[num_chunks - 1][0]:
+                num_chunks = 0
+            with open(filename, 'r+b' if filename.exists() else 'wb') as f:
+                f.truncate(num_chunks * CHUNK_SIZE * HEADER_SIZE)
                 if length > 0:
                     f.seek(length - 1)
                     f.write(b'\x00')
