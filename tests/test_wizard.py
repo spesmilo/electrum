@@ -119,15 +119,17 @@ class ServerConnectWizardTestCase(WizardTestCase):
         v = w.resolve_next(v_init.view, d)
         self.assertEqual('proxy_config', v.view)
         self.assertFalse(self.config.cv.NETWORK_AUTO_CONNECT.is_set())
-        d_proxy = {'enabled': False}
+        d_proxy = {'enabled': False, 'user': 'alice', 'password': 'proxy-secret'}
         d.update({'proxy': d_proxy})
-        v = w.resolve_next(v.view, d)
+        with self.assertLogs('electrum.wizard', level='DEBUG') as logs:
+            v = w.resolve_next(v.view, d)
 
-        w._daemon.network.reset()
-        self.assertEqual('server_config', v.view)
-        d.update({'server': 'localhost:1:t'})
-        self.assertTrue(w.is_last_view(v.view, d))
-        v = w.resolve_next(v.view, d)
+            w._daemon.network.reset()
+            self.assertEqual('server_config', v.view)
+            d.update({'server': 'localhost:1:t'})
+            self.assertTrue(w.is_last_view(v.view, d))
+            v = w.resolve_next(v.view, d)
+        self.assertNotIn('proxy-secret', '\n'.join(logs.output))
 
         serverobj = ServerAddr.from_str_with_inference('localhost:1:t')
         self.assertTrue(w._daemon.network.run_called)

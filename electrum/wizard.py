@@ -881,29 +881,28 @@ class ServerConnectWizard(AbstractWizard):
         self._daemon = daemon
 
     def do_configure_proxy(self, wizard_data: dict):
-        proxy_settings = wizard_data['proxy']
         if not self._daemon.network:
             self._logger.debug('not configuring proxy, electrum config wants offline mode')
             return
-        self._logger.debug(f'configuring proxy: {proxy_settings!r}')
+        proxy = ProxySettings.from_dict(wizard_data['proxy'])
+        self._logger.debug(f'configuring proxy: {proxy}')
         net_params = self._daemon.network.get_parameters()
-        proxy = ProxySettings.from_dict(proxy_settings)
         net_params = net_params._replace(proxy=proxy, auto_connect=bool(wizard_data['autoconnect']))
         self._daemon.network.run_from_another_thread(self._daemon.network.set_parameters(net_params))
 
     def do_configure_server(self, wizard_data: dict):
-        self._logger.debug(f'configuring server: {wizard_data!r}')
+        autoconnect, oneserver = wizard_data['autoconnect'], wizard_data.get('one_server', False)
+        self._logger.debug(f"configuring server: server={wizard_data.get('server')!r}, {autoconnect=}, {oneserver=}")
         net_params = self._daemon.network.get_parameters()
         server = None
-        oneserver = wizard_data.get('one_server', False)
-        if not wizard_data['autoconnect']:
+        if not autoconnect:
             server = ServerAddr.from_str_with_inference(wizard_data.get('server', ''))
             if not server:
                 self._logger.warn('failed to parse server %s' % wizard_data.get('server', ''))
                 return  # Network._start() will set autoconnect and default server
         net_params = net_params._replace(
             server=server or net_params.server,
-            auto_connect=wizard_data['autoconnect'],
+            auto_connect=autoconnect,
             oneserver=oneserver,
         )
         self._daemon.network.run_from_another_thread(self._daemon.network.set_parameters(net_params))
@@ -911,8 +910,8 @@ class ServerConnectWizard(AbstractWizard):
     def do_enable_autoconnect(self, wizard_data: dict):
         # NETWORK_AUTO_CONNECT will only get explicitly set True, 'autoconnect': False means
         # the user requested manual server configuration
-        self._logger.debug(f'enabling autoconnect: {wizard_data!r}')
-        assert wizard_data.get('autoconnect'), wizard_data
+        self._logger.debug('enabling autoconnect')
+        assert wizard_data.get('autoconnect')
         if self._daemon.config.cv.NETWORK_AUTO_CONNECT.is_modifiable():
             self._daemon.config.NETWORK_AUTO_CONNECT = True
 

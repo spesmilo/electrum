@@ -271,7 +271,7 @@ class ProxySettings:
             and self.user == other.user \
             and self.password == other.password
 
-    def __str__(self):
+    def __str__(self):  # no password
         return f'{self.enabled=} {self.mode=} {self.host=} {self.port=} {self.user=}'
 
 
