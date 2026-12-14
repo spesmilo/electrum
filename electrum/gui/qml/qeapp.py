@@ -275,8 +275,8 @@ class QEAppController(BaseCrashReporter, QObject):
             return
 
         data = str(intent.getDataString())
-        self.logger.debug(f'received intent: {repr(data)}')
         scheme = str(intent.getScheme()).lower()
+        self.logger.debug(f'received intent: {scheme=}')  # might contain lnurl-w
         if scheme == BITCOIN_BIP21_URI_SCHEME \
                 or scheme == LIGHTNING_URI_SCHEME \
                 or scheme in SUPPORTED_LNURL_SCHEMES:

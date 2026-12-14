@@ -51,7 +51,7 @@ class QERequestDetails(QObject, QtEventListener):
         self._timer = None
         self._amount = None
 
-        self._lnurlData = None  # type: Optional[dict]
+        self._lnurlData = None  # type: Optional[LNURL3Data]
         self._busy = False
 
         self._timer = QTimer(self)
@@ -165,8 +165,15 @@ class QERequestDetails(QObject, QtEventListener):
         return self._req.get_bip21_URI() if self._req else ''
 
     @pyqtProperty('QVariantMap', notify=detailsChanged)
-    def lnurlData(self) -> Optional[dict]:
-        return self._lnurlData
+    def lnurlData(self) -> dict:
+        if not self._lnurlData:
+            return {}
+        return {
+            'domain': urlparse(self._lnurlData.callback_url).netloc,
+            'min_withdrawable_sat': self._lnurlData.min_withdrawable_sat,
+            'max_withdrawable_sat': self._lnurlData.max_withdrawable_sat,
+            'default_description': self._lnurlData.default_description,
+        }
 
     @pyqtProperty(bool, notify=busyChanged)
     def busy(self):
@@ -215,14 +222,7 @@ class QERequestDetails(QObject, QtEventListener):
         if resolved_pi.type == PaymentIdentifierType.LNURLW:
             lnurldata = resolved_pi.lnurl_data
             assert isinstance(lnurldata, LNURL3Data), "Expected LNURL3Data type"
-            self._lnurlData = {
-                'domain': urlparse(lnurldata.callback_url).netloc,
-                'callback_url': lnurldata.callback_url,
-                'min_withdrawable_sat': lnurldata.min_withdrawable_sat,
-                'max_withdrawable_sat': lnurldata.max_withdrawable_sat,
-                'default_description': lnurldata.default_description,
-                'k1': lnurldata.k1,
-            }
+            self._lnurlData = lnurldata
             self.needsLNURLUserInput.emit()
         else:
             raise NotImplementedError("Cannot request withdrawal for this payment identifier type")
@@ -230,12 +230,12 @@ class QERequestDetails(QObject, QtEventListener):
     @pyqtSlot(int)
     def lnurlRequestWithdrawal(self, amount_sat: int) -> None:
         assert self._lnurlData
-        self._logger.debug(f'requesting lnurlw: {repr(self._lnurlData)}')
+        self._logger.debug(f'requesting lnurlw: {self._lnurlData!r}')
 
         try:
             key = self._wallet.wallet.create_request(
                 amount_sat=amount_sat,
-                message=self._lnurlData.get('default_description', ''),
+                message=self._lnurlData.default_description,
                 exp_delay=120,
                 address=None,
             )
@@ -258,8 +258,8 @@ class QERequestDetails(QObject, QtEventListener):
         self.busyChanged.emit()
 
         coro = request_lnurl_withdraw_callback(
-            callback_url=self._lnurlData['callback_url'],
-            k1=self._lnurlData['k1'],
+            callback_url=self._lnurlData.callback_url,
+            k1=self._lnurlData.k1,
             bolt_11=b11_invoice,
         )
         try:

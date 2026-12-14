@@ -115,17 +115,29 @@ class LNURL3Data(NamedTuple):
     # or equal to minWithdrawable if the user has no choice over the amounts
     max_withdrawable_sat: int
 
+    def __repr__(self):
+        return (  # don't log secrets (k1 + full callback url)
+            f"LNURL3Data({urllib.parse.urlparse(self.callback_url).netloc}, "
+            f"default_description={self.default_description!r}, "
+            f"min_withdrawable_sat={self.min_withdrawable_sat}, "
+            f"max_withdrawable_sat={self.max_withdrawable_sat})"
+        )
+
 LNURLData = LNURL6Data | LNURL3Data
 
 
-async def _request_lnurl(url: str) -> dict:
-    """Requests payment data from a lnurl."""
+async def _request_lnurl(url: str, *, params: dict | None = None) -> dict:
+    """Sends a GET request to a lnurl service and returns its json response."""
     if not _is_url_safe_enough_for_lnurl(url):
         raise LNURLError(f"This lnurl looks unsafe. It must use 'https://' or '.onion' (found: {url[:10]}...)")
     try:
-        response_raw = await Network.async_send_http_on_proxy("get", url, timeout=10)
+        response_raw = await Network.async_send_http_on_proxy("get", url, params=params, timeout=15)
     except asyncio.TimeoutError as e:
         raise LNURLError("LNURL server did not reply in time.") from e
+    except aiohttp.client_exceptions.ClientResponseError as e:  # str(e) contains the url
+        raise LNURLError(f"LNURL server returned HTTP status {e.status}")
+    except aiohttp.client_exceptions.InvalidURL:  # str(e) is the url
+        raise LNURLError("Invalid LNURL url")
     except aiohttp.client_exceptions.ClientError as e:
         raise LNURLError(f"Client error: {e}") from e
     try:
@@ -231,23 +243,8 @@ async def request_lnurl_withdraw_callback(callback_url: str, k1: str, bolt_11: s
 
 async def callback_lnurl(url: str, params: dict) -> dict:
     """Requests an invoice from a lnurl supporting server."""
-    if not _is_url_safe_enough_for_lnurl(url):
-        raise LNURLError(f"This lnurl looks unsafe. It must use 'https://' or '.onion' (found: {url[:10]}...)")
-    try:
-        response_raw = await Network.async_send_http_on_proxy("get", url, params=params)
-    except asyncio.TimeoutError as e:
-        raise LNURLError("LNURL server did not reply in time.") from e
-    except aiohttp.client_exceptions.ClientError as e:
-        raise LNURLError(f"Client error: {e}") from e
-    try:
-        response = json.loads(response_raw)
-        _logger.debug(f"lnurl response: {response}")
-    except json.JSONDecodeError:
-        raise LNURLError(f"Invalid response from LNURL server")
-
-    status = response.get("status")
-    if status and status == "ERROR":
-        raise UntrustedLNURLError(f"LNURL request encountered an error: {response.get('reason', '<missing reason>')}")
+    response = await _request_lnurl(url, params=params)
+    _logger.debug(f"lnurl response: {response}")
     # TODO: implement LUD-09 (https://github.com/lnurl/luds/blob/luds/09.md), e.g. useful for paying offline devices
     if 'successAction' in response:
         raise LNURLError("successAction are not yet supported by Electrum.")
