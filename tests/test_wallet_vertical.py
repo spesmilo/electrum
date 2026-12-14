@@ -4889,7 +4889,7 @@ class TestWalletHistory_CacheInvalidation(ElectrumTestCase):
         # reorg: the block that mined the tx is gone
         blockchain = mock.Mock()
         blockchain.read_header.return_value = None
-        self.assertEqual({self.FUNDING_TXID}, w.adb.undo_verifications(blockchain, above_height=1000))
+        self.assertEqual({self.FUNDING_TXID}, w.adb.undo_verifications(blockchain))
         self.assertEqual((0, 1999890, 0), w.get_balance())
         utxo = w.get_utxos()[0]
         self.assertEqual(0, utxo.block_height)  # unverified, so treated as unconfirmed

@@ -61,7 +61,7 @@ class SPV(NetworkJobOnDefaultServer):
         #              can write it. (on the asyncio thread)
         #            - proofs are checked against self.blockchain (on the asyncio thread)
         self.blockchain = network.blockchain()
-        self.wallet.undo_verifications(self.blockchain, above_height=0)
+        self.wallet.undo_verifications(self.blockchain)
         NetworkJobOnDefaultServer.__init__(self, network)
 
     def _reset(self):
@@ -209,8 +209,7 @@ class SPV(NetworkJobOnDefaultServer):
         cur_chain = self.interface.blockchain()
         if cur_chain != old_chain:
             self.blockchain = cur_chain
-            above_height = cur_chain.get_height_of_last_common_block_with_chain(old_chain)
-            tx_hashes = self.wallet.undo_verifications(cur_chain, above_height=above_height)
+            tx_hashes = self.wallet.undo_verifications(cur_chain)
             for tx_hash in tx_hashes:
                 self.logger.info(f"redoing {tx_hash}")
                 self.remove_spv_proof_for_tx(tx_hash)

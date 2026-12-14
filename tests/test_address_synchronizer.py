@@ -414,7 +414,7 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         # we get the headers of the reorg
         blockchain = mock.Mock()
         blockchain.read_header.return_value = deserialize_header(bytes([1]) + bytes(79), 100)
-        self.assertEqual({txid}, self.adb.undo_verifications(blockchain, above_height=99))
+        self.assertEqual({txid}, self.adb.undo_verifications(blockchain))
         self.assertEqual({txid: 101}, self.adb.get_unverified_txs())
 
     async def test_conflicting_tx_is_added_after_reorg(self):
@@ -428,6 +428,6 @@ class TestAddressSynchronizerScripts(ElectrumTestCase):
         self.assertFalse(self._has(tx2))  # tx is still verified
         blockchain = mock.Mock()
         blockchain.read_header.return_value = deserialize_header(bytes([1]) + bytes(79), 100)
-        self.adb.undo_verifications(blockchain, above_height=99)
+        self.adb.undo_verifications(blockchain)
         self.assertTrue(self._has(tx2))
         self.assertFalse(self._has(self.tx))
