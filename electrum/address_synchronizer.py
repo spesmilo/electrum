@@ -824,20 +824,12 @@ class AddressSynchronizer(Logger, EventListener):
                     return height
         return None
 
-    def undo_verifications(self, blockchain: Blockchain, *, above_height: int) -> Set[str]:
-        '''Used by the verifier to force a re-check of existing spv proofs (e.g. when a reorg has happened)
-
-        blockchain: current chain, to re-check proofs against
-        above_height: set to 0 to re-check all proofs, or to known reorg-height if available
-        '''
+    def undo_verifications(self, blockchain: Blockchain) -> Set[str]:
+        '''Used by the verifier to re-check spv proofs against blockchain (e.g. after a reorg)'''
         txs = set()
         with self.lock:
-            self.logger.info(f"maybe undo_verifications above height {above_height}")
-            all_verified_txs = self.db.list_verified_tx().items()
-            # filter to "above_height"
-            all_verified_txs = [x for x in all_verified_txs if x[1]._height > above_height]
-            # sort: youngest (shallowest) first
-            all_verified_txs = sorted(all_verified_txs, key=lambda x: -x[1]._height)
+            # youngest (shallowest) first
+            all_verified_txs = sorted(self.db.list_verified_tx().items(), key=lambda x: -x[1]._height)
             # rm "verified" status of all txs until we find first one with valid proof for current chain
             for tx_hash, info in all_verified_txs:
                 tx_height = info._height
