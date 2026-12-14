@@ -85,6 +85,10 @@ class TestLnurl(TestCase):
         self.assertEqual('Withdraw from service', result.default_description)
         self.assertEqual(10_000, result.min_withdrawable_sat)
         self.assertEqual(100_000, result.max_withdrawable_sat)
+        # callback_url and k1 redeem the withdrawal, they must not end up in logs
+        self.assertIn('service.io', repr(result))
+        self.assertNotIn('sessionid', repr(result))
+        self.assertNotIn('abcdef1234567890', repr(result))
 
         # Test with .onion URL
         onion_response = {
