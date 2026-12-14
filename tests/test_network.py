@@ -89,10 +89,16 @@ class MockNetwork(Logger):
 
 
 class MockInterface(Interface):
-    def __init__(self, config: SimpleConfig):
+    def __init__(
+        self, config: SimpleConfig,
+        *,
+        network: MockNetwork | None = None,
+        server: ServerAddr | None = None,
+    ):
         self.config = config
-        network = MockNetwork(config)
-        super().__init__(network=network, server=ServerAddr.from_str('mock-server:50000:t'))
+        if network is None:
+            network = MockNetwork(config)
+        super().__init__(network=network, server=server or ServerAddr.from_str('mock-server:50000:t'))
         self.q = asyncio.Queue()
 
     async def get_block_header(self, height: int, *, mode: ChainResolutionMode) -> dict:
@@ -299,9 +305,9 @@ class TestHeaderChainResolution(ElectrumTestCase):
         chain = network.bc_mgr.get_best_chain()
         for name in "ABCDEFOPQ":
             chain.save_header(headers[name])
-        stuck_iface = SimpleNamespace(
-            server=ServerAddr.from_str('stuck-server:50000:t'), tip=5, tip_header=headers['F'], _blockchain=chain)
-        stuck_iface.blockchain = lambda: stuck_iface._blockchain
+        stuck_iface = MockInterface(self.config, server=ServerAddr.from_str('stuck-server:50000:t'), network=network)
+        stuck_iface.tip, stuck_iface.tip_header = 5, headers['F']
+        stuck_iface._blockchain = chain
         network.interface = stuck_iface
         network.default_server = stuck_iface.server
         # reorg: the fork G..J becomes the best chain, chain is left with O..Q
@@ -310,11 +316,12 @@ class TestHeaderChainResolution(ElectrumTestCase):
             fork.save_header(headers[name])
         self.assertEqual(fork, network.bc_mgr.get_best_chain())
         self.assertEqual((6, 8), (chain.forkpoint, chain.height()))
-        good_iface = SimpleNamespace(
-            server=ServerAddr.from_str('good-server:50000:t'), tip=9, tip_header=headers['J'], _blockchain=fork)
-        good_iface.blockchain = lambda: good_iface._blockchain
+        good_iface = MockInterface(self.config, server=ServerAddr.from_str('good-server:50000:t'), network=network)
+        good_iface.tip, good_iface.tip_header = 9, headers['J']
+        good_iface._blockchain = fork
         network.interfaces = {iface.server: iface for iface in (stuck_iface, good_iface)}
 
+        util.trigger_callback('blockchain_updated')
         await network.switch_lagging_interface()
         self.assertEqual(fork, stuck_iface.blockchain())
         self.assertEqual(good_iface, network.interface)
