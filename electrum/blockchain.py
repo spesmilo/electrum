@@ -206,16 +206,17 @@ class BlockchainManager(Logger):
         return self.blockchains[constants.net.GENESIS]
 
     def check_header(self, header: dict) -> Optional['Blockchain']:
-        """Returns the most-work Blockchain that contains header, or None.
-        Chains that fork off at greater-height-than the header also contain it, via their parent.
-        Those are never returned: callers fork from the returned chain, or assign it to an interface.
-        """
+        """Returns the most-work Blockchain that contains header, or None."""
         if type(header) is not dict:
             return None
         with self.blockchains_lock:
             chains = list(self.blockchains.values())
         for b in chains:
-            if b.check_header(header) and b.forkpoint <= header['block_height']:
+            if b.forkpoint > header['block_height']:
+                # Chains that fork off at greater-height-than the header also contain it,
+                # via their parent. In that case we want to return the parent instead!
+                continue
+            if b.check_header(header):
                 return b
         return None
 
