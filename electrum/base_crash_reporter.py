@@ -31,7 +31,7 @@ from types import TracebackType
 from .version import ELECTRUM_VERSION
 from . import constants
 from .i18n import _
-from .util import make_aiohttp_session, error_text_str_to_safe_str
+from .util import make_aiohttp_session, read_http_body, error_text_str_to_safe_str
 from .logging import describe_os_version, Logger, get_logger, get_git_version
 from .crypto import sha256
 
@@ -130,7 +130,7 @@ class BaseCrashReporter(Logger):
     async def do_post(self, proxy: 'ProxySettings', url, data) -> str:
         async with make_aiohttp_session(proxy) as session:
             async with session.post(url, data=data, raise_for_status=True) as resp:
-                return await resp.text()
+                return (await read_http_body(resp)).decode()
 
     @classmethod
     def get_traceback_info(

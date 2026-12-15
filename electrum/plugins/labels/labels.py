@@ -33,11 +33,16 @@ from electrum import util
 from electrum.plugin import BasePlugin, hook
 from electrum.crypto import aes_encrypt_with_iv, aes_decrypt_with_iv
 from electrum.i18n import _
-from electrum.util import log_exceptions, ignore_exceptions, make_aiohttp_session
+from electrum.util import log_exceptions, ignore_exceptions, make_aiohttp_session, read_http_body
 from electrum.network import Network
 
 if TYPE_CHECKING:
     from electrum.wallet import Abstract_Wallet
+
+
+# The server responds with all labels of the wallet both to a full pull and to a full push:
+# https://github.com/maran/electrum-sync-server/blob/4b68dab36de1d00577506720ec77fc85878b8eda/sync_master.go#L75-L90
+MAX_RESPONSE_SIZE = 50_000_000
 
 
 class ErrorConnectingServer(Exception):
@@ -117,7 +122,7 @@ class LabelsPlugin(BasePlugin):
         proxy = network.proxy if network else None
         async with make_aiohttp_session(proxy) as session:
             async with session.get(url) as result:
-                return await result.json()
+                return json.loads(await read_http_body(result, max_size=MAX_RESPONSE_SIZE))
 
     async def do_post(self, url = "/labels", data=None):
         url = 'https://' + self.target_host + url
@@ -125,10 +130,11 @@ class LabelsPlugin(BasePlugin):
         proxy = network.proxy if network else None
         async with make_aiohttp_session(proxy) as session:
             async with session.post(url, json=data) as result:
+                body = await read_http_body(result, max_size=MAX_RESPONSE_SIZE)
                 try:
-                    return await result.json()
+                    return json.loads(body)
                 except Exception as e:
-                    raise Exception('Could not decode: ' + await result.text()) from e
+                    raise Exception('Could not decode: ' + body.decode()) from e
 
     async def push_thread(self, wallet: 'Abstract_Wallet') -> int:
         wallet_data = self.wallets.get(wallet, None)

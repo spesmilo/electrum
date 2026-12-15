@@ -17,8 +17,8 @@ from . import util
 from .bitcoin import COIN
 from .i18n import _
 from .util import (
-    ThreadJob, make_dir, log_exceptions, OldTaskGroup, make_aiohttp_session, resource_path, EventListener,
-    event_listener, to_decimal, timestamp_to_datetime
+    ThreadJob, make_dir, log_exceptions, OldTaskGroup, make_aiohttp_session, read_http_body, resource_path,
+    EventListener, event_listener, to_decimal, timestamp_to_datetime
 )
 from .util import NetworkRetryManager
 from .network import Network
@@ -73,8 +73,7 @@ class ExchangeBase(Logger):
         async with make_aiohttp_session(proxy) as session:
             async with session.get(url) as response:
                 response.raise_for_status()
-                # set content_type to None, to disable checking MIME type
-                return await response.json(content_type=None)
+                return json.loads(await read_http_body(response, max_size=10_000_000))
 
     def name(self):
         return self.__class__.__name__

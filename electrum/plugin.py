@@ -33,7 +33,6 @@ import time
 import threading
 import sys
 import zipfile as zipfile_lib
-from urllib.parse import urlparse
 
 from typing import (NamedTuple, Any, Union, TYPE_CHECKING, Optional, Tuple,
                     Dict, Iterable, List, Sequence, Callable, TypeVar, Mapping)
@@ -47,12 +46,11 @@ from ._vendor.distutils.version import StrictVersion
 from .version import ELECTRUM_VERSION
 from .i18n import _
 from .util import (profiler, DaemonThread, UserCancelled, ThreadJob, UserFacingException, ChoiceItem,
-                   make_dir, make_aiohttp_session, make_object_immutable)
+                   make_dir, make_object_immutable)
 from . import bip32, plugins, crandom, platform
 from .simple_config import SimpleConfig
 from .logging import get_logger, Logger
 from .crypto import sha256
-from .network import Network
 from .zip_importer import MemoryZipImporter
 
 if TYPE_CHECKING:
@@ -559,22 +557,6 @@ class Plugins(DaemonThread):
         pkg_path = os.path.join(self.config.electrum_path(), 'plugins')
         make_dir(pkg_path)
         return pkg_path
-
-    async def download_external_plugin(self, url: str) -> str:
-        filename = os.path.basename(urlparse(url).path)
-        pkg_path = self.get_external_plugin_dir()
-        path = os.path.join(pkg_path, filename)
-        if os.path.exists(path):
-            raise FileExistsError(f"Plugin {filename} already exists at {path}")
-        network = Network.get_instance()
-        proxy = network.proxy if network else None
-        async with make_aiohttp_session(proxy=proxy) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    with open(path, 'wb') as fd:
-                        async for chunk in resp.content.iter_chunked(10):
-                            fd.write(chunk)
-        return path
 
     def _read_check_bytes(self, path: str, *, expected_hash: Optional[bytes] = None) -> bytes:
         # Read the file and compare the hash to expectation

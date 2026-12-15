@@ -341,8 +341,8 @@ class Notifier(SynchronizerBase):
         for url in self.watched_addresses[addr]:
             try:
                 async with make_aiohttp_session(proxy=self.network.proxy, headers=headers) as session:
-                    async with session.post(url, json=data, headers=headers) as resp:
-                        await resp.text()
+                    async with session.post(url, json=data, headers=headers):
+                        pass
             except Exception as e:
                 self.logger.info(repr(e))
             else:
