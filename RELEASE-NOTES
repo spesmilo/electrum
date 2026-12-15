@@ -1,3 +1,99 @@
+# Release 4.9.0 (December 15, 2026) (security update)
+ * Security fixes for reports received from:
+   - Anthropic OSS Scanner
+   - bybit-sec
+   - ggoldani
+   - MrHodlX
+   - Toshit
+   - tesselworksHQ
+   - Perlover
+   - Regulian
+   - 7TYPX Research
+   - tokenistq
+   - tcp-raw
+   - daothinh
+   - knorrium
+   - CedHaurus
+   - OssamaStar53
+   - maiiquynhh
+ * General:
+   - new: Electrum is now available as an arm64 binary for macOS (#11151)
+   - changed: bump minimum required CPython version to 3.11 (#11097)
+   - changed: remove some hardcoded bootstrap servers (#11326)
+   - changed: update the default Nostr relay list (#11331)
+   - fix: exchange rate: remove Bylls and BitcoinAverage, fix Bitso (#11348)
+   - fix: stop logging sensitive data (#11178, #11384)
+   - fix: cap the size of HTTP responses, so a malicious LNURL or exchange rate server cannot exhaust memory (#11396)
+ * Onchain / Wallet:
+   - changed: limit the length and character set of server banners (#11156)
+   - changed: use a script interpreter to verify generic mempool transaction input signatures (#11115)
+   - changed: limit pending server tasks, stop tolerating the server not finding a tx in some situations (#11179)
+   - changed: do not undo SPV proofs unless we have new headers (#11312, #11336)
+   - changed: cap the memory used to cache block headers while syncing with a server (#11344)
+   - fix: avoid getting stuck on a lagging server after some reorgs (#11124)
+   - fix: remove quadratic lookup when receiving history from the server (#11157)
+   - fix: stop requiring UTXOs for tx construction if there is a base tx (#11154)
+   - fix: several issues in tx batching (#11154, #11160, #11163)
+   - fix: reject transactions with duplicate inputs when parsing (#11305)
+   - fix: detect and skip already-requested SPV chunks (#11179)
+   - fix: a malicious secondary server could stall block header sync, including the main server's (#11339)
+   - fix: validate imported labels before applying changes (#11351)
+   - fix: handle out-of-bounds invoice timestamps gracefully (#11372)
+   - fix: race conditions while undoing SPV verifications (#11378)
+   - fix: stop locking a wallet UTXO for local (future) transactions (#11391)
+   - fix: add false-positive handling for "CVE-2017-12842 protection" (#11393)
+   - fix: reject partial header chunks below the last checkpoint, which skipped the checkpoint check (#11392)
+ * Qt GUI (desktop):
+   - changed: force QTextEdit fields to show plain text by default (ba6fa42)
+   - changed: split the error message in the wizard when no hardware wallet is detected (#10716)
+   - changed: AppImage: no longer default to X11 (XWayland), use native Wayland in Wayland sessions (#11389)
+   - fix: pay-to-many label was not reset when clicking "Clear" (#11302)
+   - fix: sanitize and restrict labels in the "Pay to" field (#11303)
+   - fix: crash if the user set a custom config.WALLET_PAYREQ_EXPIRY_SECONDS (#11374)
+ * QML GUI & Android:
+   - fix: crash reporter showing incorrect error cause (#11172)
+   - fix: several crashes (#11129, #11332, #11338)
+ * Text GUI (Terminal):
+   - new: beep on new transactions (d3e83df)
+ * Lightning:
+   - changed: forbid enabling trampoline forwarding without also enabling regular forwarding (#11329)
+   - fix: setting an invoice to the failed state too early in some situations (#11131)
+   - fix: abort peer connections after a timeout (#11323)
+   - fix: save channel state before re-sending revoke_and_ack (#11324)
+   - fix: disconnect from the peer if a revoke_and_ack is received while none is pending (#11334)
+   - fix: also consider pending uncommitted HTLCs during collaborative close (#11371)
+   - fix: an LNURL server could redirect the wallet to plain http addresses (#11395)
+ * Submarine swaps:
+   - changed: persist that the preimage was revealed on-chain, to keep claiming close to the timeout (#11358)
+   - fix: allow for fee estimate noise in the prepayment sanity check (#11369)
+ * Plugins:
+   - changed: bitbox02: some pairing check errors are now displayed to the user (#11171)
+   - removed: safe_t, digitalbitbox plugins (#11310)
+   - removed: watchtower plugin (#11317)
+   - changed: bitbox02: update to version 8.0.0 (#11352)
+   - fix: nwc: keep budget reserved until all HTLCs are resolved (#11357)
+   - fix: trezor: multisig is_mine/change detection for newer firmware (#11180)
+   - fix: catch exceptions occurring when enabling a plugin (#11182)
+   - fix: psbt_nostr: escape HTML in tx labels, limit label length (#11314, #11315)
+   - fix: ledger: handle testnet4 correctly (#11341)
+ * Contrib:
+   - changed: AppImage: bump base image to Debian 12 (#11097)
+   - changed: binaries: bump bundled CPython to 3.14 (#11097, #11166)
+   - changed: macOS: remove Homebrew, bump Qt to 6.9, refactor signing tools (#11151)
+   - changed: sdist: source tarballs are now named in lowercase, to conform to PEP 625 (#11386)
+   - fix: harden freeze_containers_distro.sh against untrusted webserver input (#11167)
+ * Builds/binaries:
+   - new minimum OS requirements:
+     - macOS: 12 "Monterey"
+     - Linux AppImage: x86_64, glibc 2.36 ("debian 12"-equivalent)
+ * Dependencies:
+   - changed: Android: remove pyparsing (#11097)
+   - changed: Android: Gradle dependencies are now hash-pinned (#11166)
+   - changed: electrum-aionostr: bump to the newly released version 0.2.0 (#11385)
+   - changed: require aiohttp >= 3.12 (#11395)
+   - changed: rebase our python-for-android fork onto kivy upstream (#11166)
+
+
 # Release 4.8.4 - "15th Anniversary Edition :)" (November 6, 2026) (security update)
  * Security fixes for reports received from:
    - Felipe Knorr Kuhn (knorrium)
