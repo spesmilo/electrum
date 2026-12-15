@@ -726,7 +726,7 @@ def is_taproot_address(addr: str, *, net=None) -> bool:
         witver, witprog = segwit_addr.decode_segwit_address(net.SEGWIT_HRP, addr)
     except Exception as e:
         return False
-    return witver == 1
+    return witver == 1 and len(witprog) == 32
 
 
 def is_b58_address(addr: str, *, net=None) -> bool:
