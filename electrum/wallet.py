@@ -3810,19 +3810,16 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         name = sweep_info.name
         # outputs = [] will send coins to a change address
         tx = self.make_unsigned_transaction(
+            coins=[],  # must not hold a coin of ours
             inputs=[txin],
             outputs=[],
             fee_policy=FixedFeePolicy(0),
             spend_ln_reserve=True,  # a sweep
         )
-        try:
-            self.adb.add_transaction(tx)
-        except Exception as e:
-            self.logger.info(f'could not add future tx: {name}. prevout: {prevout} {str(e)}')
-            return
-        self.logger.info(f'added future tx: {name}. prevout: {prevout}')
-        util.trigger_callback('wallet_updated', self)
-        self.adb.set_future_tx(tx.txid(), wanted_height=wanted_height)
+        if self.adb.add_transaction(tx):
+            self.logger.info(f'added future tx: {name}. prevout: {prevout}')
+            util.trigger_callback('wallet_updated', self)
+            self.adb.set_future_tx(tx.txid(), wanted_height=wanted_height)
 
     def export_history_to_file(self, *, fx: Optional['FxThread'], file_path: str, is_csv: bool):
         """Create a file containing the wallet history in either json or csv format, e.g. for bookkeeping."""
