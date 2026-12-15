@@ -14,8 +14,8 @@ certifi==2026.10.23 \
     --hash=sha256:a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd
 dnspython==2.4.2 \
     --hash=sha256:8dcfae8c7460a2f84b4072e26f1c9f4101ca20c071649cb7c34e8b6a93d58984
-electrum-aionostr==0.1.0 \
-    --hash=sha256:3774f8e8312388272e10851a869c9f4d3d4a54d8d564851c36e2dc40297bec84
+electrum-aionostr==0.2.0 \
+    --hash=sha256:2b98edffa1a049c6574b383263bc7193ee37534bb236a96b1ec62fa7828f21e0
 electrum-ecc==0.0.8 \
     --hash=sha256:94869a77de28ee79b7f7e974af5c20b392b949905880a8b26504e28202644106
 frozenlist==1.8.0 \

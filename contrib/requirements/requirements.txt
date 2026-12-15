@@ -6,7 +6,7 @@ aiohttp_socks>=0.9.2
 certifi>=2026.10.19
 jsonpatch
 electrum_ecc>=0.0.4,<0.1
-electrum_aionostr>=0.1.0,<0.2
+electrum_aionostr>=0.1.0,<0.3
 
 # Note that we also need the dnspython[DNSSEC] extra which pulls in cryptography,
 # but as that is not pure-python it cannot be listed in this file!
