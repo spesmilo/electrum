@@ -42,7 +42,7 @@ from electrum.mnemonic import Mnemonic, calc_seed_type, is_any_2fa_seed_type
 from electrum.wallet import Multisig_Wallet, Deterministic_Wallet
 from electrum.i18n import _
 from electrum.plugin import BasePlugin, hook
-from electrum.util import NotEnoughFunds, UserFacingException, error_text_str_to_safe_str
+from electrum.util import NotEnoughFunds, UserFacingException, error_text_str_to_safe_str, read_http_body
 from electrum.network import Network
 from electrum.logging import Logger
 from electrum.keystore import KeyStore
@@ -137,17 +137,18 @@ class TrustedCoinCosignerClient(Logger):
         Logger.__init__(self)
 
     async def handle_response(self, resp: ClientResponse):
+        body = await read_http_body(resp)
         if resp.status != 200:
             try:
-                r = await resp.json()
+                r = json.loads(body)
                 message = r['message']
             except Exception:
-                message = await resp.text()
+                message = body.decode()
             raise TrustedCoinException(message, status_code=resp.status)
         try:
-            return await resp.json()
+            return json.loads(body)
         except Exception:
-            return await resp.text()
+            return body.decode()
 
     def send_request(self, method, relative_url, data=None, *, timeout=None):
         network = Network.get_instance()
