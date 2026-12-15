@@ -1099,8 +1099,15 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if self.tray:
             # note: don't include balance in systray tooltip, as some OSes persist tooltips,
             #       hence "leaking" the wallet balance (see #5665)
+            # note: on macOS, each setToolTip call can pop the tooltip up on screen,
+            #       over other apps, even while the window is minimized. Keep it static there.
             name_and_version = self.get_app_name_and_version_str()
-            self.tray.setToolTip(f"{name_and_version} ({network_text})")
+            if sys.platform == 'darwin':
+                tooltip = name_and_version
+            else:
+                tooltip = f"{name_and_version} ({network_text})"
+            if self.tray.toolTip() != tooltip:
+                self.tray.setToolTip(tooltip)
         self.balance_label.setText(balance_text or network_text)
         if self.status_button:
             self.status_button.setIcon(icon)
