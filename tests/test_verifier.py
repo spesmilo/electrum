@@ -119,10 +119,10 @@ class TestVerifier_inner_node_is_valid_tx_but_proof_is_honest(ElectrumTestCase):
             fake_mbranch = [fake_branch_node] + interface.merkle_branch(3)
             # inner node looks like valid tx (due to attack!), so without knowing tree_depth, raise:
             with self.assertRaises(InnerNodeOfSpvProofIsValidTx):
-                header['merkle_root'], SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos)
+                SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos)
             # if we know tree_depth the true tree_depth, also raise:
             with self.assertRaises(MerkleVerificationFailure):
-                header['merkle_root'], SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos, trusted_tree_depth=2)
+                SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos, trusted_tree_depth=2)
             # if we mistakenly trusted the forged tree_depth, then the attack would succeed:
             self.assertEqual(header['merkle_root'], SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos, trusted_tree_depth=len(fake_mbranch)))
             # if we don't know tree_depth, we can learn it from the network:
