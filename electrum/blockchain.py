@@ -393,10 +393,12 @@ class Blockchain(Logger):
             raise InvalidHeader(f"insufficient proof of work: {pow_hash_as_num} vs target {target}")
 
     def verify_chunk(self, index: int, data: bytes) -> None:
-        num = len(data) // HEADER_SIZE
         start_height = index * CHUNK_SIZE
+        if index < len(self.checkpoints) and len(data) != CHUNK_SIZE * HEADER_SIZE:
+            raise InvalidHeader(f"partial chunk in checkpoint region: {start_height=}. num_bytes={len(data)}")
         prev_hash = self.get_hash(start_height - 1)
         target = self.get_target(index-1)
+        num = len(data) // HEADER_SIZE
         for i in range(num):
             height = start_height + i
             try:
