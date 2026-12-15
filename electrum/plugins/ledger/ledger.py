@@ -14,19 +14,20 @@ from electrum.bip32 import BIP32Node, convert_bip32_intpath_to_strpath, normaliz
 from electrum.bitcoin import EncodeBase58Check, is_b58_address, is_segwit_script_type, var_int
 from electrum.crypto import hash_160
 from electrum.i18n import _
-from electrum.keystore import Hardware_KeyStore
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.logging import get_logger
-from electrum.plugin import Device, runs_in_hwd_thread
+from electrum.plugin import runs_in_hwd_thread, DeviceTransport, HardwareClientFeature
 from electrum.transaction import PartialTransaction, Transaction, PartialTxInput
 from electrum.util import bfh, UserFacingException, versiontuple
 from electrum.wallet import Standard_Wallet
 
-from electrum.hw_wallet import HardwareClientBase, HW_PluginBase
+from electrum.hw_wallet import HardwareClientBase, HW_PluginBase, with_paired_device
 from electrum.hw_wallet.plugin import is_any_tx_output_on_change_branch, validate_op_return_output, LibraryFoundButUnusable
 from electrum.hw_wallet.plugin import HardwareClientDummy
 
 if TYPE_CHECKING:
-    from electrum.plugin import DeviceInfo
+    from electrum.hw_wallet import HardwareHandlerBase
+    from electrum.plugin import Device, DeviceInfo
     from electrum.wizard import NewWalletWizard
 
 _logger = get_logger(__name__)
@@ -39,13 +40,28 @@ try:
     from ledger_bitcoin.key import KeyOriginInfo
     from ledgercomm.interfaces.hid_device import HID
 
+    # ledgercomm tolerates a missing hidapi, but the devices are opened with it
+    import hid  # noqa: F401
+
     # legacy imports
-    import hid
     from ledger_bitcoin.btchip.btchipComm import HIDDongleHIDAPI
     from ledger_bitcoin.btchip.btchip import btchip
     from ledger_bitcoin.btchip.btchipUtils import compress_public_key
     from ledger_bitcoin.btchip.bitcoinTransaction import bitcoinTransaction
     from ledger_bitcoin.btchip.btchipException import BTChipException
+
+    class _OpenedHID(HID):
+        """ledgercomm's HID interface on a hid device the handler has opened already."""
+        def __init__(self, hid_device):
+            super().__init__()
+            self.device = hid_device
+            self.device.set_nonblocking(True)
+
+        def open(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.device.close()
 
     LEDGER_BITCOIN = True
 except ImportError as e:
@@ -308,44 +324,157 @@ def get_chain() -> 'Chain':
         raise ValueError("Unsupported network")
 
 
-class Ledger_Client(HardwareClientBase, ABC):
+class Ledger_Client(HardwareClientBase):
+    """Doesn't connect when it is created: pair() opens the device when it is first used, and
+    picks the implementation that fits the version of the Bitcoin app."""
+    feature_flags = HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION
+
+    def __init__(self, *, plugin: 'LedgerPlugin', device: 'Device'):
+        HardwareClientBase.__init__(self, plugin=plugin, device=device)
+        # not connected yet: pair() connects when the device is first used
+        self._client_impl = None  # type: Optional[Ledger_ClientImpl]
+
+    def client_impl(self) -> Optional['Ledger_ClientImpl']:
+        return self._client_impl
+
+    def is_paired(self) -> bool:
+        return self._client_impl is not None
+
+    @runs_in_hwd_thread
+    def pair(self):
+        # Connect: open the device through the handler (on Android, that asks the user for permission),
+        # and pick the implementation based on the version of the Bitcoin app.
+        if self._client_impl is not None:
+            return
+        handler = self.get_handler()
+        if handler is None:
+            _logger.error('cannot open the device without a handler')
+            return
+        self.transport_handle = handler.open_hid_device(self.device)
+        try:
+            transport = ledger_bitcoin.TransportClient('hid', hid=_OpenedHID(self.transport_handle))
+            try:
+                cl = ledger_bitcoin.createClient(transport, chain=get_chain())
+            except (ledger_bitcoin.exception.errors.InsNotSupportedError,
+                    ledger_bitcoin.exception.errors.ClaNotSupportedError) as e:
+                # This can happen on very old versions.
+                # E.g. with a "nano s", with bitcoin app 1.1.10, SE 1.3.1, MCU 1.0,
+                #      - on machine one, ghost43 got InsNotSupportedError
+                #      - on machine two, thomasv got ClaNotSupportedError
+                #      unclear why the different exceptions, ledger_bitcoin version 0.2.1 in both cases
+                _logger.info(f"ledger_bitcoin.createClient() got exc: {e}. falling back to old plugin.")
+                cl = None
+            if isinstance(cl, ledger_bitcoin.client.NewClient):
+                _logger.debug(f"Ledger_Client.pair(). creating NewClient for {self.device=}.")
+                self._client_impl = Ledger_Client_New(self, transport)
+            else:
+                _logger.debug(f"Ledger_Client.pair(). creating LegacyClient for {self.device=}.")
+                self._client_impl = Ledger_Client_Legacy(self, self.transport_handle)
+        except BaseException:
+            self.transport_handle.close()
+            raise
+
+    def is_pairable(self) -> bool:
+        return True
+
+    def is_initialized(self) -> bool:
+        return True
+
+    @runs_in_hwd_thread
+    def close(self):
+        if self._client_impl is not None:
+            self._client_impl.close()  # closes the transport handle it talks over
+            self._client_impl = self.transport_handle = None
+
+    def device_model_name(self) -> Optional[str]:
+        return LedgerPlugin.device_name_from_product_key(self.device.product_key)
+
+    @runs_in_hwd_thread
+    def has_usable_connection_with_device(self) -> bool:
+        if not self.is_paired():
+            return True  # nothing to test before connecting, and testing must not connect
+        return self._client_impl.has_usable_connection_with_device()
+
+    @runs_in_hwd_thread
+    @test_pin_unlocked
+    def get_soft_device_id(self, *, avoid_pairing: bool = False) -> Optional[str]:
+        if not self.is_paired():
+            if avoid_pairing or self.get_handler() is None:
+                # Can't connect without the handler. This happens when listing the devices.
+                return None
+            self.pair()
+        return self._client_impl.get_soft_device_id()
+
+    @runs_in_hwd_thread
+    @test_pin_unlocked
+    @with_paired_device
+    def get_xpub(self, bip32_path: str, xtype) -> str:
+        return self._client_impl.get_xpub(bip32_path, xtype)
+
+    @runs_in_hwd_thread
+    @test_pin_unlocked
+    @with_paired_device
+    def request_root_fingerprint_from_device(self) -> str:
+        return self._client_impl.request_root_fingerprint_from_device()
+
+    @runs_in_hwd_thread
+    @test_pin_unlocked
+    @with_paired_device
+    def get_master_fingerprint(self) -> bytes:
+        return self._client_impl.get_master_fingerprint()
+
+    @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
+    def show_address(self, address_path: str, txin_type: str):
+        return self._client_impl.show_address(address_path, txin_type)
+
+    @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
+    def sign_transaction(self, keystore: Hardware_KeyStore, tx: PartialTransaction, password: str):
+        return self._client_impl.sign_transaction(keystore, tx, password)
+
+    @runs_in_hwd_thread
+    @with_paired_device(do_pair=False)
+    def sign_message(
+            self,
+            address_path: str,
+            message: str,
+            password,
+            *,
+            script_type: Optional[str] = None,
+    ) -> bytes:
+        return self._client_impl.sign_message(address_path, message, password, script_type=script_type)
+
+
+class Ledger_ClientImpl(ABC):
+    """Talks to the Bitcoin app on the connected device of a Ledger_Client."""
     is_legacy: bool
 
-    @staticmethod
-    def construct_new(
-        *args, device: Device, plugin: 'LedgerPlugin', **kwargs,
-    ) -> Union['Ledger_Client', HardwareClientDummy]:
-        """The 'real' constructor, that automatically decides which subclass to use."""
-        if LedgerPlugin.is_hw1(device.product_key):
-            return HardwareClientDummy(
-                plugin=plugin,
-                error_text="ledger hw.1 devices are no longer supported",
-            )
-        # for nano S or newer hw, decide which client impl to use based on software/firmware version:
-        hid_device = HID()
-        hid_device.path = device.path
-        hid_device.open()
-        transport = ledger_bitcoin.TransportClient('hid', hid=hid_device)
-        try:
-            cl = ledger_bitcoin.createClient(transport, chain=get_chain())
-        except (ledger_bitcoin.exception.errors.InsNotSupportedError,
-                ledger_bitcoin.exception.errors.ClaNotSupportedError) as e:
-            # This can happen on very old versions.
-            # E.g. with a "nano s", with bitcoin app 1.1.10, SE 1.3.1, MCU 1.0,
-            #      - on machine one, ghost43 got InsNotSupportedError
-            #      - on machine two, thomasv got ClaNotSupportedError
-            #      unclear why the different exceptions, ledger_bitcoin version 0.2.1 in both cases
-            _logger.info(f"ledger_bitcoin.createClient() got exc: {e}. falling back to old plugin.")
-            cl = None
-        if isinstance(cl, ledger_bitcoin.client.NewClient):
-            _logger.debug(f"Ledger_Client.construct_new(). creating NewClient for {device=}.")
-            return Ledger_Client_New(hid_device, *args, plugin=plugin, **kwargs)
-        else:
-            _logger.debug(f"Ledger_Client.construct_new(). creating LegacyClient for {device=}.")
-            return Ledger_Client_Legacy(hid_device, *args, plugin=plugin, **kwargs)
+    def __init__(self, hw_client: Ledger_Client):
+        self.hw_client = hw_client
 
-    def __init__(self, *, plugin: HW_PluginBase):
-        HardwareClientBase.__init__(self, plugin=plugin)
+    def get_handler(self) -> Optional['HardwareHandlerBase']:
+        return self.hw_client.get_handler()
+
+    @abstractmethod
+    def close(self):
+        pass
+
+    @abstractmethod
+    def has_usable_connection_with_device(self) -> bool:
+        pass
+
+    @abstractmethod
+    def get_soft_device_id(self) -> Optional[str]:
+        pass
+
+    @abstractmethod
+    def get_xpub(self, bip32_path: str, xtype) -> str:
+        pass
+
+    @abstractmethod
+    def request_root_fingerprint_from_device(self) -> str:
+        pass
 
     @abstractmethod
     def get_master_fingerprint(self) -> bytes:
@@ -371,24 +500,16 @@ class Ledger_Client(HardwareClientBase, ABC):
         pass
 
 
-class Ledger_Client_Legacy(Ledger_Client):
+class Ledger_Client_Legacy(Ledger_ClientImpl):
     """Client based on the bitchip library, targeting versions 2.0.* and below."""
     is_legacy = True
 
-    def __init__(self, hidDevice: 'HID', *, product_key: Tuple[int, int],
-                 plugin: HW_PluginBase):
-        Ledger_Client.__init__(self, plugin=plugin)
-
-        # Hack, we close the old object and instantiate a new one
-        hidDevice.close()
-        dev = hid.device()
-        dev.open_path(hidDevice.path)
-        dev.set_nonblocking(True)
-        self.dongleObject = btchip(HIDDongleHIDAPI(dev, True, False))
+    def __init__(self, hw_client: Ledger_Client, hid_device):
+        Ledger_ClientImpl.__init__(self, hw_client)
+        self.dongleObject = btchip(HIDDongleHIDAPI(hid_device, True, False))
 
         self.signing = False
 
-        self._product_key = product_key
         self._soft_device_id = None
 
     def _get_master_fingerprint(self) -> bytes:
@@ -416,9 +537,6 @@ class Ledger_Client_Legacy(Ledger_Client):
         nodeData = self.dongleObject.getWalletPublicKey(bip32_path)
         return hash_160(compress_public_key(nodeData['publicKey']))[0:4]
 
-    def is_pairable(self):
-        return True
-
     def set_and_unset_signing(func):
         """Function decorator to set and unset self.signing."""
         def wrapper(self, *args, **kwargs):
@@ -432,7 +550,7 @@ class Ledger_Client_Legacy(Ledger_Client):
     def give_error(self, message: str | BaseException):
         _logger.info(message)
         if not self.signing:
-            self.handler.show_error(str(message))
+            self.get_handler().show_error(str(message))
         else:
             self.signing = False
         raise UserFacingException(message)
@@ -441,23 +559,11 @@ class Ledger_Client_Legacy(Ledger_Client):
     def close(self):
         self.dongleObject.dongle.close()
 
-    def is_initialized(self):
-        return True
-
     @runs_in_hwd_thread
     def get_soft_device_id(self):
         if self._soft_device_id is None:
-            # modern ledger can provide xpub without user interaction
-            # (hw1 would prompt for PIN)
-            if not self.is_hw1():
-                self._soft_device_id = self._get_master_fingerprint().hex()
+            self._soft_device_id = self._get_master_fingerprint().hex()
         return self._soft_device_id
-
-    def is_hw1(self) -> bool:
-        return LedgerPlugin.is_hw1(self._product_key)
-
-    def device_model_name(self):
-        return LedgerPlugin.device_name_from_product_key(self._product_key)
 
     @runs_in_hwd_thread
     def request_root_fingerprint_from_device(self) -> str:
@@ -484,7 +590,6 @@ class Ledger_Client_Legacy(Ledger_Client):
         # it manually from the previous node
         # This only happens once so it's bearable
         # self.get_client() # prompt for the PIN before displaying the dialog if necessary
-        # self.handler.show_message("Computing master public key")
         if xtype in ['p2wpkh', 'p2wsh'] and not self.supports_native_segwit():
             raise UserFacingException(MSG_NEEDS_FW_UPDATE_SEGWIT)
         if xtype in ['p2wpkh-p2sh', 'p2wsh-p2sh'] and not self.supports_segwit():
@@ -554,7 +659,7 @@ class Ledger_Client_Legacy(Ledger_Client):
         self.segwitTrustedInputs = versiontuple(firmware) >= versiontuple(SEGWIT_TRUSTEDINPUTS)
 
     def password_dialog(self, msg=None):
-        response = self.handler.get_word(msg)
+        response = self.get_handler().get_word(msg)
         if response is None:
             return False, None, None
         return True, response, response
@@ -563,7 +668,8 @@ class Ledger_Client_Legacy(Ledger_Client):
     @test_pin_unlocked
     @set_and_unset_signing
     def show_address(self, address_path: str, txin_type: str):
-        self.handler.show_message(_("Showing address ..."))
+        handler = self.get_handler()
+        handler.show_message(_("Showing address ..."))
         segwit = is_segwit_script_type(txin_type)
         segwitNative = txin_type == 'p2wpkh'
         try:
@@ -574,23 +680,24 @@ class Ledger_Client_Legacy(Ledger_Client):
             elif e.sw == 0x6982:
                 raise  # pin lock. decorator will catch it
             elif e.sw == 0x6b00:  # hw.1 raises this
-                self.handler.show_error('{}\n{}\n{}'.format(
+                handler.show_error('{}\n{}\n{}'.format(
                     _('Error showing address') + ':',
                     e,
                     _('Your device might not have support for this functionality.')))
             else:
                 _logger.exception('')
-                self.handler.show_error(str(e))
+                handler.show_error(str(e))
         except BaseException as e:
             _logger.exception('')
-            self.handler.show_error(str(e))
+            handler.show_error(str(e))
         finally:
-            self.handler.finished()
+            handler.finished()
 
     @runs_in_hwd_thread
     @test_pin_unlocked
     @set_and_unset_signing
     def sign_transaction(self, keystore: Hardware_KeyStore, tx: PartialTransaction, password: str):
+        handler = self.get_handler()
         if tx.is_complete():
             return
 
@@ -679,7 +786,7 @@ class Ledger_Client_Legacy(Ledger_Client):
         try:
             # Get trusted inputs from the original transactions
             for input_idx, utxo in enumerate(inputs):
-                self.handler.show_message(_("Preparing transaction inputs...") + f" (phase1, {input_idx}/{len(inputs)})")
+                handler.show_message(_("Preparing transaction inputs...") + f" (phase1, {input_idx}/{len(inputs)})")
                 sequence = int.to_bytes(utxo[5], length=4, byteorder="little", signed=False).hex()
                 if segwitTransaction and not self.supports_segwit_trustedInputs():
                     tmp = bfh(utxo[3])[::-1]
@@ -704,7 +811,7 @@ class Ledger_Client_Legacy(Ledger_Client):
                     chipInputs.append({'value': tmp, 'sequence': sequence})
                     redeemScripts.append(bfh(utxo[2]))
 
-            self.handler.show_message(_("Confirm Transaction on your Ledger device..."))
+            handler.show_message(_("Confirm Transaction on your Ledger device..."))
             # Sign all inputs
             firstTransaction = True
             inputIndex = 0
@@ -715,7 +822,7 @@ class Ledger_Client_Legacy(Ledger_Client):
                 # as we only care about the alternateEncoding==True branch
                 outputData = self.dongleObject.finalizeInput(b'', 0, 0, changePath, bfh(rawTx))
                 while inputIndex < len(inputs):
-                    self.handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
+                    handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
                     singleInput = [chipInputs[inputIndex]]
                     self.dongleObject.startUntrustedTransaction(False, 0,
                                                                 singleInput, redeemScripts[inputIndex], version=tx.version)
@@ -728,7 +835,7 @@ class Ledger_Client_Legacy(Ledger_Client):
                     inputIndex = inputIndex + 1
             else:
                 while inputIndex < len(inputs):
-                    self.handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
+                    handler.show_message(_("Signing transaction...") + f" (phase2, {inputIndex}/{len(inputs)})")
                     self.dongleObject.startUntrustedTransaction(firstTransaction, inputIndex, chipInputs, redeemScripts[inputIndex], version=tx.version)
                     # we don't set meaningful outputAddress, amount and fees
                     # as we only care about the alternateEncoding==True branch
@@ -743,7 +850,7 @@ class Ledger_Client_Legacy(Ledger_Client):
                     inputIndex = inputIndex + 1
                     firstTransaction = False
         except UserWarning:
-            self.handler.show_error(_('Cancelled by user'))
+            handler.show_error(_('Cancelled by user'))
             return
         except BTChipException as e:
             if e.sw in (0x6985, 0x6d00):  # cancelled by user
@@ -757,7 +864,7 @@ class Ledger_Client_Legacy(Ledger_Client):
             _logger.exception('')
             self.give_error(e)
         finally:
-            self.handler.finished()
+            handler.finished()
 
     @runs_in_hwd_thread
     @test_pin_unlocked
@@ -770,10 +877,11 @@ class Ledger_Client_Legacy(Ledger_Client):
             *,
             script_type: Optional[str] = None,
     ) -> bytes:
+        handler = self.get_handler()
         message = message.encode('utf8')
         message_hash = hashlib.sha256(message).hexdigest().upper()
 
-        self.handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
+        handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
         try:
             info = self.dongleObject.signMessagePrepare(address_path, message)
             pin = ""
@@ -790,12 +898,12 @@ class Ledger_Client_Legacy(Ledger_Client):
             else:
                 self.give_error(e)
         except UserWarning:
-            self.handler.show_error(_('Cancelled by user'))
+            handler.show_error(_('Cancelled by user'))
             return b''
         except Exception as e:
             self.give_error(e)
         finally:
-            self.handler.finished()
+            handler.finished()
         # Parse the ASN.1 signature
         rLength = signature[3]
         r = signature[4: 4 + rLength]
@@ -814,19 +922,15 @@ class Ledger_Client_Legacy(Ledger_Client):
         return bytes([27 + 4 + (signature[0] & 0x01)]) + r_padded + s_padded
 
 
-class Ledger_Client_New(Ledger_Client):
+class Ledger_Client_New(Ledger_ClientImpl):
     """Client based on the ledger_bitcoin library, targeting versions 2.1.* and above."""
 
     is_legacy = False
 
-    def __init__(self, hidDevice: 'HID', *, product_key: Tuple[int, int],
-                 plugin: HW_PluginBase):
-        Ledger_Client.__init__(self, plugin=plugin)
-
-        transport = ledger_bitcoin.TransportClient('hid', hid=hidDevice)
+    def __init__(self, hw_client: Ledger_Client, transport: 'ledger_bitcoin.TransportClient'):
+        Ledger_ClientImpl.__init__(self, hw_client)
         self.client = ledger_bitcoin.client.NewClient(transport, get_chain())
 
-        self._product_key = product_key
         self._soft_device_id = None
 
         self.master_fingerprint = None
@@ -834,24 +938,15 @@ class Ledger_Client_New(Ledger_Client):
         self._known_xpubs: Dict[str, str] = {}  # path ==> xpub
         self._registered_policies: Dict[bytes, bytes] = {}  # wallet id => wallet hmac
 
-    def is_pairable(self):
-        return True
-
     @runs_in_hwd_thread
     def close(self):
         self.client.stop()
-
-    def is_initialized(self):
-        return True
 
     @runs_in_hwd_thread
     def get_soft_device_id(self):
         if self._soft_device_id is None:
             self._soft_device_id = self.request_root_fingerprint_from_device()
         return self._soft_device_id
-
-    def device_model_name(self):
-        return LedgerPlugin.device_name_from_product_key(self._product_key)
 
     @runs_in_hwd_thread
     def has_usable_connection_with_device(self):
@@ -957,7 +1052,7 @@ class Ledger_Client_New(Ledger_Client):
         return WalletPolicy(name, descriptor_template, [key_info])
 
     def password_dialog(self, msg=None):
-        response = self.handler.get_word(msg)
+        response = self.get_handler().get_word(msg)
         if response is None:
             return False, None, None
         return True, response, response
@@ -974,8 +1069,9 @@ class Ledger_Client_New(Ledger_Client):
     @runs_in_hwd_thread
     @test_pin_unlocked
     def show_address(self, address_path: str, txin_type: str):
+        handler = self.get_handler()
         client_ledger = self.client
-        self.handler.show_message(_("Showing address ..."))
+        handler.show_message(_("Showing address ..."))
 
         # TODO: generalize for multisignature
 
@@ -994,13 +1090,14 @@ class Ledger_Client_New(Ledger_Client):
             pass  # cancelled by user
         except BaseException as e:
             _logger.exception('Error while showing an address')
-            self.handler.show_error(str(e))
+            handler.show_error(str(e))
         finally:
-            self.handler.finished()
+            handler.finished()
 
     @runs_in_hwd_thread
     @test_pin_unlocked
     def sign_transaction(self, keystore: Hardware_KeyStore, tx: PartialTransaction, password: str):
+        handler = self.get_handler()
         if tx.is_complete():
             return
 
@@ -1158,7 +1255,7 @@ class Ledger_Client_New(Ledger_Client):
                         if key == psbt_in.tap_internal_key and origin.fingerprint == master_fp:
                             process_origin(origin)
 
-            self.handler.show_message(_("Confirm Transaction on your Ledger device..."))
+            handler.show_message(_("Confirm Transaction on your Ledger device..."))
 
             if len(wallets) == 0:
                 # Could not find a WalletPolicy to sign with
@@ -1174,9 +1271,9 @@ class Ledger_Client_New(Ledger_Client):
             pass  # cancelled by user
         except BaseException as e:
             _logger.exception('Error while signing')
-            self.handler.show_error(str(e))
+            handler.show_error(str(e))
         finally:
-            self.handler.finished()
+            handler.finished()
 
     @runs_in_hwd_thread
     @test_pin_unlocked
@@ -1188,10 +1285,11 @@ class Ledger_Client_New(Ledger_Client):
             *,
             script_type: Optional[str] = None,
     ) -> bytes:
+        handler = self.get_handler()
         message = message.encode('utf8')
         message_hash = hashlib.sha256(message).hexdigest().upper()
         # prompt for the PIN before displaying the dialog if necessary
-        self.handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
+        handler.show_message("Signing message ...\r\nMessage hash: " + message_hash)
 
         result = b''
         try:
@@ -1201,9 +1299,9 @@ class Ledger_Client_New(Ledger_Client):
             pass  # cancelled by user
         except BaseException as e:
             _logger.exception('')
-            self.handler.show_error(str(e))
+            handler.show_error(str(e))
         finally:
-            self.handler.finished()
+            handler.finished()
 
         return result
 
@@ -1212,7 +1310,7 @@ class Ledger_KeyStore(Hardware_KeyStore):
     """Ledger keystore. Targets all versions, will have different behavior with different clients."""
 
     hw_type = 'ledger'
-    device = 'Ledger'
+    device_name = 'Ledger'
 
     plugin: 'LedgerPlugin'
 
@@ -1231,7 +1329,8 @@ class Ledger_KeyStore(Hardware_KeyStore):
         return client
 
     def decrypt_message(self, pubkey, message, password):
-        raise UserFacingException(_('Encryption and decryption are currently not supported for {}').format(self.device))
+        raise UserFacingException(
+            _('Encryption and decryption are currently not supported for {}').format(self.device_name))
 
     def sign_message(self, sequence, *args, **kwargs):
         address_path = self.get_derivation_prefix() + "/%d/%d" % sequence
@@ -1278,6 +1377,9 @@ class LedgerPlugin(HW_PluginBase):
 
     SUPPORTED_XTYPES = ('standard', 'p2wpkh-p2sh', 'p2wpkh', 'p2wsh-p2sh', 'p2wsh')
 
+    icon_unpaired = "ledger_unpaired.png"
+    icon_paired = "ledger.png"
+
     def __init__(self, parent, config, name):
         HW_PluginBase.__init__(self, parent, config, name)
         self.libraries_available = self.check_libraries_available()
@@ -1285,7 +1387,7 @@ class LedgerPlugin(HW_PluginBase):
             _logger.info("Library unavailable")
             return
         # to support legacy devices and legacy firmwares
-        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self)
+        self.device_manager().register_devices(self.DEVICE_IDS, plugin=self, transport=DeviceTransport.USB_HID)
         # to support modern firmware
         self.device_manager().register_vendor_ids(self.VENDOR_IDS, plugin=self)
 
@@ -1338,15 +1440,16 @@ class LedgerPlugin(HW_PluginBase):
         # give up
         return False, None
 
-    def can_recognize_device(self, device: Device) -> bool:
+    def can_recognize_device(self, device: 'Device') -> bool:
         can_recognize = self._recognize_device(device.product_key)[0]
         if can_recognize:
-            # Do a further check, duplicated from:
+            # Do a further check, based on:
             # https://github.com/LedgerHQ/ledgercomm/blob/bc5ada865980cb63c2b9b71a916e01f2f8e53716/ledgercomm/interfaces/hid_device.py#L79-L82
             # Modern ledger devices can have multiple interfaces picked up by hid, only one of which is usable by us.
             # If we try communicating with the wrong one, we might not get a reply and block forever.
+            # Unlike ledgercomm, only the interface number is checked: the usage page is not available everywhere.
             if device.product_key[0] == 0x2c97:
-                if not (device.interface_number == 0 or device.usage_page == 0xffa0):
+                if device.interface_number != 0:
                     return False
         return can_recognize
 
@@ -1361,12 +1464,16 @@ class LedgerPlugin(HW_PluginBase):
         return device
 
     @runs_in_hwd_thread
-    def create_client(self, device, handler) -> Union[Ledger_Client, None, HardwareClientDummy]:
-        try:
-            return Ledger_Client.construct_new(device=device, product_key=device.product_key, plugin=self)
-        except Exception as e:
-            self.logger.info(f"cannot connect at {device.path} {e}", exc_info=e)
-        return None
+    def create_client(self, device: 'Device') -> Union[Ledger_Client, HardwareClientDummy]:
+        if self.is_hw1(device.product_key):
+            return HardwareClientDummy(
+                plugin=self,
+                device=device,
+                error_text="ledger hw.1 devices are no longer supported",
+            )
+        # Doesn't connect: the client opens the device through its handler when the
+        # device is first used, see Ledger_Client.pair.
+        return Ledger_Client(plugin=self, device=device)
 
     @runs_in_hwd_thread
     def show_address(self, wallet, address, keystore=None):
@@ -1375,7 +1482,7 @@ class LedgerPlugin(HW_PluginBase):
         if not self.show_address_helper(wallet, address, keystore):
             return
         if type(wallet) is not Standard_Wallet:
-            keystore.handler.show_error(_('This function is only available for standard wallets when using {}.').format(self.device))
+            keystore.get_handler().show_error(_('This function is only available for standard wallets when using {}.').format(self.device_name))
             return
         sequence = wallet.get_address_index(address)
         txin_type = wallet.get_txin_type(address)

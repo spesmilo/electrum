@@ -1,13 +1,12 @@
 hidapi
 
 # device plugin: trezor
-trezor[hidapi]>=0.20.1,<0.21
+trezor>=0.20.1,<0.21
 
 # device plugin: keepkey
 ecdsa>=0.9
 protobuf>=3.20
 mnemonic>=0.8
-hidapi>=0.7.99.post15
 libusb1>=1.6
 
 # device plugin: ledger

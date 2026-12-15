@@ -23,6 +23,7 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import atexit
 import dataclasses
 import io
 import json
@@ -32,11 +33,13 @@ import importlib.util
 import time
 import threading
 import sys
+import weakref
 import zipfile as zipfile_lib
+from enum import Enum, Flag, auto
 from urllib.parse import urlparse
 
 from typing import (NamedTuple, Any, Union, TYPE_CHECKING, Optional, Tuple,
-                    Dict, Iterable, List, Sequence, Callable, TypeVar, Mapping)
+                    Dict, Iterable, List, Sequence, Callable, TypeVar, Mapping, MutableMapping, MutableSet)
 import concurrent
 from concurrent.futures import Future
 from functools import wraps, partial
@@ -56,10 +59,11 @@ from .network import Network
 from .zip_importer import MemoryZipImporter
 
 if TYPE_CHECKING:
+    import usb1
     from .hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase
-    from .keystore import Hardware_KeyStore, KeyStore
+    from .keystore import KeyStore
+    from .hw_wallet.keystore import Hardware_KeyStore
     from .wallet import Abstract_Wallet
-
 
 _logger = get_logger(__name__)
 plugin_loaders = {}
@@ -931,7 +935,7 @@ class Plugins(DaemonThread):
         plugin_loaders[wallet_type] = loader
 
     def register_keystore(self, name, details):
-        from .keystore import register_keystore
+        from .hw_wallet.keystore import register_keystore
 
         def dynamic_constructor(d):
             return self.get_plugin(name).keystore_class(d)
@@ -1083,18 +1087,61 @@ class HardwarePluginLibraryUnavailable(Exception): pass
 class CannotAutoSelectDevice(Exception): pass
 
 
+class DeviceTransport(Enum):
+    # the device's link, and what the device exposes on it:
+    USB_HID = 'usb_hid'        # HID interface (hidapi)
+    USB_VENDOR = 'usb_vendor'  # vendor-specific interface (libusb), called WebUSB by trezorlib, keepkeylib and safetlib
+    USB_SERIAL = 'usb_serial'  # serial port, CDC-ACM or a USB-UART chip (pyserial)
+    BLE = 'ble'                # Bluetooth LE, a vendor GATT service with a write and a notify characteristic
+    BRIDGE = 'bridge'          # Trezor Bridge (trezord), which holds the USB device
+    NET = 'net'                # IP network: emulator (trezor, UDP), simulator (jade, TCP)
+    SOCKET = 'socket'          # simulator (coldcard)
+    # NFC = 'nfc'              # NFC, ISO-DEP (ISO 14443-4) APDUs to a smartcard (Android)
+    # PCSC = 'pcsc'            # PC/SC, which holds the smartcard reader; the card on contact or NFC
+
+    def ui_string(self) -> str:
+        """How the device is connected, in the user's terms (translated), e.g. in the device selection."""
+        return {
+            # the user plugs in a cable, whatever interface the device exposes on it
+            DeviceTransport.USB_HID: _('USB'),
+            DeviceTransport.USB_VENDOR: _('USB'),
+            DeviceTransport.USB_SERIAL: _('USB'),
+            DeviceTransport.BLE: _('Bluetooth'),
+            DeviceTransport.BRIDGE: _('Trezor Bridge'),
+            DeviceTransport.NET: _('Network'),
+            DeviceTransport.SOCKET: _('Local socket'),
+        }[self]
+
+
+class HardwareClientFeature(Flag):
+    """What a hardware wallet client can do, see HardwareClientBase.feature_flags."""
+    # The client can serve several roots (passphrases) at the same time, e.g. with a session per passphrase.
+    # If not, pairing it with one root unpairs the keystores of the others.
+    CONCURRENT_ROOTS = auto()
+    # Connecting to the device needs no user interaction on it (e.g. no unlock or pairing confirmation).
+    # Such a client, if it doesn't connect when it is created, is connected by select_device to tell the
+    # devices apart by their soft device id.
+    CONNECTS_WITHOUT_INTERACTION = auto()
+    # An operation on the device, e.g. one that waits for the user to confirm it on the device, can be
+    # cancelled from the host. If not, it can only be cancelled on the device, and the GUI says so when it is
+    # told (HardwareHandlerBase.show_message's can_cancel).
+    HOST_CAN_CANCEL_DEVICE_OP = auto()
+
+
 class Device(NamedTuple):
     path: Union[str, bytes]
     interface_number: int
     id_: str
     product_key: Any   # when using hid, often Tuple[int, int]
     usage_page: int
-    transport_ui_string: str
+    product_name: Optional[str] = None  # USB product name, used for matching hww subtypes (e.g. bitbox02)
+    serial_number: Optional[str] = None  # USB serial number, if the enumeration provides it
+    transport: Optional[DeviceTransport] = None
 
 
 class DeviceInfo(NamedTuple):
     device: Device
-    label: Optional[str] = None
+    label: Optional[str] = None  # name given to device by user
     initialized: Optional[bool] = None
     exception: Optional[Exception] = None
     plugin_name: Optional[str] = None  # manufacturer, e.g. "trezor"
@@ -1102,12 +1149,17 @@ class DeviceInfo(NamedTuple):
     model_name: Optional[str] = None  # e.g. "Ledger Nano S"
 
     def label_for_device_select(self) -> str:
+        transport = self.device.transport.ui_string() if self.device.transport else 'unknown'
+        if self.initialized is None:  # unknown until it is connected, e.g. for a KeepKey
+            maybe_init = ''
+        else:
+            maybe_init = (_("initialized") if self.initialized else _("wiped")) + ', '
         return (
-            "{label} ({maybe_model}{init}, {transport})"
+            "{label} ({maybe_model}{maybe_init}{transport})"
             .format(
                 label=self.label or _("An unnamed {}").format(self.plugin_name),
-                init=(_("initialized") if self.initialized else _("wiped")),
-                transport=self.device.transport_ui_string,
+                maybe_init=maybe_init,
+                transport=transport,
                 maybe_model=f"{self.model_name}, " if self.model_name else ""
             )
         )
@@ -1192,27 +1244,42 @@ class DeviceMgr(ThreadJob):
     is plugged into a different port the wallet is automatically
     re-paired.
 
-    Wallets are informed on connect / disconnect events.  It must
-    implement connected(), disconnected() callbacks.  Being connected
-    implies a pairing.  Callbacks can happen in any thread context,
-    and we do them without holding the lock.
+    A keystore is bound to the device it last paired with.  When the
+    pairing changes, e.g. the device is unplugged, the keystores bound
+    to the device are informed through their handler's update_status().
+    When a device is paired, the other keystores with the same pairing
+    code, e.g. of other open wallets, are paired along.  That can happen
+    in any thread context, and we do it without holding the lock.
 
     Confusingly, the HID ID (serial number) reported by the HID system
     doesn't match the device ID reported by the device itself.  We use
     the HID IDs.
 
-    This plugin is thread-safe.  Currently only devices supported by
-    hidapi are implemented."""
+    This plugin is thread-safe.  The core enumeration lists hid devices
+    (hidapi) and usb devices with a vendor-specific interface (libusb);
+    plugins add other devices with register_enumerate_func()."""
 
     def __init__(self, config: SimpleConfig):
         ThreadJob.__init__(self)
         # A pairing_code->id_ map. Item only present if we have active pairing. Needs self.lock.
         self.pairing_code_to_id = {}  # type: Dict[str, str]
         # A client->id_ map. Needs self.lock.
-        self.clients = {}  # type: Dict[HardwareClientBase, str]
+        self._clients = {}  # type: Dict[HardwareClientBase, str]
+        # A keystore->id_ map, of the device the keystore last paired with. Needs self.lock.
+        self._keystore_to_id = weakref.WeakKeyDictionary()  # type: MutableMapping[Hardware_KeyStore, str]
+        # The keystores that looked up a device, bound or not, until released: e.g. those of all open
+        # wallets. They are paired along when a device is paired with their pairing code. Needs self.lock.
+        self._keystores = weakref.WeakSet()  # type: MutableSet[Hardware_KeyStore]
         # What we recognise.  (vendor_id, product_id) -> Plugin
-        self._recognised_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
+        self._recognised_usb_hid_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
         self._recognised_vendor = {}  # type: Dict[int, HW_PluginBase]  # vendor_id -> Plugin
+        # The same, for the usb devices with a vendor-specific interface
+        self._recognised_usb_vendor_hardware = {}  # type: Dict[Tuple[int, int], HW_PluginBase]
+        # The libusb context, opened by the first usb enumeration (False if libusb is unavailable),
+        # and the libusb devices of the last usb enumeration by Device.id_, to open them with:
+        # libusb cannot open a device by its path.
+        self._usb_context = None  # type: Union[None, bool, usb1.USBContext]
+        self._usb_devices = {}  # type: Dict[str, usb1.USBDevice]
         # Custom enumerate functions for devices we don't know about.
         self._enumerate_func = set()  # Needs self.lock.
         self._ongoing_timeout_checks = {}  # type: Dict[str, Future]
@@ -1221,6 +1288,12 @@ class DeviceMgr(ThreadJob):
 
         self.config = config
 
+    @property
+    def clients(self) -> Dict['HardwareClientBase', str]:
+        """A copy of the client->id_ map, taken under the lock"""
+        with self.lock:
+            return dict(self._clients)
+
     def thread_jobs(self):
         # Thread job to handle device timeouts
         return [self]
@@ -1228,10 +1301,8 @@ class DeviceMgr(ThreadJob):
     def run(self):
         """Handle device timeouts.  Runs in the context of the Plugins
         thread."""
-        with self.lock:
-            clients = list(self.clients.items())
         cutoff = time.time() - self.config.get_session_timeout()
-        for client, client_id in clients:
+        for client, client_id in self.clients.items():
             if fut := self._ongoing_timeout_checks.get(client_id):
                 if not fut.done():
                     continue
@@ -1240,9 +1311,18 @@ class DeviceMgr(ThreadJob):
             fut = _hwd_comms_executor.submit(client.timeout, cutoff)
             self._ongoing_timeout_checks[client_id] = fut
 
-    def register_devices(self, device_pairs, *, plugin: 'HW_PluginBase'):
+    def register_devices(self, device_pairs, *, plugin: 'HW_PluginBase',
+                         transport: DeviceTransport):
+        """Registers (vendor_id, product_id) pairs with the core enumeration of transport:
+        USB_HID (hidapi) or USB_VENDOR (libusb)."""
+        if transport == DeviceTransport.USB_HID:
+            recognised = self._recognised_usb_hid_hardware
+        elif transport == DeviceTransport.USB_VENDOR:
+            recognised = self._recognised_usb_vendor_hardware
+        else:
+            raise ValueError(f"no core enumeration for {transport}")
         for pair in device_pairs:
-            self._recognised_hardware[pair] = plugin
+            recognised[pair] = plugin
 
     def register_vendor_ids(self, vendor_ids: Iterable[int], *, plugin: 'HW_PluginBase'):
         for vendor_id in vendor_ids:
@@ -1253,29 +1333,31 @@ class DeviceMgr(ThreadJob):
             self._enumerate_func.add(func)
 
     @runs_in_hwd_thread
-    def create_client(self, device: 'Device', handler: Optional['HardwareHandlerBase'],
-                      plugin: 'HW_PluginBase') -> Optional['HardwareClientBase']:
+    def create_client(self, device: 'Device', plugin: 'HW_PluginBase', *,
+                      keystore: 'Hardware_KeyStore' = None) -> Optional['HardwareClientBase']:
+        """Returns the client of device, creating it if needed. A new client serves keystore, if given."""
         # Get from cache first
         client = self._client_by_id(device.id_)
         if client:
             return client
-        client = plugin.create_client(device, handler)
+        client = plugin.create_client(device)
         if client:
+            if keystore:
+                client.set_keystore(keystore)
             self.logger.info(f"Registering {client}")
             with self.lock:
-                self.clients[client] = device.id_
+                self._clients[client] = device.id_
         return client
 
     def id_by_pairing_code(self, pairing_code):
         with self.lock:
             return self.pairing_code_to_id.get(pairing_code)
 
-    def pairing_code_by_id(self, id_):
+    def _drop_pairing_codes(self, id_: str, *, keep: str = None) -> None:
+        """Drops the pairing codes of the device, except keep. A device has one per root it is paired with."""
         with self.lock:
-            for pairing_code, id2 in self.pairing_code_to_id.items():
-                if id2 == id_:
-                    return pairing_code
-            return None
+            for pairing_code in [pc for pc, id2 in self.pairing_code_to_id.items() if id2 == id_ and pc != keep]:
+                del self.pairing_code_to_id[pairing_code]
 
     def unpair_pairing_code(self, pairing_code):
         with self.lock:
@@ -1284,33 +1366,147 @@ class DeviceMgr(ThreadJob):
             _id = self.pairing_code_to_id.pop(pairing_code)
         self._close_client(_id)
 
-    def unpair_id(self, id_):
-        pairing_code = self.pairing_code_by_id(id_)
-        if pairing_code:
-            self.unpair_pairing_code(pairing_code)
-        else:
-            self._close_client(id_)
+    def release_keystore(self, keystore: 'Hardware_KeyStore', *, wait: bool = True) -> None:
+        """The keystore no longer uses its device, e.g. because its wallet was closed.
+        Unpairs the device, unless other keystores still use it. With wait=False the device is closed on
+        the hwd thread without waiting for it, for callers that must not block on device I/O."""
+        with self.lock:
+            self._keystores.discard(keystore)
+            id_ = self._keystore_to_id.pop(keystore, None)
+            if id_ is None:
+                id_ = self.pairing_code_to_id.get(keystore.pairing_code())
+            still_used = id_ in self._keystore_to_id.values()
+        if id_ is not None and not still_used:
+            self._close_client(id_, wait=wait)
 
-    def _close_client(self, id_):
+    def release_client(self, client: 'HardwareClientBase') -> None:
+        """A user without a keystore, e.g. a wizard, is done with client: unpairs its device, unless a keystore
+        uses it. The hwd thread closes it, without waiting for it, as it may still be busy with the device."""
+        with self.lock:
+            id_ = self._clients.get(client)
+            if id_ is None or id_ in self._keystore_to_id.values():
+                return  # forgotten already, or a keystore uses the device
+            self._forget_client(id_)
+        _hwd_comms_executor.submit(self._try_close_client, client)
+
+    def unpair_id(self, id_):
+        self._close_client(id_)
+
+    def _close_client(self, id_, *, wait: bool = True):
+        if client := self._forget_client(id_):
+            if wait:
+                self._try_close_client(client)
+            else:
+                _hwd_comms_executor.submit(self._try_close_client, client)
+        self._unbind_device(id_)
+
+    def _forget_client(self, id_) -> Optional['HardwareClientBase']:
+        """Forgets the client of the device, and unpairs the device."""
         with self.lock:
             client = self._client_by_id(id_)
-            self.clients.pop(client, None)
+            self._clients.pop(client, None)
+            self._drop_pairing_codes(id_)
             if fut := self._ongoing_timeout_checks.pop(id_, None):
                 fut.cancel()
-        if client:
+        return client
+
+    def _try_close_client(self, client: 'HardwareClientBase'):
+        try:
+            client.close()
+        except Exception as e:
+            # closing is best-effort: it does device I/O, which can fail,
+            # e.g. if the device was unplugged
+            self.logger.info(f"failed to close hardware client cleanly: {e!r}")
+
+    def on_device_removed(self, id_: str) -> None:
+        """Invalidates the client of a device that is gone, e.g. unplugged.
+        Meant for device-removal notifications: it can be called from any thread, and it does
+        not wait for the hwd thread, which may still be busy with an operation on the device."""
+        self.logger.info(f"device removed: {id_}")
+        # unpair and forget it right away, so that nothing picks it up anymore
+        client = self._forget_client(id_)
+        self._unbind_device(id_)
+        if not client:
+            return
+        if threading.current_thread().name.startswith("hwd_comms_thread"):
+            # e.g. in scan_devices: no operation can be in progress, and abort() must not be called here.
+            # Close right away, so that the device is free when the caller continues, e.g. when
+            # client_for_keystore creates a new client for it in the same hwd task.
+            self._try_close_client(client)
+        else:
             try:
-                client.close()
+                client.abort()  # make an operation in progress on the device give up
             except Exception as e:
-                # closing is best-effort: it does device I/O, which can fail,
-                # e.g. if the device was unplugged
-                self.logger.info(f"failed to close hardware client cleanly: {e!r}")
+                self.logger.info(f"failed to abort the operation on the removed device: {e!r}")
+            # closing does device I/O: queue it on the hwd thread instead of waiting for it
+            _hwd_comms_executor.submit(self._try_close_client, client)
 
     def _client_by_id(self, id_) -> Optional['HardwareClientBase']:
-        with self.lock:
-            for client, client_id in self.clients.items():
-                if client_id == id_:
-                    return client
+        for client, client_id in self.clients.items():
+            if client_id == id_:
+                return client
         return None
+
+    def get_bound_client(self, keystore: 'Hardware_KeyStore') -> Optional['HardwareClientBase']:
+        """The client of the device keystore is bound to, if any. Does no device I/O."""
+        with self.lock:
+            id_ = self._keystore_to_id.get(keystore)
+            return self._client_by_id(id_) if id_ is not None else None
+
+    def _bind_keystore(self, keystore: 'Hardware_KeyStore', client: 'HardwareClientBase') -> None:
+        with self.lock:
+            id_ = self._clients.get(client)
+            if id_ is None:  # forgotten meanwhile, e.g. the device was unplugged
+                return
+            self._keystore_to_id[keystore] = id_
+        # the other keystores bound to the device were informed when they were bound
+        self._notify_status([keystore], True)
+
+    def _unbind_keystore(self, keystore: 'Hardware_KeyStore') -> None:
+        with self.lock:
+            self._keystore_to_id.pop(keystore, None)
+        self._notify_status([keystore], False)
+
+    def _unbind_device(self, id_: str) -> None:
+        with self.lock:
+            keystores = [keystore for keystore, id2 in self._keystore_to_id.items() if id2 == id_]
+            for keystore in keystores:
+                del self._keystore_to_id[keystore]
+        self._notify_status(keystores, False)
+
+    def _unpair_other_roots(self, id_: str, pairing_code: str) -> None:
+        """The device was paired with the root (passphrase) of pairing_code, and its client can't serve
+        other roots at the same time: unpair those, and unbind their keystores."""
+        with self.lock:
+            self._drop_pairing_codes(id_, keep=pairing_code)
+            others = [ks for ks, id2 in self._keystore_to_id.items()
+                      if id2 == id_ and ks.pairing_code() != pairing_code]
+            for ks in others:
+                del self._keystore_to_id[ks]
+        self._notify_status(others, False)
+
+    def _pair_matching_keystores(self, id_: str, keystore: 'Hardware_KeyStore') -> None:
+        """The device was paired with keystore: pair the other keystores with the same pairing code along,
+        e.g. of other open wallets with the same passphrase."""
+        pairing_code = keystore.pairing_code()
+        with self.lock:
+            others = [ks for ks in self._keystores
+                      if ks is not keystore and self._keystore_to_id.get(ks) != id_
+                      and ks.pairing_code() == pairing_code]
+            for ks in others:
+                self._keystore_to_id[ks] = id_
+        self._notify_status(others, True)
+
+    @staticmethod
+    def _notify_status(keystores: Sequence['Hardware_KeyStore'], paired: bool) -> None:
+        # keystores can share a handler, e.g. on QML, where there is one per device
+        handlers = []
+        for keystore in keystores:
+            handler = keystore.get_handler()
+            if handler is not None and not any(handler is h for h in handlers):
+                handlers.append(handler)
+        for handler in handlers:
+            handler.update_status(paired)
 
     def client_by_id(self, id_, *, scan_now: bool = True) -> Optional['HardwareClientBase']:
         """Returns a client for the device ID if one is registered.  If
@@ -1321,42 +1517,47 @@ class DeviceMgr(ThreadJob):
         return self._client_by_id(id_)
 
     @runs_in_hwd_thread
-    def client_for_keystore(self, plugin: 'HW_PluginBase', handler: Optional['HardwareHandlerBase'],
-                            keystore: 'Hardware_KeyStore',
+    def client_for_keystore(self, plugin: 'HW_PluginBase', keystore: 'Hardware_KeyStore',
                             force_pair: bool, *,
                             devices: Sequence['Device'] = None,
                             allow_user_interaction: bool = True) -> Optional['HardwareClientBase']:
         self.logger.info("getting client for keystore")
-        if handler is None:
+        if keystore.get_handler() is None:
             raise Exception(_("Handler not found for {}").format(plugin.name) + '\n' + _("A library is probably missing."))
-        handler.update_status(False)
+        with self.lock:
+            self._keystores.add(keystore)
         pcode = keystore.pairing_code()
         client = None
-        # search existing clients first (fast-path)
-        if not devices:
-            client = self.client_by_pairing_code(plugin=plugin, pairing_code=pcode, handler=handler, devices=[])
-        # search clients again, now allowing a (slow) scan
-        if client is None:
-            if devices is None:
-                devices = self.scan_devices()
-            client = self.client_by_pairing_code(plugin=plugin, pairing_code=pcode, handler=handler, devices=devices)
-        if client is None and force_pair:
-            try:
-                info = self.select_device(plugin, handler, keystore, devices,
-                                          allow_user_interaction=allow_user_interaction)
-            except CannotAutoSelectDevice:
-                pass
-            else:
-                client = self.force_pair_keystore(plugin=plugin, handler=handler, info=info, keystore=keystore)
+        try:
+            # search existing clients first (fast-path)
+            if not devices:
+                client = self.client_by_pairing_code(plugin=plugin, pairing_code=pcode, keystore=keystore, devices=[])
+            # search clients again, now allowing a (slow) scan
+            if client is None:
+                if devices is None:
+                    devices = self.scan_devices()
+                client = self.client_by_pairing_code(plugin=plugin, pairing_code=pcode, keystore=keystore, devices=devices)
+            if client is None and force_pair:
+                try:
+                    info = self.select_device(plugin, keystore, devices,
+                                              allow_user_interaction=allow_user_interaction)
+                except CannotAutoSelectDevice:
+                    pass
+                else:
+                    client = self.force_pair_keystore(plugin=plugin, info=info, keystore=keystore)
+        finally:
+            if client is None:  # not found, or failed, e.g. the user cancelled
+                self._unbind_keystore(keystore)
         if client:
-            handler.update_status(True)
+            client.set_keystore(keystore)
+            self._bind_keystore(keystore, client)
             # note: if select_device was called, we might also update label etc here:
             keystore.opportunistically_fill_in_missing_info_from_device(client)
         self.logger.info("end client for keystore")
         return client
 
     def client_by_pairing_code(
-        self, *, plugin: 'HW_PluginBase', pairing_code: str, handler: 'HardwareHandlerBase',
+        self, *, plugin: 'HW_PluginBase', pairing_code: str, keystore: 'Hardware_KeyStore',
         devices: Sequence['Device'],
     ) -> Optional['HardwareClientBase']:
         _id = self.id_by_pairing_code(pairing_code)
@@ -1364,20 +1565,16 @@ class DeviceMgr(ThreadJob):
         if client:
             if type(client.plugin) != type(plugin):
                 return
-            # An unpaired client might have another wallet's handler
-            # from a prior scan.  Replace to fix dialog parenting.
-            client.handler = handler
             return client
 
         for device in devices:
             if device.id_ == _id:
-                return self.create_client(device, handler, plugin)
+                return self.create_client(device, plugin, keystore=keystore)
 
     def force_pair_keystore(
         self,
         *,
         plugin: 'HW_PluginBase',
-        handler: 'HardwareHandlerBase',
         info: 'DeviceInfo',
         keystore: 'Hardware_KeyStore',
     ) -> 'HardwareClientBase':
@@ -1387,8 +1584,7 @@ class DeviceMgr(ThreadJob):
         xtype = bip32.xpub_type(xpub)
         client = self._client_by_id(info.device.id_)
         if client and client.is_pairable() and type(client.plugin) == type(plugin):
-            # See comment above for same code
-            client.handler = handler
+            client.set_keystore(keystore)  # so that the prompts below go to the keystore's handler
             # This will trigger a PIN/passphrase entry request
             try:
                 client_xpub = client.get_xpub(derivation, xtype)
@@ -1396,9 +1592,13 @@ class DeviceMgr(ThreadJob):
                 # Bad / cancelled PIN / passphrase
                 client_xpub = None
             if client_xpub == xpub:
-                keystore.opportunistically_fill_in_missing_info_from_device(client)
+                keystore.opportunistically_fill_in_missing_info_from_device(client)  # fills in its root, if missing
+                pairing_code = keystore.pairing_code()
                 with self.lock:
-                    self.pairing_code_to_id[keystore.pairing_code()] = info.device.id_
+                    self.pairing_code_to_id[pairing_code] = info.device.id_
+                if HardwareClientFeature.CONCURRENT_ROOTS not in client.feature_flags:
+                    self._unpair_other_roots(info.device.id_, pairing_code)
+                self._pair_matching_keystores(info.device.id_, keystore)
                 return client
 
         # The user input has wrong PIN or passphrase, or cancelled input,
@@ -1408,18 +1608,20 @@ class DeviceMgr(ThreadJob):
               'Before you request bitcoins to be sent to addresses in this '
               'wallet, ensure you can pair with your device, or that you have '
               'its seed (and passphrase, if any).  Otherwise all bitcoins you '
-              'receive will be unspendable.').format(plugin.device))
+              'receive will be unspendable.').format(plugin.device_name))
 
     def list_pairable_device_infos(
         self,
         *,
-        handler: Optional['HardwareHandlerBase'],
         plugin: 'HW_PluginBase',
+        keystore: 'Hardware_KeyStore' = None,
         devices: Sequence['Device'] = None,
         include_failing_clients: bool = False,
     ) -> List['DeviceInfo']:
         """Returns a list of DeviceInfo objects: one for each connected device accepted by the plugin.
         Already paired devices are also included, as it is okay to reuse them.
+        New clients serve keystore, if given; without it, they have no handler.
+        On desktop, devices are connected to when that needs no user interaction, see _connect_on_scan.
         """
         if not plugin.libraries_available:
             message = plugin.get_library_not_available_message()
@@ -1431,40 +1633,56 @@ class DeviceMgr(ThreadJob):
             if not plugin.can_recognize_device(device):
                 continue
             try:
-                client = self.create_client(device, handler, plugin)
+                client = self.create_client(device, plugin, keystore=keystore)
                 if not client:
                     continue
-                label = client.label()
-                is_initialized = client.is_initialized()
-                soft_device_id = client.get_soft_device_id()
-                model_name = client.device_model_name()
+                self._connect_on_scan(client)
+                # since we just enumerate devices here, avoid entering pairing flow. avoiding pairing is also
+                # implicitly done when the client has no handler, but a cached client can have one (it serves
+                # a keystore or a wizard), which would trigger pairing on a later enumeration.
+                infos.append(client.get_device_info_for_enumeration())
             except Exception as e:
                 self.logger.error(f'failed to create client for {plugin.name} at {device.path}: {repr(e)}')
                 if include_failing_clients:
                     infos.append(DeviceInfo(device=device, exception=e, plugin_name=plugin.name))
                 continue
-            infos.append(DeviceInfo(device=device,
-                                    label=label,
-                                    initialized=is_initialized,
-                                    plugin_name=plugin.name,
-                                    soft_device_id=soft_device_id,
-                                    model_name=model_name))
 
         return infos
 
-    def select_device(self, plugin: 'HW_PluginBase', handler: 'HardwareHandlerBase',
-                      keystore: 'Hardware_KeyStore', devices: Sequence['Device'] = None,
+    def _connect_on_scan(self, client: 'HardwareClientBase') -> None:
+        """On desktop, connects to a listed device if that needs no user interaction, so that the listing has its
+        id, label and state. Not on Android, where opening a usb device asks the user for permission: there, a device
+        is connected to when it is first used. A device that may need the user to pair it (BitBox02) is paired when
+        it is selected for a keystore, see select_device."""
+        if (platform.is_android() or client.is_paired()
+                or HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags):
+            return
+
+        def connect():
+            from .hw_wallet import plugin as hw_wallet_plugin  # not at the top: it imports this module
+            # a client that serves no one yet has no handler: on desktop, opening a device needs none of the GUI
+            handler = client.get_handler() or hw_wallet_plugin.HardwareHandlerBase()
+            try:
+                with client.fixed_handler(handler):
+                    client.connect()
+            except Exception as e:
+                self.logger.info(f"cannot connect to {client.device.id_} to list it: {e!r}")
+        run_in_hwd_thread(connect)
+
+    def select_device(self, plugin: 'HW_PluginBase', keystore: 'Hardware_KeyStore',
+                      devices: Sequence['Device'] = None,
                       *, allow_user_interaction: bool = True) -> 'DeviceInfo':
         """Select the device to use for keystore."""
+        handler = keystore.get_handler()
         # ideally this should not be called from the GUI thread...
         # assert handler.get_gui_thread() != threading.current_thread(), 'must not be called from GUI thread'
         while True:
-            infos = self.list_pairable_device_infos(handler=handler, plugin=plugin, devices=devices)
+            infos = self.list_pairable_device_infos(plugin=plugin, keystore=keystore, devices=devices)
             if infos:
                 break
             if not allow_user_interaction:
                 raise CannotAutoSelectDevice()
-            msg = _('Please insert your {}').format(plugin.device)
+            msg = _('Please insert your {}').format(plugin.device_name)
             msg += " ("
             if keystore.label and keystore.label not in PLACEHOLDER_HW_CLIENT_LABELS:
                 msg += f"label: {keystore.label}, "
@@ -1483,7 +1701,29 @@ class DeviceMgr(ThreadJob):
         if keystore.soft_device_id:
             for info in infos:
                 if info.soft_device_id == keystore.soft_device_id:
-                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device}: soft_device_id matched")
+                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched")
+                    return info
+            # the devices not connected to yet were listed without id (on Android, or failing to connect): connect
+            # to those that need no user interaction for it, and, if the user can be asked, pair with those that
+            # may need it (a BitBox02, unless unlocked and paired with this computer before), and match their id
+            for info in infos:
+                client = self._client_by_id(info.device.id_)
+                if info.soft_device_id is not None or client is None or client.is_paired():
+                    continue
+                if (HardwareClientFeature.CONNECTS_WITHOUT_INTERACTION not in client.feature_flags
+                        and not allow_user_interaction):
+                    continue
+                client.set_keystore(keystore)  # so that it connects through the keystore's handler
+                try:
+                    soft_device_id = client.get_soft_device_id()
+                except UserCancelled:  # e.g. the pairing of a BitBox02
+                    raise
+                except Exception as e:
+                    self.logger.info(f"select_device. cannot connect {plugin.device_name} {info.device.id_}: {e!r}")
+                    continue
+                if soft_device_id == keystore.soft_device_id:
+                    self.logger.debug(f"select_device. auto-selected(1) {plugin.device_name}: soft_device_id matched "
+                                      f"once connected")
                     return info
         # method 2: select device by label
         #           but only if not a placeholder label and only if there is no collision
@@ -1492,17 +1732,17 @@ class DeviceMgr(ThreadJob):
                 and device_labels.count(keystore.label) == 1):
             for info in infos:
                 if info.label == keystore.label:
-                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device}: label recognised")
+                    self.logger.debug(f"select_device. auto-selected(2) {plugin.device_name}: label recognised")
                     return info
         # method 3: if there is only one device connected, and we don't have useful label/soft_device_id
         #           saved for keystore anyway, select it
         if (len(infos) == 1
                 and keystore.label in PLACEHOLDER_HW_CLIENT_LABELS
                 and keystore.soft_device_id is None):
-            self.logger.debug(f"select_device. auto-selected(3) {plugin.device}: only one device")
+            self.logger.debug(f"select_device. auto-selected(3) {plugin.device_name}: only one device")
             return infos[0]
 
-        self.logger.debug(f"select_device. auto-select failed for {plugin.device}. {allow_user_interaction=}")
+        self.logger.debug(f"select_device. auto-select failed for {plugin.device_name}. {allow_user_interaction=}")
         if not allow_user_interaction:
             raise CannotAutoSelectDevice()
         # ask user to select device manually
@@ -1510,22 +1750,26 @@ class DeviceMgr(ThreadJob):
                 _("Could not automatically pair with device for given keystore.") + "\n"
                 + f"(keystore label: {keystore.label!r}, "
                 + f"bip32 root fingerprint: {keystore.get_root_fingerprint()!r})\n\n")
-        msg += _("Please select which {} device to use:").format(plugin.device)
+        msg += _("Please select which {} device to use:").format(plugin.device_name)
         msg += "\n(" + _("Or click cancel to skip this keystore instead.") + ")"
         choices = [ChoiceItem(key=idx, label=info.label_for_device_select())
                    for (idx, info) in enumerate(infos)]
-        self.logger.debug(f"select_device. prompting user for manual selection of {plugin.device}. "
+        self.logger.debug(f"select_device. prompting user for manual selection of {plugin.device_name}. "
                           f"num options: {len(infos)}. options: {infos}")
         c = handler.query_choice(msg, choices)
         if c is None:
             raise UserCancelled()
         info = infos[c]
-        self.logger.debug(f"select_device. user manually selected {plugin.device}. device info: {info}")
+        self.logger.debug(f"select_device. user manually selected {plugin.device_name}. device info: {info}")
         # note: updated label/soft_device_id will be saved after pairing succeeds
         return info
 
     @runs_in_hwd_thread
-    def _scan_devices_with_hid(self) -> List['Device']:
+    def platform_scan_devices(self) -> List['Device']:
+        # platform specific enumerate, will be monkeypatched on android
+        return self._scan_hid_devices() + self._scan_usb_vendor_devices()
+
+    def _scan_hid_devices(self) -> List['Device']:
         try:
             import hid  # noqa: F811
         except ImportError:
@@ -1536,8 +1780,8 @@ class DeviceMgr(ThreadJob):
             vendor_id = d['vendor_id']
             product_key = (vendor_id, d['product_id'])
             plugin = None
-            if product_key in self._recognised_hardware:
-                plugin = self._recognised_hardware[product_key]
+            if product_key in self._recognised_usb_hid_hardware:
+                plugin = self._recognised_usb_hid_hardware[product_key]
             elif vendor_id in self._recognised_vendor:
                 plugin = self._recognised_vendor[vendor_id]
             if plugin:
@@ -1546,13 +1790,50 @@ class DeviceMgr(ThreadJob):
                     devices.append(device)
         return devices
 
+    def _scan_usb_vendor_devices(self) -> List['Device']:
+        # usb devices with a vendor-specific interface, which hidapi does not list
+        devices = []
+        usb_devices = {}
+        if self._recognised_usb_vendor_hardware and (context := self._get_usb_context()):
+            import usb1
+            try:
+                for dev in context.getDeviceIterator(skip_on_error=True):
+                    product_key = (dev.getVendorID(), dev.getProductID())
+                    plugin = self._recognised_usb_vendor_hardware.get(product_key)
+                    if plugin:
+                        device = plugin.create_device_from_usb_enumeration(dev, product_key=product_key)
+                        if device:
+                            devices.append(device)
+                            usb_devices[device.id_] = dev
+            except usb1.USBError as e:  # keep the hid devices
+                self.logger.error(f"usb enumeration failed: {e!r}")
+        self._usb_devices = usb_devices
+        return devices
+
+    def _get_usb_context(self) -> Optional['usb1.USBContext']:
+        if self._usb_context is None:
+            self._usb_context = False
+            try:
+                import usb1
+                context = usb1.USBContext()
+                context.open()
+            except Exception as e:  # python-libusb1 or libusb missing
+                self.logger.info(f"no usb enumeration: {e!r}")
+            else:
+                atexit.register(context.close)
+                self._usb_context = context
+        return self._usb_context or None
+
+    def get_usb_device(self, device: 'Device') -> Optional['usb1.USBDevice']:
+        """Returns the libusb device of a USB_VENDOR device, from the last scan, to open it with."""
+        return self._usb_devices.get(device.id_)
+
     @runs_in_hwd_thread
     @profiler
     def scan_devices(self) -> Sequence['Device']:
         self.logger.info("scanning devices...")
 
-        # First see what's connected that we know about
-        devices = self._scan_devices_with_hid()
+        devices = self.platform_scan_devices()
 
         # Let plugin handlers enumerate devices we don't know about
         with self.lock:
@@ -1565,23 +1846,12 @@ class DeviceMgr(ThreadJob):
             else:
                 devices.extend(new_devices)
 
-        # find out what was disconnected
+        # find out what was disconnected. note: pinging does device I/O, so not while holding the lock
         client_ids = [dev.id_ for dev in devices]
-        disconnected_clients = []
-        with self.lock:
-            connected = {}
-            for client, id_ in self.clients.items():
-                if id_ in client_ids and client.has_usable_connection_with_device():
-                    connected[client] = id_
-                else:
-                    disconnected_clients.append((client, id_))
-            self.clients = connected
-
-        # Unpair disconnected devices
-        for client, id_ in disconnected_clients:
-            self.unpair_id(id_)
-            if client.handler:
-                client.handler.update_status(False)
+        disconnected_ids = [id_ for client, id_ in self.clients.items()
+                            if id_ not in client_ids or not client.has_usable_connection_with_device()]
+        for id_ in disconnected_ids:
+            self.on_device_removed(id_)
 
         return devices
 
@@ -1633,7 +1903,7 @@ class DeviceMgr(ThreadJob):
         2. instead, if using this method, we would auto-pair ks2-d2 and ks3-d3 first,
            and then tell the user ks1 could not be paired (and there are no devices left to try)
         """
-        from .keystore import Hardware_KeyStore
+        from .hw_wallet.keystore import Hardware_KeyStore
         keystores = [ks for ks in keystores if isinstance(ks, Hardware_KeyStore)]
         if not keystores:
             return
