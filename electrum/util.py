@@ -1441,7 +1441,12 @@ def make_aiohttp_proxy_connector(proxy: 'ProxySettings', ssl_context: Optional[s
     )
 
 
-def _make_aiohttp_session(proxy: Optional['ProxySettings'], headers=None, timeout=None):
+def _make_aiohttp_session(
+        proxy: Optional['ProxySettings'],
+        headers=None,
+        timeout=None,
+        middlewares: Sequence[aiohttp.ClientMiddlewareType] = (),
+):
     if headers is None:
         headers = {'User-Agent': 'Electrum'}
     if timeout is None:
@@ -1457,18 +1462,23 @@ def _make_aiohttp_session(proxy: Optional['ProxySettings'], headers=None, timeou
     else:
         connector = aiohttp.TCPConnector(ssl=ssl_context)
 
-    return aiohttp.ClientSession(headers=headers, timeout=timeout, connector=connector)
+    return aiohttp.ClientSession(headers=headers, timeout=timeout, connector=connector, middlewares=middlewares)
 
 
 @contextlib.asynccontextmanager
-async def make_aiohttp_session(proxy: Optional['ProxySettings'], headers=None, timeout=None):
+async def make_aiohttp_session(
+        proxy: Optional['ProxySettings'],
+        headers=None,
+        timeout=None,
+        middlewares: Sequence[aiohttp.ClientMiddlewareType] = (),
+):
     """
     Caller should typically handle at least:
     - aiohttp.ClientError
     - asyncio.TimeoutError
     """
     try:
-        async with _make_aiohttp_session(proxy, headers=headers, timeout=timeout) as session:
+        async with _make_aiohttp_session(proxy, headers=headers, timeout=timeout, middlewares=middlewares) as session:
             yield session
     except (ProxyConnectionError, ProxyTimeoutError, ProxyError) as e:
         # We unify all proxy-related exceptions to a single type.

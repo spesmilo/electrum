@@ -70,13 +70,18 @@ def encode_lnurl(url: str) -> str:
     return lnurl.upper()
 
 
-def _is_url_safe_enough_for_lnurl(url: str) -> bool:
-    u = urllib.parse.urlparse(url)
-    if u.scheme.lower() == "https":
-        return True
-    if u.netloc.endswith(".onion"):
-        return True
-    return False
+def _is_url_safe_enough_for_lnurl(scheme: str, host: str | None) -> bool:
+    return scheme == "https" or bool(host and host.endswith(".onion"))
+
+
+async def _reject_unsafe_lnurl_urls(
+        req: aiohttp.ClientRequest,
+        handler: aiohttp.ClientHandlerType,
+) -> aiohttp.ClientResponse:
+    # aiohttp runs this for every request it sends, including each redirect hop
+    if not _is_url_safe_enough_for_lnurl(req.url.scheme, req.url.host):
+        raise LNURLError(f"This lnurl looks unsafe. It must use 'https://' or '.onion' (found: {str(req.url)[:10]}...)")
+    return await handler(req)
 
 
 def _parse_lnurl_response_callback_url(lnurl_response: dict) -> str:
@@ -84,7 +89,8 @@ def _parse_lnurl_response_callback_url(lnurl_response: dict) -> str:
         callback_url = lnurl_response['callback']
     except KeyError as e:
         raise LNURLError(f"Missing 'callback' field in lnurl response.") from e
-    if not _is_url_safe_enough_for_lnurl(callback_url):
+    u = urllib.parse.urlsplit(callback_url)
+    if not _is_url_safe_enough_for_lnurl(u.scheme, u.hostname):
         raise LNURLError(
             f"This lnurl callback_url looks unsafe. It must use 'https://' or '.onion' (found: {callback_url[:10]}...)")
     return callback_url
@@ -128,15 +134,14 @@ LNURLData = LNURL6Data | LNURL3Data
 
 async def _request_lnurl(url: str, *, params: dict | None = None) -> dict:
     """Sends a GET request to a lnurl service and returns its json response."""
-    if not _is_url_safe_enough_for_lnurl(url):
-        raise LNURLError(f"This lnurl looks unsafe. It must use 'https://' or '.onion' (found: {url[:10]}...)")
     try:
-        response_raw = await Network.async_send_http_on_proxy("get", url, params=params, timeout=15)
+        response_raw = await Network.async_send_http_on_proxy(
+            "get", url, params=params, timeout=15, middlewares=(_reject_unsafe_lnurl_urls,))
     except asyncio.TimeoutError as e:
         raise LNURLError("LNURL server did not reply in time.") from e
     except aiohttp.client_exceptions.ClientResponseError as e:  # str(e) contains the url
         raise LNURLError(f"LNURL server returned HTTP status {e.status}")
-    except aiohttp.client_exceptions.InvalidURL:  # str(e) is the url
+    except (aiohttp.client_exceptions.InvalidURL, aiohttp.client_exceptions.NonHttpUrlClientError):  # str(e) is the url
         raise LNURLError("Invalid LNURL url")
     except aiohttp.client_exceptions.ClientError as e:
         raise LNURLError(f"Client error: {e}") from e
