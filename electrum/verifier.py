@@ -143,7 +143,8 @@ class SPV(NetworkJobOnDefaultServer):
                 # there was a reorg. Simplest to drop the proof and let _request_proofs() try again.
                 self.requested_merkle.discard(tx_hash)
                 return
-        header = self.blockchain.read_header(tx_height)
+        chain = self.blockchain
+        header = chain.read_header(tx_height)
         try:
             await verify_tx_is_in_block_with_network_fallback(
                 tx_hash, merkle_branch, pos, header, tx_height, interface=self.interface)
@@ -153,6 +154,10 @@ class SPV(NetworkJobOnDefaultServer):
             else:
                 self.logger.info(repr(e))
                 raise GracefulDisconnect(e) from e
+        if self.blockchain != chain:
+            # reorg during network fallback
+            self.requested_merkle.discard(tx_hash)
+            return
         # we passed all the tests
         self.merkle_roots[tx_hash] = header.get('merkle_root')
         self.requested_merkle.discard(tx_hash)
