@@ -364,6 +364,30 @@
         "t": "50001",
         "version": "1.4.2"
     },
+    "node1.cedarlink642.sbs": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
+    "node2.cedarlink642.sbs": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
+    "node3.cedarlink642.sbs": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
+    "node4.cedarlink642.sbs": {
+        "pruning": "-",
+        "s": "50002",
+        "t": "50001",
+        "version": "1.4"
+    },
     "nuzzg3pku3xbctgamzq3pf7ztakkiidnmmier64arqwh3ajdddovatad.onion": {
         "pruning": "-",
         "s": "50002",
