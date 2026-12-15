@@ -1,9 +1,17 @@
 # -*- coding: utf-8 -*-
+from typing import Sequence
 
-from electrum.bitcoin import hash_encode
+import aiorpcx
+
+from electrum.bitcoin import hash_decode, hash_encode
+from electrum.crypto import sha256d
 from electrum.transaction import Transaction
 from electrum.util import bfh
-from electrum.verifier import SPV, InnerNodeOfSpvProofIsValidTx, LeftSiblingDuplicate
+from electrum.verifier import (
+    SPV, InnerNodeOfSpvProofIsValidTx, LeftSiblingDuplicate, MerkleVerificationFailure,
+    MerkleRootMismatch, _verify_tx_is_in_block, verify_tx_is_in_block_with_network_fallback,
+    CoinbaseTxHasNonzeroPrevout,
+)
 
 from . import ElectrumTestCase
 
@@ -21,6 +29,9 @@ class TestVerifier_CVE_2017_12842(ElectrumTestCase):
     VALID_64_BYTE_TX = ('0200000001cb659c5528311901a7aada7db817bd6e3ce2f05d1c62c385b7caad'
                         'b65fac75201234000000fabcdefa01abcd1234010000000405060708fabcdefa')
     assert len(VALID_64_BYTE_TX) == 128
+    # two txids that look like a tx if concatenated
+    TXID_LEFT = hash_encode(bfh(VALID_64_BYTE_TX[:64]))
+    TXID_RIGHT = hash_encode(bfh(VALID_64_BYTE_TX[64:]))
 
     def test_verify_ok_t_tx(self):
         """Actually mined 64 byte tx should not raise."""
@@ -31,22 +42,136 @@ class TestVerifier_CVE_2017_12842(ElectrumTestCase):
     def test_verify_fail_f_tx_odd(self):
         """Raise if inner node of merkle branch is valid tx. ('odd' fake leaf position)"""
         # first 32 bytes of T encoded as hash
-        fake_branch_node = hash_encode(bfh(self.VALID_64_BYTE_TX[:64]))
+        fake_branch_node = self.TXID_LEFT
         fake_mbranch = [fake_branch_node] + self.MERKLE_BRANCH
         # last 32 bytes of T encoded as hash
-        f_tx_hash = hash_encode(bfh(self.VALID_64_BYTE_TX[64:]))
+        f_tx_hash = self.TXID_RIGHT
         with self.assertRaises(InnerNodeOfSpvProofIsValidTx):
             SPV.hash_merkle_root(fake_mbranch, f_tx_hash, 7)
 
     def test_verify_fail_f_tx_even(self):
         """Raise if inner node of merkle branch is valid tx. ('even' fake leaf position)"""
         # last 32 bytes of T encoded as hash
-        fake_branch_node = hash_encode(bfh(self.VALID_64_BYTE_TX[64:]))
+        fake_branch_node = self.TXID_RIGHT
         fake_mbranch = [fake_branch_node] + self.MERKLE_BRANCH
         # first 32 bytes of T encoded as hash
-        f_tx_hash = hash_encode(bfh(self.VALID_64_BYTE_TX[:64]))
+        f_tx_hash = self.TXID_LEFT
         with self.assertRaises(InnerNodeOfSpvProofIsValidTx):
             SPV.hash_merkle_root(fake_mbranch, f_tx_hash, 6)
+
+
+class MockInterfaceServingBlock:
+    """Serves the txs of a single block, the way an honest server would."""
+
+    def __init__(self, raw_txs: dict[str, str], txids: list[str]):
+        self.raw_txs = raw_txs  # txid->raw_tx
+        self.txids = txids  # leaves of the merkle tree
+
+    def merkle_root(self) -> str:
+        tx_pos = 0
+        mbranch = self.merkle_branch(tx_pos)
+        return SPV.hash_merkle_root(mbranch, self.txids[tx_pos], tx_pos, trusted_tree_depth=len(mbranch))
+
+    def merkle_branch(self, tx_pos: int) -> list[str]:
+        branch = []
+        level = [hash_decode(txid) for txid in self.txids]
+        while len(level) > 1:
+            if len(level) & 1:
+                level.append(level[-1])
+            branch.append(hash_encode(level[tx_pos ^ 1]))
+            level = [sha256d(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+            tx_pos >>= 1
+        return branch
+
+    async def get_txid_from_txpos(self, tx_height: int, tx_pos: int, merkle: bool):
+        if tx_pos >= len(self.txids):
+            raise aiorpcx.jsonrpc.RPCError(1, "no tx at position")
+        return {'tx_hash': self.txids[tx_pos], 'merkle': self.merkle_branch(tx_pos)}
+
+    async def get_transaction(self, tx_hash: str, *, timeout=None) -> str:
+        return self.raw_txs[tx_hash]
+
+
+class TestVerifier_inner_node_is_valid_tx_but_proof_is_honest(ElectrumTestCase):
+    # False-positive handling for "CVE-2017-12842 protection".
+    TESTNET = True
+
+    COINBASE_TX = ('01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff'
+                   '0403a0bb0dffffffff0100f2052a01000000015100000000')
+    NORMAL_TX = ('0100000001cb659c5528311901a7aada7db817bd6e3ce2f05d1c62c385b7caadb65fac7520000000000'
+                 '0ffffffff0100e1f505000000000151ffffffff')
+    VALID_64_BYTE_TX = TestVerifier_CVE_2017_12842.VALID_64_BYTE_TX
+    # two txids that look like a tx if concatenated
+    TXID_LEFT = TestVerifier_CVE_2017_12842.TXID_LEFT
+    TXID_RIGHT = TestVerifier_CVE_2017_12842.TXID_RIGHT
+    BLOCK_HEIGHT = 1000
+
+    def _block(self, *, txids: Sequence[str], cb_tx: str = COINBASE_TX):
+        raw_txs = {Transaction(cb_tx).txid(): cb_tx}  # client only ever requests full tx for coinbase, others not needed
+        interface = MockInterfaceServingBlock(raw_txs, [Transaction(cb_tx).txid(), *txids])
+        return interface, {'merkle_root': interface.merkle_root()}
+
+    async def test_verify_fail_f_tx(self):
+        """The attack (CVE-2017-12842): a 64 byte tx was mined, and the server tries to pass off one half of it as a txid."""
+        t_tx_hash = Transaction(self.VALID_64_BYTE_TX).txid()
+        interface, header = self._block(txids=[Transaction(self.NORMAL_TX).txid(), Transaction(self.NORMAL_TX).txid(), t_tx_hash])
+        for f_tx_hash, fake_branch_node, pos in ((self.TXID_LEFT, self.TXID_RIGHT, 6), (self.TXID_RIGHT, self.TXID_LEFT, 7)):
+            fake_mbranch = [fake_branch_node] + interface.merkle_branch(3)
+            # inner node looks like valid tx (due to attack!), so without knowing tree_depth, raise:
+            with self.assertRaises(InnerNodeOfSpvProofIsValidTx):
+                SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos)
+            # if we know tree_depth the true tree_depth, also raise:
+            with self.assertRaises(MerkleVerificationFailure):
+                SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos, trusted_tree_depth=2)
+            # if we mistakenly trusted the forged tree_depth, then the attack would succeed:
+            self.assertEqual(header['merkle_root'], SPV.hash_merkle_root(fake_mbranch, f_tx_hash, pos, trusted_tree_depth=len(fake_mbranch)))
+            # if we don't know tree_depth, we can learn it from the network:
+            with self.assertRaises(MerkleVerificationFailure):
+                await verify_tx_is_in_block_with_network_fallback(
+                    f_tx_hash, fake_mbranch, pos, header, self.BLOCK_HEIGHT, interface=interface)
+
+    async def test_verify_ok_txids_that_look_like_tx(self):
+        interface, header = self._block(txids=[Transaction(self.NORMAL_TX).txid(), self.TXID_LEFT, self.TXID_RIGHT])
+        for txid, pos in ((self.TXID_LEFT, 2), (self.TXID_RIGHT, 3)):
+            merkle_branch = interface.merkle_branch(pos)
+            # inner node looks like valid tx (accidentally), so without knowing tree_depth, raise:
+            with self.assertRaises(InnerNodeOfSpvProofIsValidTx):
+                _verify_tx_is_in_block(txid, merkle_branch, pos, header, self.BLOCK_HEIGHT)
+            # but if we know tree_depth, don't raise:
+            _verify_tx_is_in_block(txid, merkle_branch, pos, header, self.BLOCK_HEIGHT, trusted_tree_depth=2)
+            # if we don't know tree_depth, we can learn it from the network:
+            await verify_tx_is_in_block_with_network_fallback(
+                txid, merkle_branch, pos, header, self.BLOCK_HEIGHT, interface=interface)
+
+    async def test_verify_fail_invalid_merkle_branch(self):
+        """The slow path still requires a valid merkle branches."""
+        interface, header = self._block(txids=[Transaction(self.NORMAL_TX).txid(), self.TXID_LEFT, self.TXID_RIGHT])
+        other_interface, _ = self._block(txids=[self.TXID_LEFT, self.TXID_LEFT, self.TXID_RIGHT])
+        # TXID_LEFT+TXID_RIGHT will trigger InnerNodeOfSpvProofIsValidTx, and "slow path" with network fallback will be taken.
+        # - detect invalid merkle_branch for coinbase tx:
+        with self.assertRaises(MerkleRootMismatch):
+            await verify_tx_is_in_block_with_network_fallback(
+                self.TXID_LEFT, interface.merkle_branch(2), 2, header, self.BLOCK_HEIGHT, interface=other_interface)
+        # - detect invalid merkle_branch for target tx:
+        with self.assertRaises(MerkleRootMismatch):
+            await verify_tx_is_in_block_with_network_fallback(
+                self.TXID_LEFT, other_interface.merkle_branch(2), 2, header, self.BLOCK_HEIGHT, interface=interface)
+
+    async def test_verify_fail_coinbase_tx_has_nonzero_prevout(self):
+        interface, header = self._block(
+            txids=[Transaction(self.NORMAL_TX).txid(), self.TXID_LEFT, self.TXID_RIGHT],
+            cb_tx=self.NORMAL_TX)
+        with self.assertRaises(CoinbaseTxHasNonzeroPrevout):
+            await verify_tx_is_in_block_with_network_fallback(
+                self.TXID_LEFT, interface.merkle_branch(2), 2, header, self.BLOCK_HEIGHT, interface=interface)
+
+    async def test_verify_fail_network_error(self):
+        interface, header = self._block(txids=[Transaction(self.NORMAL_TX).txid(), self.TXID_LEFT, self.TXID_RIGHT])
+        merkle_branch = interface.merkle_branch(2)
+        interface.txids = []  # server will send error for "blockchain.transaction.id_from_pos"
+        with self.assertRaises(MerkleVerificationFailure):
+            await verify_tx_is_in_block_with_network_fallback(
+                self.TXID_LEFT, merkle_branch, 2, header, self.BLOCK_HEIGHT, interface=interface)
 
 
 class TestVerifier_CVE_2012_2459(ElectrumTestCase):
