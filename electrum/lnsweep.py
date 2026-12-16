@@ -613,9 +613,17 @@ def sweep_their_ctx(
     Outputs with CSV/CLTV are redeemed by LNWatcher.
     """
     our_conf, their_conf = get_ordered_channel_configs(chan=chan, for_us=True)
+    assert chan.is_static_remotekey_enabled()
+    to_remote_address = make_commitment_output_to_remote_address(
+        our_conf.payment_basepoint.pubkey, has_anchors=chan.has_anchors())
+    to_remote_output_idxs = ctx.get_output_idxs_from_address(to_remote_address)
     x = extract_ctx_secrets(chan, ctx)
     if not x:
-        return {}
+        # We do not know their per-commitment point for this ctx, so we cannot find its to_local and its htlcs.
+        # to_remote and our anchor pay to static keys of ours: we sweep them regardless.
+        if not to_remote_output_idxs:
+            return {}
+        return _sweep_their_ctx_anchor_and_to_remote(chan=chan, ctx=ctx, to_remote_output_idxs=to_remote_output_idxs)
     ctn, their_pcp, is_revocation, per_commitment_secret = x
     # to_local
     our_revocation_pubkey = derive_blinded_pubkey(our_conf.revocation_basepoint.pubkey, their_pcp)
@@ -625,10 +633,6 @@ def sweep_their_ctx(
     to_local_address = redeem_script_to_address('p2wsh', witness_script)
     # test if this is their ctx
     found_to_local = bool(ctx.get_output_idxs_from_address(to_local_address))
-    assert chan.is_static_remotekey_enabled()
-    to_remote_address = make_commitment_output_to_remote_address(
-        our_conf.payment_basepoint.pubkey, has_anchors=chan.has_anchors())
-    to_remote_output_idxs = ctx.get_output_idxs_from_address(to_remote_address)
     # received HTLCs, in their ctx --> "timeout"
     # offered HTLCs, in their ctx --> "success"
     htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
