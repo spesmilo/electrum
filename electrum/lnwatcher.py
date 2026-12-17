@@ -20,17 +20,18 @@ if TYPE_CHECKING:
     from .network import Network
     from .lnworker import LNWallet
     from .lnchannel import AbstractChannel
+    from .wallet import Abstract_Wallet
 
 
 class LNWatcher(Logger, EventListener):
     MAX_CALLBACK_TRIGGER_DELAY_SEC = 600
     CALLBACK_LOOP_POLL_INTERVAL_SEC = 5
 
-    def __init__(self, lnworker: 'LNWallet'):
-        self.lnworker = lnworker
+    def __init__(self, wallet: 'Abstract_Wallet'):
+        self.wallet = wallet
         Logger.__init__(self)
-        self.adb = lnworker.wallet.adb
-        self.config = lnworker.config
+        self.adb = wallet.adb
+        self.config = wallet.config
         self.callbacks = {}  # type: Dict[str, Callable[[], Awaitable[None]]]  # address/txo -> lambda function
         self.network = None
         self.register_callbacks()
@@ -110,13 +111,15 @@ class LNWatcher(Logger, EventListener):
         if requires_synchronizer and not self.adb.synchronizer:
             self.logger.debug("synchronizer not set yet")
             return
+        if not self.callbacks:
+            return  # e.g. wallet without lightning
         for key, callback in list(self.callbacks.items()):
             try:
                 await callback()
             except Exception:
                 self.logger.exception(f"LNWatcher callback failed {key=}")
         # send callback to GUI
-        util.trigger_callback('wallet_updated', self.lnworker.wallet)
+        util.trigger_callback('wallet_updated', self.wallet)
         self._last_callback_trigger_ts = now()
 
     @event_listener
@@ -129,7 +132,7 @@ class LNWatcher(Logger, EventListener):
         if adb != self.adb:
             return
         if adb.db.is_in_verified_tx(tx_hash):
-            self.lnworker.maybe_add_backup_from_tx(tx)
+            self._maybe_add_backup_from_tx(tx)
         await self.trigger_callbacks()
 
     @event_listener
@@ -137,7 +140,7 @@ class LNWatcher(Logger, EventListener):
         if adb != self.adb:
             return
         if adb.db.is_in_verified_tx(tx_hash):
-            self.lnworker.maybe_add_backup_from_tx(tx)
+            self._maybe_add_backup_from_tx(tx)
 
     @event_listener
     async def on_event_adb_added_verified_tx(self, adb: AddressSynchronizer, tx_hash: str):
@@ -145,8 +148,12 @@ class LNWatcher(Logger, EventListener):
             return
         if tx := adb.db.get_transaction(tx_hash):
             # if we don't have the tx yet, the backup will be added once the tx gets added
-            self.lnworker.maybe_add_backup_from_tx(tx)
+            self._maybe_add_backup_from_tx(tx)
         await self.trigger_callbacks()
+
+    def _maybe_add_backup_from_tx(self, tx: Transaction) -> None:
+        if self.wallet.lnworker:
+            self.wallet.lnworker.maybe_add_backup_from_tx(tx)
 
     @event_listener
     async def on_event_adb_set_up_to_date(self, adb):
@@ -157,14 +164,15 @@ class LNWatcher(Logger, EventListener):
     def add_channel(self, chan: 'AbstractChannel') -> None:
         outpoint = chan.funding_outpoint.to_str()
         address = chan.get_funding_address()
-        callback = lambda: self.check_onchain_situation(address, outpoint)
+        lnworker = chan.lnworker
+        callback = lambda: self.check_onchain_situation(lnworker, address, outpoint)
         # keyed by outpoint, as we cannot fully enforce uniqueness of the funding address.
         # a remote peer might reuse the funding_pubkey, causing the address to conflict with a channel backup.
         self.add_outpoint_callback(outpoint, callback, address=address, subscribe=chan.need_to_subscribe())
 
     @ignore_exceptions
     @log_exceptions
-    async def check_onchain_situation(self, address: str, funding_outpoint: str) -> None:
+    async def check_onchain_situation(self, lnworker: 'LNWallet', address: str, funding_outpoint: str) -> None:
         # early return if address has not been added yet
         if not self.adb.is_mine(address):
             return
@@ -178,7 +186,7 @@ class LNWatcher(Logger, EventListener):
             self.adb.subscribe_to_outputs(closing_txid)
             closing_tx = self.adb.db.get_transaction(closing_txid)
             if closing_tx:
-                keep_watching = await self.sweep_commitment_transaction(funding_outpoint, closing_tx)
+                keep_watching = await self.sweep_commitment_transaction(lnworker, funding_outpoint, closing_tx)
                 if not keep_watching:
                     self.remove_callback(funding_outpoint)
             else:
@@ -187,6 +195,7 @@ class LNWatcher(Logger, EventListener):
         else:
             keep_watching = True
         await self.update_channel_state(
+            lnworker,
             funding_outpoint=funding_outpoint,
             funding_txid=funding_txid,
             funding_height=funding_height,
@@ -195,13 +204,13 @@ class LNWatcher(Logger, EventListener):
             keep_watching=keep_watching)
 
     def diagnostic_name(self):
-        return f"{self.lnworker.wallet.diagnostic_name()}-LNW"
+        return f"{self.wallet.diagnostic_name()}-LNW"
 
     async def update_channel_state(
-            self, *, funding_outpoint: str, funding_txid: str,
+            self, lnworker: 'LNWallet', *, funding_outpoint: str, funding_txid: str,
             funding_height: TxMinedInfo, closing_txid: str,
             closing_height: TxMinedInfo, keep_watching: bool) -> None:
-        chan = self.lnworker.channel_by_txo(funding_outpoint)
+        chan = lnworker.channel_by_txo(funding_outpoint)
         if not chan:
             return
         chan.update_onchain_state(
@@ -212,9 +221,9 @@ class LNWatcher(Logger, EventListener):
             keep_watching=keep_watching)
         if closing_height.conf > 0:
             self._pending_force_closes.pop(chan, None)
-        await self.lnworker.handle_onchain_state(chan)
+        await lnworker.handle_onchain_state(chan)
 
-    async def sweep_commitment_transaction(self, funding_outpoint: str, closing_tx: Transaction) -> bool:
+    async def sweep_commitment_transaction(self, lnworker: 'LNWallet', funding_outpoint: str, closing_tx: Transaction) -> bool:
         """This function is called when a channel was closed. In this case
         we need to check for redeemable outputs of the commitment transaction
         or spenders down the line (HTLC-timeout/success transactions).
@@ -226,7 +235,7 @@ class LNWatcher(Logger, EventListener):
           - populates wallet._accounting_addresses
         """
         assert closing_tx
-        chan = self.lnworker.channel_by_txo(funding_outpoint)
+        chan = lnworker.channel_by_txo(funding_outpoint)
         if not chan:
             return False
         self._pending_force_closes.pop(chan, None)  # recomputed below
@@ -257,7 +266,7 @@ class LNWatcher(Logger, EventListener):
         local_height = self.adb.get_local_height()
         prev_txid, prev_index = prevout.split(':')
         name = sweep_info.name + ' ' + chan.get_id_for_log()
-        self.lnworker.wallet.set_default_label(prevout, name)
+        self.wallet.set_default_label(prevout, name)
         if isinstance(sweep_info, KeepWatchingTXO):  # haven't yet decided if we want to sweep
             return sweep_info.until_height > local_height
         assert isinstance(sweep_info, SweepInfo), sweep_info
@@ -274,7 +283,7 @@ class LNWatcher(Logger, EventListener):
             if htlc_sweepinfo:
                 self.adb.subscribe_to_outputs(spender_txid)
             for prevout2, htlc_sweep_info in htlc_sweepinfo.items():
-                self.lnworker.wallet.set_default_label(prevout2, htlc_sweep_info.name)
+                self.wallet.set_default_label(prevout2, htlc_sweep_info.name)
                 if isinstance(htlc_sweep_info, KeepWatchingTXO):  # haven't yet decided if we want to sweep
                     keep_watching |= htlc_sweep_info.until_height > local_height
                     continue
@@ -305,7 +314,7 @@ class LNWatcher(Logger, EventListener):
     def maybe_redeem(self, sweep_info: 'SweepInfo') -> bool:
         """ returns 'keep_watching' """
         try:
-            self.lnworker.wallet.txbatcher.add_sweep_input('lnwatcher', sweep_info)
+            self.wallet.txbatcher.add_sweep_input('lnwatcher', sweep_info)
         except BelowDustLimit:
             self.logger.debug(f"maybe_redeem: BelowDustLimit: {sweep_info.name}")
             # utxo is considered dust at *current* fee estimates.
@@ -356,7 +365,7 @@ class LNWatcher(Logger, EventListener):
         prev_txid, prev_index = txin.prevout.to_str().split(':')
         prev_tx = self.adb.db.get_transaction(prev_txid)
         txout = prev_tx.outputs()[int(prev_index)]
-        self.lnworker.wallet._accounting_addresses.add(txout.address)
+        self.wallet._accounting_addresses.add(txout.address)
 
     def maybe_add_pending_forceclose(
         self,

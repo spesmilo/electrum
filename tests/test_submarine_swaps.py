@@ -47,7 +47,6 @@ class MockSwapServerTransport(SwapServerTransport):
 class SwapTestWallet(Standard_Wallet):
     def _start_network_lightning(self):
         # start only the lightning parts the swap manager needs
-        self.lnworker.lnwatcher.start_network(self.network)
         self.lnworker.swap_manager.start_network(self.network)
 
 
