@@ -1103,8 +1103,8 @@ class Commands(Logger):
         arg:int:to_height:Only show transactions that confirmed before(exclusive) given block height
         """
         # trigger lnwatcher callbacks for their side effects: setting labels and accounting_addresses
-        if not self.network and wallet.lnworker:
-            await wallet.lnworker.lnwatcher.trigger_callbacks(requires_synchronizer=False)
+        if not self.network:
+            await wallet.lnwatcher.trigger_callbacks(requires_synchronizer=False)
 
         kwargs = self.get_year_timestamps(year)
         kwargs['from_height'] = from_height
@@ -1888,7 +1888,7 @@ class Commands(Logger):
             } for chan in wallet.lnworker.channels.values() if _filter(chan)
         ]
 
-    @command('wl')
+    @command('w')
     async def list_channel_backups(self, wallet: Abstract_Wallet = None):
         """Return the list of channel backups in the wallet"""
         # FIXME: we need to be online to display capacity of backups
@@ -1957,7 +1957,7 @@ class Commands(Logger):
             raise UserFacingException(f'Cannot delete channel {channel_point}')
         wallet.lnworker.remove_channel(chan_id)
 
-    @command('wpl')
+    @command('wp')
     async def delete_channel_backup(self, channel_point, password=None, wallet: Abstract_Wallet = None):
         """
         Delete a lightning channel backup (only if imported, or channel is in REDEEMED state)
@@ -1975,7 +1975,7 @@ class Commands(Logger):
             raise UserFacingException(f'Cannot delete channel backup {channel_point}')
         wallet.lnbackups.remove_channel_backup(chan_id)
 
-    @command('wnpl')
+    @command('wnp')
     async def request_force_close(self, channel_point, connection_string=None, password=None, wallet: Abstract_Wallet = None):
         """
         Requests the remote to force close a channel.
@@ -1987,12 +1987,14 @@ class Commands(Logger):
         """
         txid, index = channel_point.split(':')
         chan_id, _ = channel_id_from_funding_tx(txid, int(index))
+        if chan_id in wallet.lnbackups.channel_backups and not connection_string:
+            await wallet.lnbackups.request_force_close(chan_id)
+            return
+        if not wallet.has_lightning():
+            raise UserFacingException('Lightning not enabled in this wallet')
         if chan_id not in wallet.lnworker.channels and chan_id not in wallet.lnbackups.channel_backups:
             raise UserFacingException(f'Unknown channel {channel_point}')
-        if chan_id in wallet.lnworker.channels or connection_string:
-            await wallet.lnworker.request_force_close(chan_id, connect_str=connection_string)
-        else:
-            await wallet.lnbackups.request_force_close(chan_id)
+        await wallet.lnworker.request_force_close(chan_id, connect_str=connection_string)
 
     @command('wpl')
     async def export_channel_backup(self, channel_point, password=None, wallet: Abstract_Wallet = None):
@@ -2007,7 +2009,7 @@ class Commands(Logger):
             raise UserFacingException(f'Unknown channel {channel_point}')
         return wallet.lnworker.export_channel_backup(chan_id)
 
-    @command('wl')
+    @command('w')
     async def import_channel_backup(self, encrypted, wallet: Abstract_Wallet = None):
         """
         arg:str:encrypted:Encrypted channel backup

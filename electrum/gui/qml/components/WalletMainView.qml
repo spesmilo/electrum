@@ -169,7 +169,8 @@ Item {
             icon.source: '../../icons/lightning.png'
             action: Action {
                 text: qsTr('Channels');
-                enabled: Daemon.currentWallet.isLightning && app.stack.currentItem.objectName != 'Channels'
+                enabled: (Daemon.currentWallet.isLightning || Daemon.currentWallet.channelModel.count > 0) &&
+                    app.stack.currentItem.objectName != 'Channels'
                 onTriggered: menu.openPage(Qt.resolvedUrl('Channels.qml'))
             }
         }

@@ -86,7 +86,8 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
             self.channelidChanged.emit()
 
     def load(self):
-        lnchannels = self._wallet.wallet.lnworker.get_channel_objects()
+        wallet = self._wallet.wallet
+        lnchannels = wallet.lnworker.get_channel_objects() if wallet.lnworker else wallet.lnbackups.channel_backups
         for channel in lnchannels.values():
             if self._channelid == channel.channel_id.hex():
                 self._channel = channel
@@ -96,7 +97,8 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
     def name(self) -> str:
         if not self._channel:
             return ''
-        return self._wallet.wallet.lnworker.lnpeermgr.get_node_alias(self._channel.node_id) or ''
+        lnworker = self._wallet.wallet.lnworker
+        return (lnworker and lnworker.lnpeermgr.get_node_alias(self._channel.node_id)) or ''
 
     @pyqtProperty(str, notify=channelChanged)
     def pubkey(self) -> str:

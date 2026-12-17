@@ -40,20 +40,24 @@ Pane {
             }
 
             Label {
+                visible: Daemon.currentWallet.isLightning
                 text: qsTr('You can send') + ':'
                 color: Material.accentColor
             }
 
             FormattedAmount {
+                visible: Daemon.currentWallet.isLightning
                 amount: Daemon.currentWallet.lightningCanSend
             }
 
             Label {
+                visible: Daemon.currentWallet.isLightning
                 text: qsTr('You can receive') + ':'
                 color: Material.accentColor
             }
 
             FormattedAmount {
+                visible: Daemon.currentWallet.isLightning
                 amount: Daemon.currentWallet.lightningCanReceive
             }
         }
@@ -132,7 +136,8 @@ Pane {
             FlatButton {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
-                enabled: Daemon.currentWallet.canHaveLightning && Daemon.currentWallet.confirmedBalance.satsInt > 0
+                enabled: Daemon.currentWallet.isLightning && Daemon.currentWallet.canHaveLightning &&
+                    Daemon.currentWallet.confirmedBalance.satsInt > 0
                 text: qsTr('Open Channel')
                 onClicked: {
                     if (Daemon.currentWallet.channelModel.count == 0) {

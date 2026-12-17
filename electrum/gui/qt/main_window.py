@@ -178,7 +178,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         assert wallet, "no wallet"
         self.wallet = wallet
         self._protected_requires_password = self.wallet.has_keystore_encryption
-        if wallet.has_lightning() and not self.config.cv.GUI_QT_SHOW_TAB_CHANNELS.is_set():
+        if (wallet.has_lightning() or wallet.lnbackups.channel_backups) and not self.config.cv.GUI_QT_SHOW_TAB_CHANNELS.is_set():
             self.config.GUI_QT_SHOW_TAB_CHANNELS = True  # override default, but still allow disabling tab manually
 
         Exception_Hook.maybe_setup(config=self.config, wallet=self.wallet)
@@ -586,8 +586,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
     @profiler
     def load_wallet(self, wallet: Abstract_Wallet):
         self.update_recently_opened_menu()
-        if wallet.has_lightning():
-            util.trigger_callback('channels_updated', wallet)
+        util.trigger_callback('channels_updated', wallet)
         self.need_update.set()
         # Once GUI has been initialized check if we want to announce something since the callback has been called before the GUI was initialized
         # update menus
@@ -2316,9 +2315,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
     def import_channel_backup(self, encrypted: str):
         if not self.question('Import channel backup?'):
             return
-        if not self.wallet.lnworker:
-            self.show_error(_('Lightning is disabled'))
-            return
         try:
             self.wallet.lnbackups.import_channel_backup(encrypted)
         except UserFacingException as e:
@@ -2773,11 +2769,9 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.closing_warning_callbacks.append(warning_callback)
 
     def _check_ongoing_force_closures(self) -> Optional[str]:
-        if not self.wallet.has_lightning():
-            return None
         if not self.network:
             return None
-        force_closes = self.wallet.lnworker.lnwatcher.get_pending_force_closes()
+        force_closes = self.wallet.lnwatcher.get_pending_force_closes()
         if not force_closes:
             return
         # the htlc that expires first determines how long we can stay offline

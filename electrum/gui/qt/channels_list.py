@@ -98,7 +98,7 @@ class ChannelsList(MyTreeView):
             labels[subject] = label
         status = chan.get_state_for_GUI()
         closed = chan.is_closed()
-        node_alias = self.lnworker.lnpeermgr.get_node_alias(chan.node_id) or chan.node_id.hex()
+        node_alias = (self.lnworker and self.lnworker.lnpeermgr.get_node_alias(chan.node_id)) or chan.node_id.hex()
         capacity_str = self.main_window.format_amount(chan.get_capacity(), whitespaces=True)
         return {
             self.Columns.SHORT_CHANID: chan.short_id_for_GUI(),
@@ -205,7 +205,7 @@ class ChannelsList(MyTreeView):
 
     def get_rebalance_pair(self):
         selected = self.selected_in_column(self.Columns.NODE_ALIAS)
-        if len(selected) == 2:
+        if len(selected) == 2 and self.lnworker:
             idx1 = selected[0]
             idx2 = selected[1]
             channel_id1 = idx1.sibling(idx1.row(), self.Columns.NODE_ALIAS).data(ROLE_CHANNEL_ID)
@@ -225,7 +225,7 @@ class ChannelsList(MyTreeView):
 
     def on_double_click(self, idx):
         channel_id = idx.sibling(idx.row(), self.Columns.NODE_ALIAS).data(ROLE_CHANNEL_ID)
-        chan = self.lnworker.get_channel_by_id(channel_id) or self.wallet.lnbackups.channel_backups[channel_id]
+        chan = self.wallet.lnbackups.channel_backups.get(channel_id) or self.lnworker.get_channel_by_id(channel_id)
         self.main_window.show_channel_details(chan)
 
     def create_menu(self, position):
@@ -250,7 +250,7 @@ class ChannelsList(MyTreeView):
         if not item:
             return
         channel_id = idx.sibling(idx.row(), self.Columns.NODE_ALIAS).data(ROLE_CHANNEL_ID)
-        chan = self.lnworker.get_channel_by_id(channel_id) or self.wallet.lnbackups.channel_backups[channel_id]
+        chan = self.wallet.lnbackups.channel_backups.get(channel_id) or self.lnworker.get_channel_by_id(channel_id)
         menu.addAction(_("Details"), lambda: self.main_window.show_channel_details(chan))
         menu.addSeparator()
         cc = self.add_copy_menu(menu, idx)
@@ -312,10 +312,11 @@ class ChannelsList(MyTreeView):
         self.model().clear()
         self.update_headers(self.headers)
         self.set_visibility_of_columns()
-        if not wallet.lnworker:
-            return
-        self.update_can_send(wallet.lnworker)
-        channels = wallet.lnworker.get_channel_objects()
+        if wallet.lnworker:
+            self.update_can_send(wallet.lnworker)
+            channels = wallet.lnworker.get_channel_objects()
+        else:
+            channels = wallet.lnbackups.channel_backups
         for chan in channels.values():
             field_map = self.format_fields(chan)
             items = [QtGui.QStandardItem(field_map[col]) for col in sorted(field_map)]
@@ -363,13 +364,13 @@ class ChannelsList(MyTreeView):
     def create_toolbar(self, config):
         toolbar, menu = self.create_toolbar_with_menu('')
         self.can_send_label = toolbar.itemAt(0).widget()
-        menu.addAction(_('Rebalance channels'), lambda: self.on_rebalance())
-        menu.addAction(read_QIcon('update.png'), _('Submarine swap'), lambda: self.main_window.run_swap_dialog())
+        rebalance = menu.addAction(_('Rebalance channels'), lambda: self.on_rebalance())
+        swap = menu.addAction(read_QIcon('update.png'), _('Submarine swap'), lambda: self.main_window.run_swap_dialog())
         menu.addSeparator()
         menu.addAction(_("Import channel backup"), lambda: self.main_window.do_process_from_text_channel_backup())
-        # only enable menu if has LN. Or we could selectively enable menu items?
-        #     and maybe add item "main_window.init_lightning_dialog()" when applicable
-        menu.setEnabled(self.wallet.has_lightning())
+        # backups can be imported without LN
+        rebalance.setEnabled(self.wallet.has_lightning())
+        swap.setEnabled(self.wallet.has_lightning())
         self.new_channel_button = EnterButton(_('New Channel'), self.main_window.new_channel_dialog)
         if not self.wallet.can_have_lightning():
             self.new_channel_button.setEnabled(False)
