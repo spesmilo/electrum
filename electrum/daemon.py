@@ -514,9 +514,9 @@ class Daemon(Logger):
             path, password, upgrade=upgrade, config=self.config, force_check_password=force_check_password)
         if self.network:
             wallet.start_network(self.network)
-        elif wallet.lnworker:
+        else:
             # in offline mode, we need to trigger callbacks
-            coro = wallet.lnworker.lnwatcher.trigger_callbacks(requires_synchronizer=False)
+            coro = wallet.lnwatcher.trigger_callbacks(requires_synchronizer=False)
             asyncio.run_coroutine_threadsafe(coro, self.asyncio_loop)
         self.add_wallet(wallet)
         if self.config.get('wallet_path') is None:
