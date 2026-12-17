@@ -232,18 +232,23 @@ class ChannelConfig(StoredObject):
             **kwargs,
         )
 
+    @property
+    def static_pubkeys(self) -> Tuple[bytes, ...]:
+        """The funding pubkey and the basepoints of this side. Determined on channel setup."""
+        return tuple(key.pubkey for key in (
+            self.payment_basepoint,
+            self.multisig_key,
+            self.htlc_basepoint,
+            self.delayed_basepoint,
+            self.revocation_basepoint,
+        ))
+
     def validate_params(
             self, *, funding_sat: int, config: 'SimpleConfig', peer_features: 'LnFeatures',
             is_local: bool = False) -> None:
         conf_name = 'LOCAL' if is_local else 'REMOTE'
-        for key in (
-                self.payment_basepoint,
-                self.multisig_key,
-                self.htlc_basepoint,
-                self.delayed_basepoint,
-                self.revocation_basepoint
-        ):
-            if not (len(key.pubkey) == 33 and ecc.ECPubkey.is_pubkey_bytes(key.pubkey)):
+        for pubkey in self.static_pubkeys:
+            if not (len(pubkey) == 33 and ecc.ECPubkey.is_pubkey_bytes(pubkey)):
                 raise Exception(f"{conf_name}. invalid pubkey in channel config")
         if funding_sat < MIN_FUNDING_SAT:
             raise Exception(f"funding_sat too low: {funding_sat} sat < {MIN_FUNDING_SAT}")
@@ -302,6 +307,9 @@ class ChannelConfig(StoredObject):
         local_config.validate_params(funding_sat=funding_sat, config=config, peer_features=peer_features, is_local=True)
         remote_config.validate_params(funding_sat=funding_sat, config=config, peer_features=peer_features)
         # now do tests that need access to both configs
+        if set(local_config.static_pubkeys) & set(remote_config.static_pubkeys):
+            # lnsweep decides who closed based on the pubkeys, they must not reuse our pubkeys to create confusion
+            raise Exception("the remote uses a pubkey of ours as one of its own")
         if is_local_initiator:
             funder, fundee = LOCAL, REMOTE
             funder_config, fundee_config = local_config, remote_config
