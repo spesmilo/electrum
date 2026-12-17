@@ -301,7 +301,7 @@ class AbstractChannel(Logger, ABC):
     def get_remote_peer_sent_error(self) -> Optional[str]:
         return None
 
-    def get_ctx_sweep_info(self, ctx: Transaction) -> Tuple[bool, Dict[str, MaybeSweepInfo]]:
+    def get_ctx_sweep_info(self, ctx: Transaction) -> Dict[str, MaybeSweepInfo]:
         our_sweep_info = self.create_sweeptxs_for_our_ctx(ctx)
         their_sweep_info = self.create_sweeptxs_for_their_ctx(ctx)
         if our_sweep_info:
@@ -321,8 +321,7 @@ class AbstractChannel(Logger, ABC):
                 self.logger.info(f'they (remote) force closed.')
             else:
                 self.logger.info(f'not sure who closed. maybe co-op close?')
-        is_local_ctx = who_closed == LOCAL
-        return is_local_ctx, sweep_info
+        return sweep_info
 
     def maybe_sweep_htlcs(self, ctx: Transaction, htlc_tx: Transaction) -> Dict[str, MaybeSweepInfo]:
         return {}
