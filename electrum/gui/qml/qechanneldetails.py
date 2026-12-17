@@ -299,7 +299,9 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
             try:
                 self._is_closing = True
                 self.isClosingChanged.emit()
-                if closetype == 'remote_force':
+                if closetype == 'remote_force' and self._channel.is_backup():
+                    self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnbackups.request_force_close(channel_id))
+                elif closetype == 'remote_force':
                     self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnworker.request_force_close(channel_id))
                 elif closetype == 'local_force':
                     self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnworker.force_close_channel(channel_id))
@@ -316,7 +318,7 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
     @pyqtSlot()
     def deleteChannel(self):
         if self.isBackup:
-            self._wallet.wallet.lnworker.remove_channel_backup(self._channel.channel_id)
+            self._wallet.wallet.lnbackups.remove_channel_backup(self._channel.channel_id)
         else:
             self._wallet.wallet.lnworker.remove_channel(self._channel.channel_id)
 

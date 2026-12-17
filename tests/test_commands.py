@@ -916,7 +916,8 @@ class TestCommandsTestnet(ElectrumTestCase):
     def mock_lnworker(w, channels=None, channel_backups=None):
         w.lnworker = mock.Mock()
         w.lnworker.channels = channels if channels else {}
-        w.lnworker.channel_backups = channel_backups if channel_backups else {}
+        w.lnbackups = mock.Mock()
+        w.lnbackups.channel_backups = channel_backups if channel_backups else {}
 
     @classmethod
     def _chan_id_for(cls, channel_point: str) -> bytes:
@@ -992,4 +993,4 @@ class TestCommandsTestnet(ElectrumTestCase):
         self.mock_lnworker(w, None, {chan_id: chan})
         result = await cmds.delete_channel_backup(self._CHANNEL_POINT, wallet=w)
         self.assertIsNone(result)
-        w.lnworker.remove_channel_backup.assert_called_once_with(chan_id)
+        w.lnbackups.remove_channel_backup.assert_called_once_with(chan_id)

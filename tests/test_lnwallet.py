@@ -777,9 +777,14 @@ class TestChannelBackup(ToyServerTestCase):
     def create_deterministic_wallet(self, instance: ToyInstance) -> Abstract_Wallet:
         return self.create_wallet(instance.name, instance=instance)
 
-    def create_non_deterministic_xprv_wallet(self, instance: ToyInstance) -> Abstract_Wallet:
+    def create_xprv_wallet_without_lightning(self, instance: ToyInstance) -> Abstract_Wallet:
         xprv = keystore.from_seed(SEED, passphrase=instance.name).get_master_private_key(None)
         wallet = self.create_wallet(instance.name, text=xprv, instance=instance)
+        self.assertFalse(wallet.has_lightning())
+        return wallet
+
+    def create_non_deterministic_xprv_wallet(self, instance: ToyInstance) -> Abstract_Wallet:
+        wallet = self.create_xprv_wallet_without_lightning(instance)
         wallet.init_lightning(password=None)
         self.assertFalse(wallet.lnworker.has_deterministic_node_id())
         return wallet
@@ -848,9 +853,11 @@ class TestChannelBackup(ToyServerTestCase):
         self, *,
         create_alice_cb: Callable[[ToyInstance], Abstract_Wallet],
         anchors: bool,
+        restore_alice_cb: Optional[Callable[[ToyInstance], Abstract_Wallet]] = None,
     ) -> None:
         """Alice exports a channel backup, then loses her wallet db. She restores her wallet, imports
         the backup, and asks bob to force-close, so that she can claim her to_remote output."""
+        restore_alice_cb = restore_alice_cb or create_alice_cb
         alice = create_alice_cb(self.alice_instance)
         chan = await self.fund_and_open_channel(alice, anchors=anchors)
         chan_id = chan.channel_id
@@ -862,19 +869,20 @@ class TestChannelBackup(ToyServerTestCase):
 
         # alice loses her wallet db, and restores the wallet from her seed
         await self.stop_wallet(alice)
-        alice = create_alice_cb(self.alice_instance)
+        alice = restore_alice_cb(self.alice_instance)
         await self.sync()
-        self.assertEqual({}, dict(alice.lnworker.channels))
-        self.assertEqual({}, dict(alice.lnworker.channel_backups))
+        self.assertEqual({}, dict(alice.lnbackups.channel_backups))
         onchain_balance_before = sum(alice.get_balance())
 
         # alice imports the channel backup, and asks bob to force-close
-        alice.lnworker.import_channel_backup(backup)
-        cb = alice.lnworker.channel_backups[chan_id]
+        alice.lnbackups.import_channel_backup(backup)
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertEqual(anchors, cb.has_anchors())
-        self.assertEqual(alice.lnworker.has_deterministic_node_id(), alice.lnworker.node_keypair.privkey == cb.cb.privkey)
+        if alice.lnworker:
+            self.assertEqual({}, dict(alice.lnworker.channels))
+            self.assertEqual(alice.lnworker.has_deterministic_node_id(), alice.lnworker.node_keypair.privkey == cb.cb.privkey)
         await self.wait_until(lambda: cb.get_state() == ChannelState.FUNDED)
-        await alice.lnworker.request_force_close(chan_id)
+        await alice.lnbackups.request_force_close(chan_id)
 
         # bob force-closes with his own ctx, and alice claims her balance out of it
         await self.claim_to_remote_from_their_ctx(alice, chan)
@@ -891,6 +899,20 @@ class TestChannelBackup(ToyServerTestCase):
 
     async def test_request_fclose_from_srk_chan_backup_non_deterministic_lightning(self):
         await self._test_request_fclose_from_chan_backup(create_alice_cb=self.create_non_deterministic_xprv_wallet, anchors=False)
+
+    async def test_request_fclose_from_anchor_chan_backup_restored_without_lightning(self):
+        await self._test_request_fclose_from_chan_backup(
+            create_alice_cb=self.create_non_deterministic_xprv_wallet,
+            restore_alice_cb=self.create_xprv_wallet_without_lightning,
+            anchors=True,
+        )
+
+    async def test_request_fclose_from_srk_chan_backup_restored_without_lightning(self):
+        await self._test_request_fclose_from_chan_backup(
+            create_alice_cb=self.create_non_deterministic_xprv_wallet,
+            restore_alice_cb=self.create_xprv_wallet_without_lightning,
+            anchors=False,
+        )
 
     async def test_save_backup_includes_channel_backups(self):
         """Wallet backup files contain a channel backup blob for each open channel."""
@@ -950,15 +972,15 @@ class TestChannelBackup(ToyServerTestCase):
         cb_storage = ImportedChannelBackupStorage.from_encrypted_str(backup, password=alice.get_fingerprint())
         v2_blob = self.serialize_v2_channel_backup(cb_storage)
         backup_v2 = 'channel_backup:' + pw_encode_with_version_and_mac(v2_blob, alice.get_fingerprint())
-        alice.lnworker.import_channel_backup(backup_v2)
+        alice.lnbackups.import_channel_backup(backup_v2)
         self.assertEqual(v2_blob.hex(), alice.lnworker.db.get_dict("imported_channel_backups")[chan_id.hex()])
-        cb = alice.lnworker.channel_backups[chan_id]
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertEqual(2, cb.cb.backup_version)
         self.assertTrue(cb.has_anchors())  # inferred from the multisig key
         self.assertTrue(cb.can_sweep_their_ctx_to_remote())
 
         await self.wait_until(lambda: cb.get_state() == ChannelState.FUNDED)
-        await alice.lnworker.request_force_close(chan_id)
+        await alice.lnbackups.request_force_close(chan_id)
 
         # bob force-closes with his own ctx, and alice sweeps to_remote and her anchor
         await self.claim_to_remote_from_their_ctx(alice, chan)
@@ -993,8 +1015,8 @@ class TestChannelBackup(ToyServerTestCase):
         await self.sync()
         self.assertEqual({}, dict(alice.lnworker.channels))
         onchain_balance_before = sum(alice.get_balance())
-        alice.lnworker.import_channel_backup(backup)
-        cb = alice.lnworker.channel_backups[chan_id]
+        alice.lnbackups.import_channel_backup(backup)
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertEqual(anchors, cb.has_anchors())
 
         # once the CSV delay expired, alice claims her balance out of her old ctx
@@ -1044,8 +1066,8 @@ class TestChannelBackup(ToyServerTestCase):
         await self.sync()
         self.assertEqual({}, dict(alice.lnworker.channels))
         onchain_balance_before = sum(alice.get_balance())
-        await self.wait_until(lambda: chan_id in alice.lnworker.channel_backups)
-        cb = alice.lnworker.channel_backups[chan_id]
+        await self.wait_until(lambda: chan_id in alice.lnbackups.channel_backups)
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertFalse(cb.is_imported)
         await self.wait_until(lambda: cb.get_state() == ChannelState.FUNDED)
 
@@ -1055,7 +1077,7 @@ class TestChannelBackup(ToyServerTestCase):
             'bob': LNPeerAddr(host=bob_host, port=int(bob_port), pubkey=self.bob.lnworker.node_keypair.pubkey),
         }
         self.addCleanup(lambda: electrum.trampoline._TRAMPOLINE_NODES_UNITTESTS.clear())
-        await alice.lnworker.request_force_close(chan_id)
+        await alice.lnbackups.request_force_close(chan_id)
 
         # bob force-closes with his own ctx, and alice claims her balance out of it
         await self.claim_to_remote_from_their_ctx(alice, chan)
@@ -1082,20 +1104,20 @@ class TestChannelBackup(ToyServerTestCase):
         cb_storage = ImportedChannelBackupStorage.from_encrypted_str(backup, password=alice.get_fingerprint())
         v2_blob = self.serialize_v2_channel_backup(cb_storage)
         backup_v2 = 'channel_backup:' + pw_encode_with_version_and_mac(v2_blob, alice.get_fingerprint())
-        alice.lnworker.import_channel_backup(backup_v2)
+        alice.lnbackups.import_channel_backup(backup_v2)
         self.assertEqual(v2_blob.hex(), alice.lnworker.db.get_dict("imported_channel_backups")[chan_id.hex()])
-        cb = alice.lnworker.channel_backups[chan_id]
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertEqual(2, cb.cb.backup_version)
 
         # now import the newer backup
-        alice.lnworker.import_channel_backup(backup)
+        alice.lnbackups.import_channel_backup(backup)
         self.assertEqual(cb_storage.to_bytes().hex(), alice.lnworker.db.get_dict("imported_channel_backups")[chan_id.hex()])
-        cb = alice.lnworker.channel_backups[chan_id]
+        cb = alice.lnbackups.channel_backups[chan_id]
         self.assertGreater(cb.cb.backup_version, 2)
 
         # now try importing an older version again, this should not work
         with self.assertRaises(UserFacingException):
-            alice.lnworker.import_channel_backup(backup_v2)
+            alice.lnbackups.import_channel_backup(backup_v2)
 
     async def test_channel_backup_with_same_funding_address_as_channel(self):
         """
@@ -1111,12 +1133,13 @@ class TestChannelBackup(ToyServerTestCase):
         backup = alice.lnworker.export_channel_backup(chan.channel_id)
         cb_storage = ImportedChannelBackupStorage.from_encrypted_str(backup, password=alice.get_fingerprint())
         cb_storage = dataclasses.replace(cb_storage, funding_txid=os.urandom(32).hex())
-        alice.lnworker.import_channel_backup('channel_backup:' + pw_encode_with_version_and_mac(cb_storage.to_bytes(), alice.get_fingerprint()))
-        cb = alice.lnworker.channel_backups[cb_storage.channel_id()]
+        alice.lnbackups.import_channel_backup('channel_backup:' + pw_encode_with_version_and_mac(cb_storage.to_bytes(), alice.get_fingerprint()))
+        cb = alice.lnbackups.channel_backups[cb_storage.channel_id()]
         self.assertEqual(chan.get_funding_address(), cb.get_funding_address())
         self.assertEqual({chan.funding_outpoint.to_str(), cb.funding_outpoint.to_str()}, set(lnwatcher.callbacks))
 
         # wallet load
         lnwatcher.callbacks.clear()
         alice.lnworker.subscribe_to_channels()
+        alice.lnbackups.subscribe_to_channels()
         self.assertEqual({chan.funding_outpoint.to_str(), cb.funding_outpoint.to_str()}, set(lnwatcher.callbacks))

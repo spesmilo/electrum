@@ -785,7 +785,7 @@ class QEWallet(AuthMixin, QObject, QtEventListener):
     @pyqtSlot(str)
     def importChannelBackup(self, backup_str):
         try:
-            self.wallet.lnworker.import_channel_backup(backup_str)
+            self.wallet.lnbackups.import_channel_backup(backup_str)
         except UserFacingException as e:
             self.importChannelBackupFailed.emit(str(e))
         except Exception as e:

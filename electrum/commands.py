@@ -1900,7 +1900,7 @@ class Commands(Logger):
                 'channel_point': chan.funding_outpoint.to_str(),
                 'closing_txid': chan.get_closing_height()[0] if chan.get_closing_height() else None,
                 'state': chan.get_state().name,
-            } for chan in wallet.lnworker.channel_backups.values()
+            } for chan in wallet.lnbackups.channel_backups.values()
         ]
 
     @command('wnl')
@@ -1966,14 +1966,14 @@ class Commands(Logger):
         """
         txid, index = channel_point.split(':')
         chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        if chan_id not in wallet.lnworker.channel_backups:
+        if chan_id not in wallet.lnbackups.channel_backups:
             raise UserFacingException(f'Unknown channel backup {channel_point}')
-        chan = wallet.lnworker.channel_backups[chan_id]
+        chan = wallet.lnbackups.channel_backups[chan_id]
         if not chan.is_backup():
             raise UserFacingException(f'{channel_point} is not a channel backup, use delete_channel instead')
         if not chan.can_be_deleted():
             raise UserFacingException(f'Cannot delete channel backup {channel_point}')
-        wallet.lnworker.remove_channel_backup(chan_id)
+        wallet.lnbackups.remove_channel_backup(chan_id)
 
     @command('wnpl')
     async def request_force_close(self, channel_point, connection_string=None, password=None, wallet: Abstract_Wallet = None):
@@ -1987,9 +1987,12 @@ class Commands(Logger):
         """
         txid, index = channel_point.split(':')
         chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        if chan_id not in wallet.lnworker.channels and chan_id not in wallet.lnworker.channel_backups:
+        if chan_id not in wallet.lnworker.channels and chan_id not in wallet.lnbackups.channel_backups:
             raise UserFacingException(f'Unknown channel {channel_point}')
-        await wallet.lnworker.request_force_close(chan_id, connect_str=connection_string)
+        if chan_id in wallet.lnworker.channels or connection_string:
+            await wallet.lnworker.request_force_close(chan_id, connect_str=connection_string)
+        else:
+            await wallet.lnbackups.request_force_close(chan_id)
 
     @command('wpl')
     async def export_channel_backup(self, channel_point, password=None, wallet: Abstract_Wallet = None):
@@ -2009,7 +2012,7 @@ class Commands(Logger):
         """
         arg:str:encrypted:Encrypted channel backup
         """
-        return wallet.lnworker.import_channel_backup(encrypted)
+        return wallet.lnbackups.import_channel_backup(encrypted)
 
     @command('wnpl')
     async def get_channel_ctx(self, channel_point, password=None, iknowwhatimdoing=False, wallet: Abstract_Wallet = None):
