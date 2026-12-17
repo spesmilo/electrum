@@ -82,6 +82,7 @@ from .invoices import BaseInvoice, Invoice, Request, PR_PAID, PR_UNPAID, PR_EXPI
 from .contacts import Contacts
 from .mnemonic import Mnemonic
 from .lnworker import LNWallet
+from .lnwatcher import LNWatcher
 from .lnutil import MIN_FUNDING_SAT, RECEIVED, SENT
 from .lntransport import extract_nodeid
 from .descriptor import Descriptor
@@ -455,6 +456,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
         self.load_keystore()
         self.txbatcher = TxBatcher(self)
+        self.lnwatcher = LNWatcher(self)
         self._init_lnworker()
         self._init_requests_rhash_index()
         self._prepare_onchain_invoice_paid_detection()
@@ -612,6 +614,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 if self.lnworker:
                     await self.lnworker.stop()
                     self.lnworker = None
+                await self.lnwatcher.stop()
                 if self.network:
                     self.network = None
                 if self.taskgroup:
@@ -653,8 +656,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             self.save_db()
         # fire triggers
         if status_changed or up_to_date:  # suppress False->False transition, as it is spammy
-            if self.lnworker:
-                await self.lnworker.lnwatcher.trigger_callbacks()
+            await self.lnwatcher.trigger_callbacks()
             util.trigger_callback('wallet_updated', self)
             util.trigger_callback('status')
             self.up_to_date_changed_event.set()
@@ -721,6 +723,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             assert network.config is self.config
             asyncio.run_coroutine_threadsafe(self.main_loop(), self.network.asyncio_loop)
             self.adb.start_network(network)
+            self.lnwatcher.start_network(network)
             if self.lnworker:
                 self._start_network_lightning()
 

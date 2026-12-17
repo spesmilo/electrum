@@ -1000,7 +1000,7 @@ class PaySession(Logger):
 
 class LNWallet(Logger):
 
-    lnwatcher: Optional['LNWatcher']
+    lnwatcher: 'LNWatcher'
     MPP_EXPIRY = 120
     TIMEOUT_SHUTDOWN_FAIL_PENDING_HTLCS = 3  # seconds
     PAYMENT_TIMEOUT = 120
@@ -1030,7 +1030,7 @@ class LNWallet(Logger):
         self.lock = threading.RLock()
         self.lnpeermgr = LNPeerManager(self.node_keypair, features=features, config=self.config, lnwallet_or_lngossip=self)
         self.taskgroup = OldTaskGroup()
-        self.lnwatcher = LNWatcher(self)
+        self.lnwatcher = wallet.lnwatcher
         self.lnrater: LNRater = None
         # "RHASH:direction" -> amount_msat, status, min_final_cltv_delta, expiry_delay, creation_ts, invoice_features
         self.payment_info = self.db.get_dict('lightning_payments')  # type: dict[str, Tuple[Optional[int], int, int, int, int, int]]
@@ -1217,7 +1217,6 @@ class LNWallet(Logger):
         assert network.config is self.config
         asyncio.run_coroutine_threadsafe(self.main_loop(), get_asyncio_loop())
         self.lnpeermgr.start_network(network, listen=True)
-        self.lnwatcher.start_network(network)
         self.swap_manager.start_network(network)
         self.lnrater = LNRater(self, network)
         self.onion_message_manager.start_network(network=network)
@@ -1232,9 +1231,6 @@ class LNWallet(Logger):
         async with ignore_after(self.TIMEOUT_SHUTDOWN_FAIL_PENDING_HTLCS):
             await self.wait_for_received_pending_htlcs_to_get_removed()
         await self.lnpeermgr.stop()
-        if self.lnwatcher:
-            await self.lnwatcher.stop()
-            self.lnwatcher = None
         if self.swap_manager and self.swap_manager.network:  # may not be present in tests
             await self.swap_manager.stop()
         if self.onion_message_manager:
