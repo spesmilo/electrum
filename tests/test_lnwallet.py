@@ -11,13 +11,15 @@ import electrum_ecc as ecc
 
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL
 from electrum import bitcoin, keystore
+from electrum.bip32 import BIP32Node
+from electrum.blockchain import Blockchain
 from electrum.bitcoin import COIN
 import electrum.trampoline
 from electrum.channel_db import UpdateStatus
 from electrum.lnutil import (
     RECEIVED, SENT, MIN_FINAL_CLTV_DELTA_ACCEPTED, serialize_htlc_key, LnFeatures, HTLCOwner, PaymentFailure,
     LOCAL, REMOTE, ImportedChannelBackupStorage, make_commitment_output_to_anchor_address, UpdateAddHtlc,
-    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE,
+    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE, DEPRECATED_CHAN_FCLOSE_DELAY_SEC,
 )
 from electrum.logging import console_stderr_handler
 from electrum.lnmsg import decode_msg
@@ -26,6 +28,7 @@ from electrum.bolt11 import encode_bolt11_invoice, BOLT11Addr
 from electrum.lntransport import LNPeerAddr
 from electrum.invoices import LN_EXPIRY_NEVER, PR_UNPAID, PR_INFLIGHT, Invoice
 from electrum.lnpeer import Peer
+from electrum.lnworker import LNWallet
 from electrum.lnchannel import Channel, ChannelBackup, ChannelState
 from electrum.lnonion import (
     OnionPacket, OnionRoutingFailure, OnionFailureCode, ProcessedOnionPacket, OnionHopsDataSingle,
@@ -34,7 +37,7 @@ from electrum.mpp_split import SplitConfig, SplitConfigRating
 from electrum.crypto import sha256, pw_encode_with_version_and_mac
 from electrum.simple_config import SimpleConfig
 from electrum.transaction import Transaction, TxOutpoint, BCDataStream
-from electrum.util import bfh, UserFacingException
+from electrum.util import bfh, UserFacingException, now
 from electrum.storage import WalletStorage
 from electrum.wallet import Abstract_Wallet
 from electrum.wallet_db import WalletDB
@@ -780,7 +783,12 @@ class TestChannelBackup(ToyServerTestCase):
     def create_non_deterministic_xprv_wallet(self, instance: ToyInstance) -> Abstract_Wallet:
         xprv = keystore.from_seed(SEED, passphrase=instance.name).get_master_private_key(None)
         wallet = self.create_wallet(instance.name, text=xprv, instance=instance)
-        wallet.init_lightning(password=None)
+        # lightning_privkey2 created by an older version
+        ln_xprv = BIP32Node.from_rootseed(os.urandom(32), xtype='standard').to_xprv()
+        wallet.db.put('lightning_privkey2', ln_xprv)
+        wallet.lnworker = LNWallet(wallet, ln_xprv)
+        wallet.can_have_lightning = lambda: True
+        wallet._start_network_lightning()
         self.assertFalse(wallet.lnworker.has_deterministic_node_id())
         return wallet
 
@@ -843,6 +851,49 @@ class TestChannelBackup(ToyServerTestCase):
         self.assertEqual(0, unconfirmed_balance)
         self.assertGreater(confirmed_balance, balance_before + chan_balance_sat * 0.9)
         self.assertTrue(cb.is_closed())
+
+    async def test_lightning_privkey2_deleted_after_coop_close(self):
+        alice = self.create_non_deterministic_xprv_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+
+        # on restart, alice keeps her key, and closes the channel once it is reestablished
+        self.enterContext(mock.patch.object(Blockchain, 'is_tip_stale', lambda _: False))  # toy headers are old
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertFalse(alice.can_have_lightning())
+        chan = alice.lnworker.get_channel_by_id(chan.channel_id)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.CLOSING)
+        await self.mine_blocks(21)  # deeply mined
+        await self.wait_until(lambda: chan.is_redeemed())
+        self.assertIsNotNone(alice.db.get('lightning_privkey2'))
+
+        # on next restart, the key is deleted
+        alice = await self.restart_wallet(alice, instance=self.alice_instance)
+        self.assertIsNone(alice.db.get('lightning_privkey2'))
+        self.assertIsNone(alice.lnworker)
+
+    async def test_non_deterministic_chan_force_closed_after_one_month(self):
+        await self._test_deprecated_chan_force_closed_after_one_month(
+            create_alice_cb=self.create_non_deterministic_xprv_wallet, anchors=True)
+
+    async def test_srk_chan_force_closed_after_one_month(self):
+        await self._test_deprecated_chan_force_closed_after_one_month(
+            create_alice_cb=self.create_deterministic_wallet, anchors=False)
+
+    async def _test_deprecated_chan_force_closed_after_one_month(
+        self, *,
+        create_alice_cb: Callable[[ToyInstance], Abstract_Wallet],
+        anchors: bool,
+    ):
+        alice = create_alice_cb(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=anchors)
+        await self.stop_wallet(self.bob)  # alice cannot coop close
+        self.alice_instance.config.TEST_LN_OPEN_SRK_CHANNELS = False
+        await self.mine_blocks(1)
+        self.assertEqual(ChannelState.OPEN, chan.get_state())
+
+        chan.storage['last_update_received'] = now() - DEPRECATED_CHAN_FCLOSE_DELAY_SEC - 1
+        await self.mine_blocks(1)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.FORCE_CLOSING)
 
     async def _test_request_fclose_from_chan_backup(
         self, *,

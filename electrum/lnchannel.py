@@ -58,7 +58,7 @@ from .lnsweep import sweep_their_ctx_to_remote_backup
 from .lnhtlc import HTLCManager
 from .lnmsg import encode_msg, decode_msg
 from .address_synchronizer import TX_HEIGHT_LOCAL, TX_HEIGHT_UNCONFIRMED
-from .lnutil import CHANNEL_OPENING_TIMEOUT_BLOCKS, CHANNEL_OPENING_TIMEOUT_SEC
+from .lnutil import CHANNEL_OPENING_TIMEOUT_BLOCKS, CHANNEL_OPENING_TIMEOUT_SEC, DEPRECATED_CHAN_FCLOSE_DELAY_SEC
 from .lnutil import ChannelBackupStorage, ImportedChannelBackupStorage, OnchainChannelBackupStorage
 from .lnutil import format_short_channel_id
 from .fee_policy import FEERATE_PER_KW_MIN_RELAY_LIGHTNING
@@ -430,6 +430,9 @@ class AbstractChannel(Logger, ABC):
                 # unfreeze in case it was frozen in update_unfunded_state
                 if isinstance(self, Channel):
                     self.set_frozen_for_receiving(False)
+        if isinstance(self, Channel) and self.should_force_close_deprecated():
+            self.logger.info("no update received from remote for too long, force closing")
+            self.lnworker.schedule_force_closing(self.channel_id)
 
     def update_closed_state(self, *, funding_txid: str, funding_height: TxMinedInfo,
                             closing_txid: str, closing_height: TxMinedInfo, keep_watching: bool) -> None:
@@ -1498,6 +1501,7 @@ class Channel(AbstractChannel):
             self.hm.recv_rev()
             self.config[REMOTE].current_per_commitment_point=self.config[REMOTE].next_per_commitment_point
             self.config[REMOTE].next_per_commitment_point=revocation.next_per_commitment_point
+            self.storage['last_update_received'] = now()
         assert new_ctn == self.get_oldest_unrevoked_ctn(REMOTE)
         # lnworker callbacks
         # order matters, report fulfilled htlcs before failed ones so invoices get set PR_PAID before failures are handled
@@ -1996,6 +2000,22 @@ class Channel(AbstractChannel):
                                  sig=remote_sig)
         assert tx.is_complete()
         return tx
+
+    def is_deprecated(self) -> bool:
+        """lightning_privkey2 and static_remotekey channels are deprecated"""
+        if not self.lnworker.has_deterministic_node_id():
+            return True
+        return not self.has_anchors() and not self.lnworker.config.TEST_LN_OPEN_SRK_CHANNELS
+
+    def should_force_close_deprecated(self) -> bool:
+        """force close deprecated channels if we cannot coop close"""
+        if not self.is_deprecated():
+            return False
+        if self.get_state() not in (ChannelState.FUNDED, ChannelState.OPEN, ChannelState.SHUTDOWN):
+            return False
+        if 'last_update_received' not in self.storage:  # older channels
+            self.storage['last_update_received'] = now()
+        return now() - self.storage['last_update_received'] > DEPRECATED_CHAN_FCLOSE_DELAY_SEC
 
     def get_close_options(self) -> Sequence[ChanCloseOption]:
         # This method is used both in the GUI, and in lnpeer.schedule_force_closing
