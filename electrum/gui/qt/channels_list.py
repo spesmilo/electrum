@@ -167,7 +167,7 @@ class ChannelsList(MyTreeView):
 
     def remove_channel_backup(self, channel_id):
         if self.main_window.question(_('Remove channel backup?')):
-            self.lnworker.remove_channel_backup(channel_id)
+            self.wallet.lnbackups.remove_channel_backup(channel_id)
 
     def export_channel_backup(self, channel_id):
         msg = messages.MSG_LN_EXPLAIN_SCB_BACKUPS
@@ -182,7 +182,10 @@ class ChannelsList(MyTreeView):
             return
 
         def task():
-            coro = self.lnworker.request_force_close(channel_id)
+            if channel_id in self.wallet.lnbackups.channel_backups:
+                coro = self.wallet.lnbackups.request_force_close(channel_id)
+            else:
+                coro = self.lnworker.request_force_close(channel_id)
             return self.network.run_from_another_thread(coro)
 
         def on_done(b):
@@ -222,7 +225,7 @@ class ChannelsList(MyTreeView):
 
     def on_double_click(self, idx):
         channel_id = idx.sibling(idx.row(), self.Columns.NODE_ALIAS).data(ROLE_CHANNEL_ID)
-        chan = self.lnworker.get_channel_by_id(channel_id) or self.lnworker.channel_backups[channel_id]
+        chan = self.lnworker.get_channel_by_id(channel_id) or self.wallet.lnbackups.channel_backups[channel_id]
         self.main_window.show_channel_details(chan)
 
     def create_menu(self, position):
@@ -247,7 +250,7 @@ class ChannelsList(MyTreeView):
         if not item:
             return
         channel_id = idx.sibling(idx.row(), self.Columns.NODE_ALIAS).data(ROLE_CHANNEL_ID)
-        chan = self.lnworker.get_channel_by_id(channel_id) or self.lnworker.channel_backups[channel_id]
+        chan = self.lnworker.get_channel_by_id(channel_id) or self.wallet.lnbackups.channel_backups[channel_id]
         menu.addAction(_("Details"), lambda: self.main_window.show_channel_details(chan))
         menu.addSeparator()
         cc = self.add_copy_menu(menu, idx)

@@ -3,7 +3,7 @@
 # file LICENCE or http://www.opensource.org/licenses/mit-license.php
 
 import asyncio
-from typing import TYPE_CHECKING, Optional, Dict, Callable, Awaitable
+from typing import TYPE_CHECKING, Optional, Dict, Callable, Awaitable, Union
 
 from . import util
 from .util import (
@@ -19,6 +19,7 @@ from .lnsweep import KeepWatchingTXO, SweepInfo, MaybeSweepInfo
 if TYPE_CHECKING:
     from .network import Network
     from .lnworker import LNWallet
+    from .lnbackups import LNBackups
     from .lnchannel import AbstractChannel
     from .wallet import Abstract_Wallet
 
@@ -132,7 +133,7 @@ class LNWatcher(Logger, EventListener):
         if adb != self.adb:
             return
         if adb.db.is_in_verified_tx(tx_hash):
-            self._maybe_add_backup_from_tx(tx)
+            self.wallet.lnbackups.maybe_add_backup_from_tx(tx)
         await self.trigger_callbacks()
 
     @event_listener
@@ -140,7 +141,7 @@ class LNWatcher(Logger, EventListener):
         if adb != self.adb:
             return
         if adb.db.is_in_verified_tx(tx_hash):
-            self._maybe_add_backup_from_tx(tx)
+            self.wallet.lnbackups.maybe_add_backup_from_tx(tx)
 
     @event_listener
     async def on_event_adb_added_verified_tx(self, adb: AddressSynchronizer, tx_hash: str):
@@ -148,12 +149,8 @@ class LNWatcher(Logger, EventListener):
             return
         if tx := adb.db.get_transaction(tx_hash):
             # if we don't have the tx yet, the backup will be added once the tx gets added
-            self._maybe_add_backup_from_tx(tx)
+            self.wallet.lnbackups.maybe_add_backup_from_tx(tx)
         await self.trigger_callbacks()
-
-    def _maybe_add_backup_from_tx(self, tx: Transaction) -> None:
-        if self.wallet.lnworker:
-            self.wallet.lnworker.maybe_add_backup_from_tx(tx)
 
     @event_listener
     async def on_event_adb_set_up_to_date(self, adb):
@@ -172,7 +169,7 @@ class LNWatcher(Logger, EventListener):
 
     @ignore_exceptions
     @log_exceptions
-    async def check_onchain_situation(self, lnworker: 'LNWallet', address: str, funding_outpoint: str) -> None:
+    async def check_onchain_situation(self, lnworker: Union['LNWallet', 'LNBackups'], address: str, funding_outpoint: str) -> None:
         # early return if address has not been added yet
         if not self.adb.is_mine(address):
             return
@@ -207,7 +204,7 @@ class LNWatcher(Logger, EventListener):
         return f"{self.wallet.diagnostic_name()}-LNW"
 
     async def update_channel_state(
-            self, lnworker: 'LNWallet', *, funding_outpoint: str, funding_txid: str,
+            self, lnworker: Union['LNWallet', 'LNBackups'], *, funding_outpoint: str, funding_txid: str,
             funding_height: TxMinedInfo, closing_txid: str,
             closing_height: TxMinedInfo, keep_watching: bool) -> None:
         chan = lnworker.channel_by_txo(funding_outpoint)
@@ -223,7 +220,7 @@ class LNWatcher(Logger, EventListener):
             self._pending_force_closes.pop(chan, None)
         await lnworker.handle_onchain_state(chan)
 
-    async def sweep_commitment_transaction(self, lnworker: 'LNWallet', funding_outpoint: str, closing_tx: Transaction) -> bool:
+    async def sweep_commitment_transaction(self, lnworker: Union['LNWallet', 'LNBackups'], funding_outpoint: str, closing_tx: Transaction) -> bool:
         """This function is called when a channel was closed. In this case
         we need to check for redeemable outputs of the commitment transaction
         or spenders down the line (HTLC-timeout/success transactions).

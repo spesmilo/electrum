@@ -1993,7 +1993,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if not self.wallet.has_lightning() and not self.init_lightning_dialog():
             return
         lnworker = self.wallet.lnworker
-        if not lnworker.channels and not lnworker.channel_backups:
+        if not lnworker.channels and not self.wallet.lnbackups.channel_backups:
             msg = _('Do you want to create your first channel?') + '\n\n' + messages.MSG_LIGHTNING_WARNING
             if not self.question(msg):
                 return
@@ -2320,7 +2320,7 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             self.show_error(_('Lightning is disabled'))
             return
         try:
-            self.wallet.lnworker.import_channel_backup(encrypted)
+            self.wallet.lnbackups.import_channel_backup(encrypted)
         except UserFacingException as e:
             self.show_warning(str(e))
         except Exception as e:

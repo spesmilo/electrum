@@ -83,6 +83,7 @@ from .contacts import Contacts
 from .mnemonic import Mnemonic
 from .lnworker import LNWallet
 from .lnwatcher import LNWatcher
+from .lnbackups import LNBackups
 from .lnutil import MIN_FUNDING_SAT, RECEIVED, SENT
 from .lntransport import extract_nodeid
 from .descriptor import Descriptor
@@ -458,6 +459,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self.txbatcher = TxBatcher(self)
         self.lnwatcher = LNWatcher(self)
         self._init_lnworker()
+        self.lnbackups = LNBackups(self)
         self._init_requests_rhash_index()
         self._prepare_onchain_invoice_paid_detection()
         self._calc_unused_change_addresses()
@@ -532,6 +534,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         warnings = []  # type: List[WalletWarning]
         if self.lnworker:
             warnings += self.lnworker.get_lightning_startup_warnings()
+        warnings += self.lnbackups.get_startup_warnings()
         acknowledged = self.db.get('acknowledged_warnings', [])
         return [warning for warning in warnings if warning.key not in acknowledged or warning.show_once is False]
 
@@ -929,13 +932,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         return {}
 
     def is_lightning_funding_tx(self, txid: Optional[str]) -> bool:
-        if not self.lnworker or txid is None:
+        if txid is None:
             return False
-        if any([chan.funding_outpoint.txid == txid
-                for chan in self.lnworker.channels.values()]):
+        if self.lnworker and any([chan.funding_outpoint.txid == txid
+                                  for chan in self.lnworker.channels.values()]):
             return True
         if any([chan.funding_outpoint.txid == txid
-                for chan in self.lnworker.channel_backups.values()]):
+                for chan in self.lnbackups.channel_backups.values()]):
             return True
         return False
 
