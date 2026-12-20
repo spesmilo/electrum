@@ -86,7 +86,8 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
             self.channelidChanged.emit()
 
     def load(self):
-        lnchannels = self._wallet.wallet.lnworker.get_channel_objects()
+        wallet = self._wallet.wallet
+        lnchannels = wallet.lnworker.get_channel_objects() if wallet.lnworker else wallet.lnbackups.channel_backups
         for channel in lnchannels.values():
             if self._channelid == channel.channel_id.hex():
                 self._channel = channel
@@ -96,7 +97,8 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
     def name(self) -> str:
         if not self._channel:
             return ''
-        return self._wallet.wallet.lnworker.lnpeermgr.get_node_alias(self._channel.node_id) or ''
+        lnworker = self._wallet.wallet.lnworker
+        return (lnworker and lnworker.lnpeermgr.get_node_alias(self._channel.node_id)) or ''
 
     @pyqtProperty(str, notify=channelChanged)
     def pubkey(self) -> str:
@@ -299,7 +301,9 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
             try:
                 self._is_closing = True
                 self.isClosingChanged.emit()
-                if closetype == 'remote_force':
+                if closetype == 'remote_force' and self._channel.is_backup():
+                    self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnbackups.request_force_close(channel_id))
+                elif closetype == 'remote_force':
                     self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnworker.request_force_close(channel_id))
                 elif closetype == 'local_force':
                     self._wallet.wallet.network.run_from_another_thread(self._wallet.wallet.lnworker.force_close_channel(channel_id))
@@ -316,7 +320,7 @@ class QEChannelDetails(AuthMixin, QObject, QtEventListener):
     @pyqtSlot()
     def deleteChannel(self):
         if self.isBackup:
-            self._wallet.wallet.lnworker.remove_channel_backup(self._channel.channel_id)
+            self._wallet.wallet.lnbackups.remove_channel_backup(self._channel.channel_id)
         else:
             self._wallet.wallet.lnworker.remove_channel(self._channel.channel_id)
 

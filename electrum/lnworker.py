@@ -46,11 +46,11 @@ from .fee_policy import (
 )
 from .invoices import (Invoice, Request, PR_UNPAID, PR_PAID, PR_INFLIGHT, PR_FAILED, LN_EXPIRY_NEVER,
                        BaseInvoice)
-from .bitcoin import COIN, opcodes, make_op_return, address_to_scripthash, DummyAddress
+from .bitcoin import COIN, make_op_return, address_to_scripthash, DummyAddress
 from .bip32 import BIP32Node
 from .address_synchronizer import TX_HEIGHT_LOCAL
 from .transaction import (
-    Transaction, get_script_type_from_output_script, PartialTxOutput, PartialTransaction, PartialTxInput
+    Transaction, PartialTxOutput, PartialTransaction, PartialTxInput
 )
 from .crypto import (
     sha256, chacha20_encrypt, chacha20_decrypt, pw_encode_with_version_and_mac, pw_decode_with_version_and_mac
@@ -63,13 +63,13 @@ from .lntransport import (
 )
 from .lnpeer import Peer, LN_P2P_NETWORK_TIMEOUT
 from .bolt11 import encode_bolt11_invoice, BOLT11Addr, decode_bolt11_invoice
-from .lnchannel import Channel, AbstractChannel, ChannelState, PeerState, HTLCWithStatus, ChannelBackup
+from .lnchannel import Channel, AbstractChannel, ChannelState, PeerState, HTLCWithStatus
 from .lnrater import LNRater
 from .lnutil import (
     get_compressed_pubkey_from_bech32, serialize_htlc_key, deserialize_htlc_key, PaymentFailure, generate_keypair,
     LnKeyFamily, LOCAL, REMOTE, MIN_FINAL_CLTV_DELTA_ACCEPTED, SENT, RECEIVED, HTLCOwner, UpdateAddHtlc, LnFeatures,
     ShortChannelID, HtlcLog, NoPathFound, InvalidGossipMsg, FeeBudgetExceeded, ImportedChannelBackupStorage,
-    OnchainChannelBackupStorage, ln_compare_features, IncompatibleLightningFeatures, PaymentFeeBudget,
+    ln_compare_features, IncompatibleLightningFeatures, PaymentFeeBudget,
     NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE, GossipForwardingMessage, MIN_FUNDING_SAT,
     MIN_FINAL_CLTV_DELTA_BUFFER_INVOICE, RecvMPPResolution, ReceivedMPPStatus, ReceivedMPPHtlc,
     PaymentSuccess, ChannelType, ChannelConfig, ChannelKeys, Keypair, ZEROCONF_TIMEOUT,
@@ -1000,12 +1000,13 @@ class PaySession(Logger):
 
 class LNWallet(Logger):
 
-    lnwatcher: Optional['LNWatcher']
+    lnwatcher: 'LNWatcher'
     MPP_EXPIRY = 120
     TIMEOUT_SHUTDOWN_FAIL_PENDING_HTLCS = 3  # seconds
     PAYMENT_TIMEOUT = 120
     MPP_SPLIT_PART_FRACTION = 0.2
     MPP_SPLIT_PART_MINAMT_MSAT = 5_000_000
+    TEST_OPEN_SRK_CHANNELS = False  # unit tests only
 
     def __init__(self, wallet: 'Abstract_Wallet', xprv, *, features: LnFeatures = None):
         self.wallet = wallet
@@ -1029,7 +1030,7 @@ class LNWallet(Logger):
         self.lock = threading.RLock()
         self.lnpeermgr = LNPeerManager(self.node_keypair, features=features, config=self.config, lnwallet_or_lngossip=self)
         self.taskgroup = OldTaskGroup()
-        self.lnwatcher = LNWatcher(self)
+        self.lnwatcher = wallet.lnwatcher
         self.lnrater: LNRater = None
         # "RHASH:direction" -> amount_msat, status, min_final_cltv_delta, expiry_delay, creation_ts, invoice_features
         self.payment_info = self.db.get_dict('lightning_payments')  # type: dict[str, Tuple[Optional[int], int, int, int, int, int]]
@@ -1047,17 +1048,6 @@ class LNWallet(Logger):
         for channel_id, c in random_shuffled_copy(channels.items()):
             self._channels[bfh(channel_id)] = chan = Channel(c, lnworker=self)
             self.wallet.set_reserved_addresses_for_chan(chan, reserved=True)
-
-        self._channel_backups = {}  # type: Dict[bytes, ChannelBackup]
-        # order is important: imported should overwrite onchain
-        for name in ["onchain_channel_backups", "imported_channel_backups"]:
-            channel_backups = self.db.get_dict(name)
-            for channel_id, storage in channel_backups.items():
-                if isinstance(storage, str):
-                    storage = ImportedChannelBackupStorage.from_bytes(bytes.fromhex(storage))
-                assert isinstance(storage, (OnchainChannelBackupStorage, ImportedChannelBackupStorage))
-                self._channel_backups[bfh(channel_id)] = cb = ChannelBackup(storage, lnworker=self)
-                self.wallet.set_reserved_addresses_for_chan(cb, reserved=True)
 
         self._paysessions = dict()                      # type: Dict[bytes, PaySession]
         self.sent_htlcs_info = dict()                   # type: Dict[SentHtlcKey, SentHtlcInfo]
@@ -1103,8 +1093,6 @@ class LNWallet(Logger):
     def subscribe_to_channels(self):
         for chan in self.channels.values():
             self.lnwatcher.add_channel(chan)
-        for cb in self.channel_backups.values():
-            self.lnwatcher.add_channel(cb)
 
     def has_deterministic_node_id(self) -> bool:
         return bool(self.db.get('lightning_xprv'))
@@ -1128,16 +1116,6 @@ class LNWallet(Logger):
     def get_lightning_startup_warnings(self) -> Sequence['WalletWarning']:
         from .wallet import WalletWarning
         warnings = []
-        if any(isinstance(cb.cb, ImportedChannelBackupStorage) and cb.cb.backup_version == 0 for cb in self.channel_backups.values()):
-            warnings.append(WalletWarning(
-                key='ln_chan_backup_pre_v1_gh-8536',
-                title=_('Outdated channel backups') + ' [gh-8536]',
-                show_once=False,  # show on every startup
-                message=''.join([
-                    _("This wallet contains old (v0) channel backups that can only be used to recover channel funds "
-                      "in some scenarios. They were exported with an older version of Electrum."), ' ',
-                    _("Please import new backups, exported by the wallet these channels belong to."),
-                ])))
         if not self.has_deterministic_node_id() and self.has_anchor_channels():
             # backups exported before we started storing the payment_basepoint privkey
             # (backup v3) cannot sweep the to_remote output of an anchor channel
@@ -1150,17 +1128,6 @@ class LNWallet(Logger):
                     _("Channel backups that were exported with an older version of Electrum "
                       "cannot be used to request a force close of these channels."), '\n\n',
                     _("Please export new channel backups and store them in a safe place."),
-                ])))
-        if any(not cb.can_sweep_their_ctx_to_remote() for cb in self.channel_backups.values()):
-            warnings.append(WalletWarning(
-                key='ln_chan_backups_pre_v3_gh-10852-2',
-                title=_('Unusable channel backups') + ' [gh-10852-2]',
-                show_once=False,  # show on every startup
-                message=''.join([
-                    _("This wallet contains old (v2) channel backups that cannot be used to request a force close, "
-                      "because they were exported with an older version of Electrum."), ' ',
-                    _("Please import new backups, exported by the wallet these channels belong to."), '\n\n',
-                    _("If you have lost access to that wallet, please open an issue on GitHub."),
                 ])))
         return warnings
 
@@ -1185,14 +1152,8 @@ class LNWallet(Logger):
         with self.lock:
             return self._channels.copy()
 
-    @property
-    def channel_backups(self) -> Mapping[bytes, ChannelBackup]:
-        """Returns a read-only copy of channels."""
-        with self.lock:
-            return self._channel_backups.copy()
-
     def get_channel_objects(self) -> Mapping[bytes, AbstractChannel]:
-        r = self.channel_backups
+        r = dict(self.wallet.lnbackups.channel_backups)
         r.update(self.channels)
         return r
 
@@ -1216,7 +1177,6 @@ class LNWallet(Logger):
         assert network.config is self.config
         asyncio.run_coroutine_threadsafe(self.main_loop(), get_asyncio_loop())
         self.lnpeermgr.start_network(network, listen=True)
-        self.lnwatcher.start_network(network)
         self.swap_manager.start_network(network)
         self.lnrater = LNRater(self, network)
         self.onion_message_manager.start_network(network=network)
@@ -1231,9 +1191,6 @@ class LNWallet(Logger):
         async with ignore_after(self.TIMEOUT_SHUTDOWN_FAIL_PENDING_HTLCS):
             await self.wait_for_received_pending_htlcs_to_get_removed()
         await self.lnpeermgr.stop()
-        if self.lnwatcher:
-            await self.lnwatcher.stop()
-            self.lnwatcher = None
         if self.swap_manager and self.swap_manager.network:  # may not be present in tests
             await self.swap_manager.stop()
         if self.onion_message_manager:
@@ -1342,7 +1299,7 @@ class LNWallet(Logger):
             )
             out[payment_hash.hex()] = item
         now = int(time.time())
-        for chan in itertools.chain(self.channels.values(), self.channel_backups.values()):  # type: AbstractChannel
+        for chan in itertools.chain(self.channels.values(), self.wallet.lnbackups.channel_backups.values()):  # type: AbstractChannel
             item = chan.get_funding_height()
             if item is None:
                 continue
@@ -1398,7 +1355,7 @@ class LNWallet(Logger):
         """
         groups = {}
         # add funding events
-        for chan in itertools.chain(self.channels.values(), self.channel_backups.values()):  # type: AbstractChannel
+        for chan in itertools.chain(self.channels.values(), self.wallet.lnbackups.channel_backups.values()):  # type: AbstractChannel
             item = chan.get_funding_height()
             if item is None:
                 continue
@@ -1433,8 +1390,7 @@ class LNWallet(Logger):
                 if chan.node_id == node_id}
 
     def channel_state_changed(self, chan: Channel):
-        if type(chan) is Channel:
-            self.save_channel(chan)
+        self.save_channel(chan)
         self.clear_invoices_cache()
         if chan._state == ChannelState.REDEEMED:
             self.maybe_cleanup_mpp(chan)
@@ -1447,11 +1403,8 @@ class LNWallet(Logger):
         self.wallet.save_db()
         util.trigger_callback('channel', self.wallet, chan)
 
-    def channel_by_txo(self, txo: str) -> Optional[AbstractChannel]:
+    def channel_by_txo(self, txo: str) -> Optional[Channel]:
         for chan in self.channels.values():
-            if chan.funding_outpoint.to_str() == txo:
-                return chan
-        for chan in self.channel_backups.values():
             if chan.funding_outpoint.to_str() == txo:
                 return chan
         return None
@@ -1459,10 +1412,6 @@ class LNWallet(Logger):
     async def handle_onchain_state(self, chan: Channel):
         if self.network is None:
             # network not started yet
-            return
-
-        if type(chan) is ChannelBackup:
-            util.trigger_callback('channel', self.wallet, chan)
             return
 
         if (chan.get_state() in (ChannelState.OPEN, ChannelState.SHUTDOWN)
@@ -1737,7 +1686,7 @@ class LNWallet(Logger):
             payment_basepoint = None
         else:  # static_remotekey
             assert channel_type & channel_type.OPTION_STATIC_REMOTEKEY
-            assert self.config.TEST_LN_OPEN_SRK_CHANNELS
+            assert self.TEST_OPEN_SRK_CHANNELS
             wallet = self.wallet
             assert wallet.txin_type == 'p2wpkh'
             addr = wallet.get_new_sweep_address()
@@ -1818,7 +1767,7 @@ class LNWallet(Logger):
             coins=coins,
             outputs=outputs,
             fee_policy=fee_policy,
-            is_anchor_channel_opening=not self.config.TEST_LN_OPEN_SRK_CHANNELS,
+            is_anchor_channel_opening=not self.TEST_OPEN_SRK_CHANNELS,
         )
         tx.set_rbf(False)
         # rm randomness from locktime, as we use the locktime as entropy for deriving the funding_privkey
@@ -3832,173 +3781,15 @@ class LNWallet(Logger):
         elif connect_str:
             peer = await self.lnpeermgr.add_peer(connect_str)
             await peer.request_force_close(channel_id)
-        elif channel_id in self.channel_backups:
-            await self._request_force_close_from_backup(channel_id)
         else:
             raise Exception(f'Unknown channel {channel_id.hex()}')
-
-    def import_channel_backup(self, data):
-        xpub = self.wallet.get_fingerprint()
-        cb_blob = ImportedChannelBackupStorage.decrypt_encrypted_str(data, password=xpub)
-        cb_storage = ImportedChannelBackupStorage.from_bytes(cb_blob)
-        channel_id = cb_storage.channel_id()
-        if channel_id.hex() in self.db.get_dict("channels"):
-            raise Exception('Channel already in wallet')
-        if existing_backup := self._channel_backups.get(channel_id):
-            if existing_backup.is_imported and existing_backup.cb.backup_version > cb_storage.backup_version:
-                raise util.UserFacingException(_("You already have a newer version of this backup in your wallet."))
-        self.logger.info(f'importing channel backup: {channel_id.hex()}')
-        d = self.db.get_dict("imported_channel_backups")
-        d[channel_id.hex()] = cb_blob.hex()
-        with self.lock:
-            cb = ChannelBackup(cb_storage, lnworker=self)
-            self._channel_backups[channel_id] = cb
-        self.wallet.set_reserved_addresses_for_chan(cb, reserved=True)
-        self.wallet.save_db()
-        util.trigger_callback('channels_updated', self.wallet)
-        self.lnwatcher.remove_callback(cb.funding_outpoint.to_str())
-        self.lnwatcher.add_channel(cb)
-        if not cb.can_sweep_their_ctx_to_remote():
-            # the user has lost their channel state and cannot locally force close. If they'd request a remote fclose
-            # they wouldn't be able to claim their to_remote output. However, they could collaborate with the channel
-            # counterparty (likely one of the hardcoded trampolines) and manually construct a transaction to spend
-            # the channel funding UTXO as they do have the multisig key in their backup ("manual collaborative close").
-            raise util.UserFacingException(
-                _("The channel backup you imported cannot be used to request a force close. Please generate a new backup. "
-                  "If you lost your wallet data, please open an issue on GitHub.")
-            )
 
     def has_conflicting_backup_with(self, remote_node_id: bytes):
         """ Returns whether we have an active channel with this node on another device, using same local node id. """
         channel_backup_peers = [
-            cb.node_id for cb in self.channel_backups.values()
+            cb.node_id for cb in self.wallet.lnbackups.channel_backups.values()
             if (not cb.is_closed() and cb.get_local_pubkey() == self.node_keypair.pubkey)]
         return any(remote_node_id.startswith(cb_peer_nodeid) for cb_peer_nodeid in channel_backup_peers)
-
-    def remove_channel_backup(self, channel_id):
-        chan = self.channel_backups[channel_id]
-        assert chan.can_be_deleted()
-        found = False
-        onchain_backups = self.db.get_dict("onchain_channel_backups")
-        imported_backups = self.db.get_dict("imported_channel_backups")
-        if channel_id.hex() in onchain_backups:
-            onchain_backups.pop(channel_id.hex())
-            found = True
-        if channel_id.hex() in imported_backups:
-            imported_backups.pop(channel_id.hex())
-            found = True
-        if not found:
-            raise Exception('Channel not found')
-        with self.lock:
-            self._channel_backups.pop(channel_id)
-        self.lnwatcher.remove_callback(chan.funding_outpoint.to_str())
-        self.wallet.set_reserved_addresses_for_chan(chan, reserved=False)
-        self.wallet.save_db()
-        util.trigger_callback('channels_updated', self.wallet)
-
-    @log_exceptions
-    async def _request_force_close_from_backup(self, channel_id: bytes):
-        cb = self.channel_backups.get(channel_id)
-        if not cb:
-            raise Exception(f'channel backup not found {self.channel_backups}')
-        cb = cb.cb # storage
-        self.logger.info(f'requesting channel force close: {channel_id.hex()}')
-        if isinstance(cb, ImportedChannelBackupStorage):
-            node_id = cb.node_id
-            privkey = cb.privkey
-            addresses = [(cb.host, cb.port, 0)]
-        else:
-            assert isinstance(cb, OnchainChannelBackupStorage)
-            privkey = self.node_keypair.privkey
-            for pubkey, peer_addr in trampolines_by_id().items():
-                if pubkey.startswith(cb.node_id_prefix):
-                    node_id = pubkey
-                    addresses = [(peer_addr.host, peer_addr.port, 0)]
-                    break
-            else:
-                # we will try with gossip (see below)
-                addresses = []
-
-        async def _request_fclose(addresses):
-            for host, port, timestamp in addresses:
-                peer_addr = LNPeerAddr(host, port, node_id)
-                transport = LNTransport(privkey, peer_addr, e_proxy=ESocksProxy.from_network_settings(self.network))
-                peer = Peer(self, node_id, transport, is_channel_backup=True)
-                try:
-                    async with OldTaskGroup(wait=any) as group:
-                        await group.spawn(peer._message_loop())
-                        await group.spawn(peer.request_force_close(channel_id))
-                    async with util.async_timeout(1):
-                        peer.transport.close()
-                        await peer.transport.writer.wait_closed()  # flush write-buffer
-                    return True
-                except Exception as e:
-                    self.logger.info(f'failed to connect {host} {e}')
-                    continue
-            else:
-                return False
-        # try first without gossip db
-        success = await _request_fclose(addresses)
-        if success:
-            return
-        # try with gossip db
-        if self.uses_trampoline():
-            raise Exception(_('Please enable gossip'))
-        node_id = self.network.channel_db.get_node_by_prefix(cb.node_id_prefix)
-        addresses_from_gossip = self.network.channel_db.get_node_addresses(node_id)
-        if not addresses_from_gossip:
-            raise Exception('Peer not found in gossip database')
-        success = await _request_fclose(addresses_from_gossip)
-        if not success:
-            raise Exception('failed to connect')
-
-    def maybe_add_backup_from_tx(self, tx: Transaction):
-        """note: currently no support for batched channel opens"""
-        assert self.wallet.adb.db.is_in_verified_tx(tx.txid())
-        if not any(self.wallet.is_mine(self.wallet.adb.get_txin_address(txin)) for txin in tx.inputs()):
-            # only allow funding tx with inputs of our wallet to prevent replay of the channel backup.
-            # note: is_mine can be false during initial wallet synchronization: we might learn
-            #       of more-and-more inputs of being is_mine, as we roll the gap_limit forward.
-            #       Hence maybe_add_backup_from_tx also needs to be called on adb_updated_tx.
-            # note: if the channel was funded with wallet-external UTXOs we won't detect the backup (we don't do this).
-            return
-        funding_txid = tx.txid()
-        if any(funding_txid == c.funding_outpoint.txid for c in self.get_channel_objects().values()):
-            # Check we don't override imported backups or full channels.
-            return
-        funding_address = None
-        node_id_prefix = None
-        # note: loop is quadratic but that's ok as we require at least 1 tx input to be is_mine
-        for i, o in enumerate(tx.outputs()):
-            script_type = get_script_type_from_output_script(o.scriptpubkey)
-            if script_type == 'p2wsh':
-                for o2 in tx.outputs():
-                    if o2.scriptpubkey.startswith(bytes([opcodes.OP_RETURN])):
-                        encrypted_data = o2.scriptpubkey[2:]
-                        data = self.decrypt_cb_data(encrypted_data, o.address)
-                        if data.startswith(CB_MAGIC_BYTES):
-                            funding_index = i
-                            funding_address = o.address
-                            node_id_prefix = data[len(CB_MAGIC_BYTES):]
-        if node_id_prefix is None:
-            return
-        cb_storage = OnchainChannelBackupStorage(
-            node_id_prefix=node_id_prefix,
-            funding_txid=funding_txid,
-            funding_index=funding_index,
-            funding_address=funding_address,
-            is_initiator=True)
-        self.logger.info(f"adding backup from tx")
-        d = self.db.get_dict("onchain_channel_backups")
-        channel_id: str = cb_storage.channel_id().hex()
-        d[channel_id] = cb_storage
-        cb = ChannelBackup(cb_storage, lnworker=self)
-        self.wallet.set_reserved_addresses_for_chan(cb, reserved=True)
-        self.wallet.save_db()
-        with self.lock:
-            self._channel_backups[bfh(channel_id)] = cb
-        util.trigger_callback('channels_updated', self.wallet)
-        self.lnwatcher.add_channel(cb)
 
     async def maybe_forward_htlc_set(
         self,

@@ -236,7 +236,6 @@ class MockStandardWallet(Standard_Wallet):
 
 def _create_mock_lnwallet(*, name: str, has_anchors: bool, data_dir: str) -> 'MockLNWallet':
     config = SimpleConfig({}, read_user_dir_function=lambda: data_dir)
-    config.TEST_LN_OPEN_SRK_CHANNELS = not has_anchors
     config.INITIAL_TRAMPOLINE_FEE_LEVEL = 0
 
     network = MockNetwork(config=config)
@@ -250,6 +249,7 @@ def _create_mock_lnwallet(*, name: str, has_anchors: bool, data_dir: str) -> 'Mo
 
     lnworker = wallet.lnworker
     assert isinstance(lnworker, MockLNWallet), f"{lnworker=!r}"
+    lnworker.TEST_OPEN_SRK_CHANNELS = not has_anchors
     lnworker.lnpeermgr.network = network
     lnworker.logger.info(f"created LNWallet[{name}] with nodeID={lnworker.node_keypair.pubkey.hex()}")
     return lnworker
@@ -600,8 +600,8 @@ def create_test_channels(
         config.LIGHTNING_MAX_FUNDING_SAT = max(config.LIGHTNING_MAX_FUNDING_SAT, funding_sat)
 
     peer_features = alice_lnwallet.features | LnFeatures.OPTION_SUPPORT_LARGE_CHANNEL_OPT
-    assert alice_lnwallet.config.TEST_LN_OPEN_SRK_CHANNELS == bob_lnwallet.config.TEST_LN_OPEN_SRK_CHANNELS
-    if alice_lnwallet.config.TEST_LN_OPEN_SRK_CHANNELS:
+    assert alice_lnwallet.TEST_OPEN_SRK_CHANNELS == bob_lnwallet.TEST_OPEN_SRK_CHANNELS
+    if alice_lnwallet.TEST_OPEN_SRK_CHANNELS:
         channel_type = ChannelType.OPTION_STATIC_REMOTEKEY
     else:
         channel_type = ChannelType.OPTION_STATIC_REMOTEKEY | ChannelType.OPTION_ANCHORS

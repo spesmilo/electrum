@@ -13,7 +13,8 @@ from electrum.interface import PaddedRSTransport
 from electrum.simple_config import SimpleConfig
 from electrum.transaction import Transaction, TxOutput, TxOutpoint
 from electrum.util import wait_for2
-from electrum.wallet import Abstract_Wallet
+from electrum.wallet import Abstract_Wallet, Wallet
+from electrum.wallet_db import WalletDB
 
 from .. import ElectrumTestCase, restore_wallet_from_text__for_unittest
 from .toynetwork import ToyNetwork
@@ -89,17 +90,22 @@ class ToyServerTestCase(ElectrumTestCase):
         await network.connect(self.server, client_name=name)
         return instance
 
-    def create_wallet(self, name: str, *, instance: ToyInstance, text: str = SEED, **kwargs) -> Abstract_Wallet:
+    def create_wallet(
+        self, name: str, *, instance: ToyInstance, text: str = SEED, db: Optional[WalletDB] = None, **kwargs,
+    ) -> Abstract_Wallet:
         """Add an in-memory wallet to given instance and put it online. Calling it twice with the same name returns
-        the same wallet but without the previous wallets data (simulating data loss)."""
+        the same wallet but without the previous wallets data (simulating data loss), unless db is passed."""
         with mock.patch.object(Abstract_Wallet, 'basename', lambda w: name):  # mock basename so name is shown in logs
-            wallet = restore_wallet_from_text__for_unittest(
-                text,
-                passphrase=name,
-                path=None,
-                config=instance.config,
-                **kwargs,
-            )['wallet']  # type: Abstract_Wallet
+            if db is None:
+                wallet = restore_wallet_from_text__for_unittest(
+                    text,
+                    passphrase=name,
+                    path=None,
+                    config=instance.config,
+                    **kwargs,
+                )['wallet']  # type: Abstract_Wallet
+            else:
+                wallet = Wallet(db, config=instance.config)
             wallet.start_network(instance.network)
         wallet.basename = lambda: name  # for objects created later on, e.g. peers
         wallet.txbatcher.SLEEP_INTERVAL *= self.TIME_STEP
@@ -111,6 +117,11 @@ class ToyServerTestCase(ElectrumTestCase):
         assert len(owners) == 1, f"wallet {wallet.basename()} is owned by {len(owners)} instances"
         owners[0].wallets.remove(wallet)
         await wallet.stop()
+
+    async def restart_wallet(self, wallet: Abstract_Wallet, *, instance: ToyInstance) -> Abstract_Wallet:
+        """Stop wallet, and load it again from its db."""
+        await self.stop_wallet(wallet)
+        return self.create_wallet(wallet.basename(), instance=instance, db=wallet.db)
 
     # --- chain and wallet helpers ---
 

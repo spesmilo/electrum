@@ -65,6 +65,7 @@ from .fee_policy import FEERATE_PER_KW_MIN_RELAY_LIGHTNING
 
 if TYPE_CHECKING:
     from .lnworker import LNWallet
+    from .lnbackups import LNBackups, ArchivedLightningKeys
     from .json_db import StoredDict
 
 
@@ -599,7 +600,7 @@ class ChannelBackup(AbstractChannel):
       - sweep their ctx to_remote (anchor channels, with srk it is a wallet address)
     """
 
-    def __init__(self, cb: ChannelBackupStorage, *, lnworker: 'LNWallet'):
+    def __init__(self, cb: ChannelBackupStorage, *, lnworker: 'LNBackups'):
         self.name = None
         self.cb = cb
         self.is_imported = isinstance(self.cb, ImportedChannelBackupStorage)
@@ -616,6 +617,14 @@ class ChannelBackup(AbstractChannel):
             assert isinstance(cb, ImportedChannelBackupStorage)
             self.init_config(cb)
         self.unconfirmed_closing_txid = None # not a state, only for GUI
+
+    @property
+    def ln_keys(self) -> Union['LNWallet', 'ArchivedLightningKeys', None]:
+        """lightning keys of the wallet, needed for on-chain and some older backups"""
+        archived_keys = self.lnworker.archived_keys
+        if archived_keys and self.is_imported and self.cb.privkey == archived_keys.node_keypair.privkey:
+            return archived_keys
+        return self.lnworker.wallet.lnworker
 
     def init_config(self, cb: ImportedChannelBackupStorage):
         payment_basepoint = cb.local_payment_basepoint
@@ -680,7 +689,7 @@ class ChannelBackup(AbstractChannel):
             return True  # v3+ backups contain the payment_basepoint secret needed for the to_remote sweep
         elif v == 2:
             # pre-v3: only sweepable if we still have the LN keys that created this backup
-            return (not self.has_anchors()) or cb.privkey == self.lnworker.node_keypair.privkey
+            return (not self.has_anchors()) or bool(self.ln_keys and cb.privkey == self.ln_keys.node_keypair.privkey)
         # srk backups can sweep to_remote (but to_local was broken in v0), legacy channels are not considered
         assert not self.has_anchors()
         return True
@@ -771,7 +780,7 @@ class ChannelBackup(AbstractChannel):
         if isinstance(cb, ImportedChannelBackupStorage):
             return ecc.ECPrivkey(cb.privkey).get_public_key_bytes(compressed=True)
         if isinstance(cb, OnchainChannelBackupStorage):
-            return self.lnworker.node_keypair.pubkey
+            return self.ln_keys.node_keypair.pubkey
         raise NotImplementedError(f"unexpected cb type: {type(cb)}")
 
     def get_close_options(self) -> Sequence[ChanCloseOption]:
@@ -1996,6 +2005,10 @@ class Channel(AbstractChannel):
                                  sig=remote_sig)
         assert tx.is_complete()
         return tx
+
+    def is_deprecated(self) -> bool:
+        """static_remotekey channels are deprecated"""
+        return not self.has_anchors() and not self.lnworker.TEST_OPEN_SRK_CHANNELS
 
     def get_close_options(self) -> Sequence[ChanCloseOption]:
         # This method is used both in the GUI, and in lnpeer.schedule_force_closing

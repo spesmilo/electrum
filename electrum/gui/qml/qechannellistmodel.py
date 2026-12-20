@@ -50,7 +50,7 @@ class QEChannelListModel(QAbstractListModel, QtEventListener):
 
     @qt_event_listener
     def on_event_channel(self, wallet, channel):
-        if wallet == self.wallet and self.wallet.lnworker:
+        if wallet == self.wallet:
             self.on_channel_updated(channel)
 
     @qt_event_listener
@@ -93,12 +93,12 @@ class QEChannelListModel(QAbstractListModel, QtEventListener):
         item = {
             'cid': lnc.channel_id.hex(),
             'node_id': lnc.node_id.hex(),
-            'node_alias': lnworker.lnpeermgr.get_node_alias(lnc.node_id) or '',
+            'node_alias': (lnworker and lnworker.lnpeermgr.get_node_alias(lnc.node_id)) or '',
             'short_cid': lnc.short_id_for_GUI(),
             'state': lnc.get_state_for_GUI(),
             'state_code': int(lnc.get_state()),
             'is_backup': lnc.is_backup(),
-            'is_trampoline': lnworker.is_trampoline_peer(lnc.node_id),
+            'is_trampoline': bool(lnworker) and lnworker.is_trampoline_peer(lnc.node_id),
             'capacity': QEAmount(amount_sat=lnc.get_capacity())
         }
         if lnc.is_backup():
@@ -127,13 +127,12 @@ class QEChannelListModel(QAbstractListModel, QtEventListener):
     @pyqtSlot()
     def initModel(self):
         self._logger.debug('init_model')
-        if not self.wallet.lnworker:
-            self._logger.warning('lnworker should be defined')
-            return
-
         channels = []
 
-        lnchannels = self.wallet.lnworker.get_channel_objects()
+        if self.wallet.lnworker:
+            lnchannels = self.wallet.lnworker.get_channel_objects()
+        else:
+            lnchannels = self.wallet.lnbackups.channel_backups
         for channel in lnchannels.values():
             item = self.channel_to_model(channel)
             channels.append(item)

@@ -60,6 +60,7 @@ from .channel_db import FLAG_DIRECTION
 
 if TYPE_CHECKING:
     from .lnworker import LNGossip, LNWallet
+    from .lnbackups import LNBackups
     from .lnrouter import LNPaymentRoute
     from .simple_config import SimpleConfig
     from .transaction import PartialTransaction
@@ -88,7 +89,7 @@ class Peer(Logger, EventListener):
 
     def __init__(
             self,
-            lnworker: Union['LNWallet', 'LNGossip'],
+            lnworker: Union['LNWallet', 'LNGossip', 'LNBackups'],
             pubkey: bytes,
             transport: LNTransportBase,
             *, is_channel_backup= False):
@@ -106,7 +107,7 @@ class Peer(Logger, EventListener):
         self.privkey = self.transport.privkey  # local privkey
         self.features = self.lnworker.features  # type: LnFeatures
         forwarding = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
-        if lnworker == lnworker.network.lngossip \
+        if is_channel_backup or lnworker == lnworker.network.lngossip \
                 or self.config.ZEROCONF_TRUSTED_NODE \
                 and pubkey != lnworker.trusted_zeroconf_node_id \
                 and not forwarding:
@@ -141,7 +142,8 @@ class Peer(Logger, EventListener):
         self._received_revack_event = asyncio.Event()
         self.received_commitsig_event = asyncio.Event()
         self.downstream_htlc_resolved_event = asyncio.Event()
-        self.register_callbacks()
+        if not is_channel_backup:  # it has no channels
+            self.register_callbacks()
         self._num_gossip_messages_forwarded = 0
         self._processed_onion_cache = LRUCache(maxsize=100)  # type: LRUCache[bytes, ProcessedOnionPacket]
         self._last_commitsig_sent_time = time.monotonic()
@@ -434,7 +436,8 @@ class Peer(Logger, EventListener):
                 self.logger.info(f"remote is on other chains: {[chain.hex() for chain in their_chains]}")
                 raise GracefulDisconnect("no common chain found with remote")
         # all checks passed
-        self.lnworker.lnpeermgr.on_peer_successfully_established(self)
+        if not self.is_channel_backup:
+            self.lnworker.lnpeermgr.on_peer_successfully_established(self)
         self._received_init = True
 
     def on_node_announcement(self, payload):
@@ -1022,7 +1025,7 @@ class Peer(Logger, EventListener):
 
         channel_flags = CF_ANNOUNCE_CHANNEL if public else 0
         feerate: Optional[int] = self.lnworker.current_target_feerate_per_kw(
-            has_anchors=not self.config.TEST_LN_OPEN_SRK_CHANNELS,
+            has_anchors=not self.lnworker.TEST_OPEN_SRK_CHANNELS,
         )
         if feerate is None:
             raise NoDynamicFeeEstimates()
@@ -1030,7 +1033,7 @@ class Peer(Logger, EventListener):
         open_channel_tlvs = {}
         assert self.features.supports(LnFeatures.OPTION_STATIC_REMOTEKEY_OPT)
         assert self.features.supports(LnFeatures.OPTION_ANCHORS_OPT)
-        if self.config.TEST_LN_OPEN_SRK_CHANNELS:
+        if self.lnworker.TEST_OPEN_SRK_CHANNELS:
             our_channel_type = ChannelType(ChannelType.OPTION_STATIC_REMOTEKEY)
         else:  # anchors
             our_channel_type = ChannelType(ChannelType.OPTION_STATIC_REMOTEKEY | ChannelType.OPTION_ANCHORS)
@@ -1297,7 +1300,7 @@ class Peer(Logger, EventListener):
         if not channel_type.complies_with_features(self.features):
             raise Exception("sender has sent a channel type we don't support")
         assert channel_type & ChannelType.OPTION_STATIC_REMOTEKEY, "new legacy channel?!"
-        if not self.config.TEST_LN_OPEN_SRK_CHANNELS:
+        if not self.lnworker.TEST_OPEN_SRK_CHANNELS:
             if not channel_type & ChannelType.OPTION_ANCHORS:
                 # note: BOLT-02 does NOT forbid opening new SRK chan
                 #       just because ANCHORS has been negotiated as peer feature
@@ -1429,7 +1432,7 @@ class Peer(Logger, EventListener):
         funding_txid = funding_created['funding_txid'][::-1].hex()
         channel_id, funding_txid_bytes = channel_id_from_funding_tx(funding_txid, funding_idx)
 
-        if channel_id in self.lnworker._channels or channel_id in self.lnworker._channel_backups:
+        if channel_id in self.lnworker._channels or channel_id in self.lnworker.wallet.lnbackups.channel_backups:
             raise Exception('cannot add new channel: channel_id collision')
 
         constraints = ChannelConstraints(
@@ -1788,6 +1791,8 @@ class Peer(Logger, EventListener):
         if chan.get_state() == ChannelState.SHUTDOWN:
             # if we have sent a previous shutdown, it must be retransmitted (Bolt2)
             await self.taskgroup.spawn(self.send_shutdown(chan))
+        elif chan.get_state() == ChannelState.OPEN and chan.is_deprecated():
+            await self.taskgroup.spawn(ignore_exceptions(self.close_channel)(chan_id))
         elif chan.get_state() == ChannelState.OPEN:
             forwarding_enabled = self.config.EXPERIMENTAL_LN_FORWARD_PAYMENTS
             if forwarding_enabled and chan.short_channel_id and not chan_just_became_ready:
