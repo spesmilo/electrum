@@ -569,14 +569,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # we want static_remotekey to be a wallet address
         if not self.txin_type == 'p2wpkh':
             return False
-        if not self.config.TEST_LN_OPEN_SRK_CHANNELS:  # anchors
-            if not self.keystore:
-                return False
-            if self.keystore.is_watching_only():
-                return False
-            # exclude hardware wallets
-            if not self.keystore.may_have_password():
-                return False
+        if not self.keystore:
+            return False
+        if self.keystore.is_watching_only():
+            return False
+        # exclude hardware wallets
+        if not self.keystore.may_have_password():
+            return False
         return True
 
     def can_have_deterministic_lightning(self) -> bool:
