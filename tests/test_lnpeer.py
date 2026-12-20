@@ -402,6 +402,31 @@ class TestPeerDirect(TestPeer):
         with self.assertRaises(asyncio.CancelledError):
             await gath
 
+    async def test_reestablish_closes_srk_channel(self):
+        if self.TEST_ANCHOR_CHANNELS:
+            self.skipTest("needs srk channels")
+        graph = self.prepare_chans_and_peers_in_graph(self.GRAPH_DEFINITIONS['single_chan'])
+        p1, p2 = graph.peers.values()
+        w1, w2 = graph.workers.values()
+        w1.TEST_OPEN_SRK_CHANNELS = False
+        w1.network.config.TEST_SHUTDOWN_FEE = w2.network.config.TEST_SHUTDOWN_FEE = 1000
+        alice_channel = graph.channels[('alice', 'bob')][0]
+        bob_channel = graph.channels[('bob', 'alice')][0]
+
+        for chan in (alice_channel, bob_channel):
+            chan.peer_state = PeerState.DISCONNECTED
+        async def reestablish():
+            await asyncio.gather(
+                p1.reestablish_channel(alice_channel),
+                p2.reestablish_channel(bob_channel))
+            while not (alice_channel.is_closed() and bob_channel.is_closed()):
+                await asyncio.sleep(0.01)
+            self.assertEqual((alice_channel._state, bob_channel._state), (ChannelState.CLOSING, ChannelState.CLOSING))
+            gath.cancel()
+        gath = asyncio.gather(reestablish(), p1._message_loop(), p2._message_loop(), p1.htlc_switch(), p2.htlc_switch())
+        with self.assertRaises(asyncio.CancelledError):
+            await util.wait_for2(gath, 5)
+
     async def test_reestablish_with_old_state(self):
         async def f(alice_slow: bool, bob_slow: bool):
             random_seed = os.urandom(32)
