@@ -189,7 +189,6 @@ class QEChannelOpener(QObject, AuthMixin):
             return False
         return True
 
-    # FIXME "max" button in amount_dialog should enforce LIGHTNING_MAX_FUNDING_SAT
     @pyqtSlot()
     @pyqtSlot(bool)
     def openChannel(self, confirm_backup_conflict=False):
@@ -296,7 +295,7 @@ class QEChannelOpener(QObject, AuthMixin):
                     fee_policy=fee_policy)
 
                 amount, self._determine_max_message = self._wallet.determine_max(mktx=make_tx)
-                self._amount.satsInt = amount if amount else 0
+                self._amount.satsInt = min(amount, self._wallet.wallet.config.LIGHTNING_MAX_FUNDING_SAT) if amount else 0
             finally:
                 self._updating_max = False
                 with ignore_if_destroyed(self):
