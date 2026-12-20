@@ -203,8 +203,12 @@ class QEChannelOpener(QObject, AuthMixin):
             self.conflictingBackup.emit(messages.MSG_CONFLICTING_BACKUP_INSTANCE)
             return
 
-        amount = '!' if self._amount.isMax else self._amount.satsInt
-        self._logger.debug('amount = %s' % str(amount))
+        # if 'isMax' is enabled and amount is strictly less than max allowed, we have fewer coins
+        # than max allowed, and hence we can spend all coins. Otherwise, use the exact (capped) amount.
+        max_funding_sat = self._wallet.wallet.config.LIGHTNING_MAX_FUNDING_SAT
+        spend_all = self._amount.isMax and self._amount.satsInt < max_funding_sat
+        amount = QEAmount(amount_sat=self._amount.satsInt, is_max=spend_all)
+        self._logger.debug(f'amount = {amount!r}')
 
         coins = self._wallet.wallet.get_spendable_coins(None, nonlocal_only=True)
 
@@ -218,7 +222,7 @@ class QEChannelOpener(QObject, AuthMixin):
 
         self._finalizer = QETxFinalizer(self, make_tx=mktx, accept=acpt)
         self._finalizer.canRbf = False
-        self._finalizer.amount = self._amount
+        self._finalizer.amount = amount
         self._finalizer.wallet = self._wallet
         self.finalizerChanged.emit()
 
