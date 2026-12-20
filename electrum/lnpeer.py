@@ -1022,7 +1022,7 @@ class Peer(Logger, EventListener):
 
         channel_flags = CF_ANNOUNCE_CHANNEL if public else 0
         feerate: Optional[int] = self.lnworker.current_target_feerate_per_kw(
-            has_anchors=not self.config.TEST_LN_OPEN_SRK_CHANNELS,
+            has_anchors=not self.lnworker.TEST_OPEN_SRK_CHANNELS,
         )
         if feerate is None:
             raise NoDynamicFeeEstimates()
@@ -1030,7 +1030,7 @@ class Peer(Logger, EventListener):
         open_channel_tlvs = {}
         assert self.features.supports(LnFeatures.OPTION_STATIC_REMOTEKEY_OPT)
         assert self.features.supports(LnFeatures.OPTION_ANCHORS_OPT)
-        if self.config.TEST_LN_OPEN_SRK_CHANNELS:
+        if self.lnworker.TEST_OPEN_SRK_CHANNELS:
             our_channel_type = ChannelType(ChannelType.OPTION_STATIC_REMOTEKEY)
         else:  # anchors
             our_channel_type = ChannelType(ChannelType.OPTION_STATIC_REMOTEKEY | ChannelType.OPTION_ANCHORS)
@@ -1297,7 +1297,7 @@ class Peer(Logger, EventListener):
         if not channel_type.complies_with_features(self.features):
             raise Exception("sender has sent a channel type we don't support")
         assert channel_type & ChannelType.OPTION_STATIC_REMOTEKEY, "new legacy channel?!"
-        if not self.config.TEST_LN_OPEN_SRK_CHANNELS:
+        if not self.lnworker.TEST_OPEN_SRK_CHANNELS:
             if not channel_type & ChannelType.OPTION_ANCHORS:
                 # note: BOLT-02 does NOT forbid opening new SRK chan
                 #       just because ANCHORS has been negotiated as peer feature

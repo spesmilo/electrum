@@ -1006,6 +1006,7 @@ class LNWallet(Logger):
     PAYMENT_TIMEOUT = 120
     MPP_SPLIT_PART_FRACTION = 0.2
     MPP_SPLIT_PART_MINAMT_MSAT = 5_000_000
+    TEST_OPEN_SRK_CHANNELS = False  # unit tests only
 
     def __init__(self, wallet: 'Abstract_Wallet', xprv, *, features: LnFeatures = None):
         self.wallet = wallet
@@ -1737,7 +1738,7 @@ class LNWallet(Logger):
             payment_basepoint = None
         else:  # static_remotekey
             assert channel_type & channel_type.OPTION_STATIC_REMOTEKEY
-            assert self.config.TEST_LN_OPEN_SRK_CHANNELS
+            assert self.TEST_OPEN_SRK_CHANNELS
             wallet = self.wallet
             assert wallet.txin_type == 'p2wpkh'
             addr = wallet.get_new_sweep_address()
@@ -1818,7 +1819,7 @@ class LNWallet(Logger):
             coins=coins,
             outputs=outputs,
             fee_policy=fee_policy,
-            is_anchor_channel_opening=not self.config.TEST_LN_OPEN_SRK_CHANNELS,
+            is_anchor_channel_opening=not self.TEST_OPEN_SRK_CHANNELS,
         )
         tx.set_rbf(False)
         # rm randomness from locktime, as we use the locktime as entropy for deriving the funding_privkey
