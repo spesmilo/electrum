@@ -7,7 +7,7 @@ from electrum.gui.messages import TERMS_OF_USE_LATEST_VERSION
 
 from electrum.i18n import _
 from electrum.interface import ServerAddr
-from electrum.keystore import hardware_keystore
+from electrum.hw_wallet.keystore import hardware_keystore
 from electrum.logging import get_logger
 from electrum.network import ProxySettings
 from electrum.plugin import run_hook
@@ -23,14 +23,14 @@ from electrum.util import multisig_type
 if TYPE_CHECKING:
     from electrum.daemon import Daemon
     from electrum.plugin import Plugins
-    from electrum.keystore import Hardware_KeyStore
+    from electrum.hw_wallet.keystore import Hardware_KeyStore
     from electrum.simple_config import SimpleConfig
 
 
 class WizardViewState(NamedTuple):
     view: Optional[str]
     wizard_data: Dict[str, Any]
-    params: Dict[str, Any]
+    params: Dict[str, Any] = {}
 
 
 class AbstractWizard:
@@ -174,7 +174,7 @@ class AbstractWizard:
             "wallet_type", "keystore_type", "seed_variant", "seed_type", "seed_extend",
             "script_type", "derivation_path", "encrypt",
             # hardware devices:
-            "hardware_device", "hw_type", "label", "soft_device_id", "xpub_encrypt",
+            "hardware_device", "hw_type", "label", "soft_device_id", "xpub_encrypt", "hardware_uid",
             # inside keystore:
             "type", "pw_hash_version", "derivation", "root_fingerprint",
             # multisig:
@@ -310,10 +310,14 @@ class KeystoreWizard(AbstractWizard):
 
     def on_hardware_device(self, wizard_data: dict, new_wallet=True) -> str:
         current_cosigner = self.current_cosigner(wizard_data)
-        _type, _info = current_cosigner['hardware_device']
-        plugin = self.plugins.get_plugin(_type)
+        # _type, _info = current_cosigner['hardware_device']
+        hww_id = current_cosigner['hardware_uid']
+        client = self.plugins.device_manager.client_by_id(hww_id)  #
+        _info = client.get_device_info_for_enumeration()
+        # plugin = self.plugins.get_plugin(_type)
+        # plugin = client.plugin
         run_hook('init_wallet_wizard', self)  # TODO: currently only used for hww, hook name might be confusing
-        return plugin.wizard_entry_for_device(_info, new_wallet=new_wallet)
+        return client.plugin.wizard_entry_for_device(_info, new_wallet=new_wallet)
 
     def validate_seed(self, seed: str, seed_variant: str, wallet_type: str) -> Tuple[bool, str, str, bool]:
         seed_type = ''

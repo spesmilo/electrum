@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (QVBoxLayout, QLabel, QGridLayout, QPushButton,
                              QMessageBox, QSlider, QTabWidget)
 
 from electrum.gui.qt.util import (WindowModalDialog, WWLabel, Buttons, CancelButton,
-                                  OkButton, CloseButton, ChoiceWidget)
+                                  OkButton, CloseButton, ChoiceWidget, internal_plugin_icon_path)
 from electrum.i18n import _
 from electrum.plugin import hook
 from electrum.logging import Logger
@@ -148,8 +148,8 @@ class QtHandler(QtHandlerBase):
     pin_signal = pyqtSignal(object, object)
     close_char_dialog_signal = pyqtSignal()
 
-    def __init__(self, win, pin_matrix_widget_class, device):
-        super(QtHandler, self).__init__(win, device)
+    def __init__(self, win, pin_matrix_widget_class, device_name):
+        super(QtHandler, self).__init__(win, device_name)
         self.char_signal.connect(self.update_character_dialog)
         self.pin_signal.connect(self.pin_dialog)
         self.close_char_dialog_signal.connect(self._close_char_dialog)
@@ -313,11 +313,8 @@ class KeepkeyInitLayout(QVBoxLayout):
 
 
 class Plugin(KeepKeyPlugin, QtPlugin):
-    icon_paired = "keepkey.png"
-    icon_unpaired = "keepkey_unpaired.png"
-
     def create_handler(self, window):
-        return QtHandler(window, self.pin_matrix_widget_class(), self.device)
+        return QtHandler(window, self.pin_matrix_widget_class(), self.device_name)
 
     @classmethod
     def pin_matrix_widget_class(self):
@@ -327,12 +324,34 @@ class Plugin(KeepKeyPlugin, QtPlugin):
     def extend_wizard(self, wizard: 'QENewWalletWizard'):
         super().extend_wizard(wizard)
         views = {
-            'keepkey_start': {'gui': WCScriptAndDerivation},
-            'keepkey_xpub': {'gui': WCHWXPub},
-            'keepkey_not_initialized': {'gui': WCKeepkeyInitMethod},
-            'keepkey_choose_new_recover': {'gui': WCKeepkeyInitParams},
-            'keepkey_do_init': {'gui': WCKeepkeyInit},
-            'keepkey_unlock': {'gui': WCHWUnlock}
+            'keepkey_start': {
+                'gui': WCScriptAndDerivation,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_xpub': {
+                'gui': WCHWXPub,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_not_initialized': {
+                'gui': WCKeepkeyInitMethod,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_choose_new_recover': {
+                'gui': WCKeepkeyInitParams,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_do_init': {
+                'gui': WCKeepkeyInit,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_unpaired': {
+                'gui': WCKeepkeyPair,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            },
+            'keepkey_unlock': {
+                'gui': WCHWUnlock,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'keepkey.png')},
+            }
         }
         wizard.navmap_merge(views)
 
@@ -343,13 +362,13 @@ class SettingsDialog(WindowModalDialog):
     their PIN.'''
 
     def __init__(self, window, plugin, keystore, device_id):
-        title = _("{} Settings").format(plugin.device)
+        title = _("{} Settings").format(plugin.device_name)
         super(SettingsDialog, self).__init__(window, title)
         self.setMaximumWidth(540)
 
         devmgr = plugin.device_manager()
         config = devmgr.config
-        handler = keystore.handler
+        handler = keystore.get_handler()
         thread = keystore.thread
 
         def invoke_client(method, *args, **kw_args):
@@ -359,11 +378,13 @@ class SettingsDialog(WindowModalDialog):
                 client = devmgr.client_by_id(device_id)
                 if not client:
                     raise RuntimeError("Device not connected")
+                client.set_keystore(keystore)
                 if method:
                     getattr(client, method)(*args, **kw_args)
+                features = client.get_features()  # connects, if not yet: unpairing below closes the connection
                 if unpair_after:
                     devmgr.unpair_id(device_id)
-                return client.features
+                return features
 
             thread.add(task, on_success=update)
 
@@ -488,7 +509,7 @@ class SettingsDialog(WindowModalDialog):
         # Settings tab - Label
         label_msg = QLabel(_("Name this {}.  If you have multiple devices "
                              "their labels help distinguish them.")
-                           .format(plugin.device))
+                           .format(plugin.device_name))
         label_msg.setWordWrap(True)
         label_label = QLabel(_("Device Label"))
         label_edit = QLineEdit()
@@ -511,7 +532,7 @@ class SettingsDialog(WindowModalDialog):
         pin_msg = QLabel(_("PIN protection is strongly recommended.  "
                            "A PIN is your only protection against someone "
                            "stealing your bitcoins if they obtain physical "
-                           "access to your {}.").format(plugin.device))
+                           "access to your {}.").format(plugin.device_name))
         pin_msg.setWordWrap(True)
         pin_msg.setStyleSheet("color: red")
         settings_glayout.addWidget(pin_msg, 3, 1, 1, -1)
@@ -552,7 +573,7 @@ class SettingsDialog(WindowModalDialog):
         clear_pin_button.clicked.connect(clear_pin)
         clear_pin_warning = QLabel(
             _("If you disable your PIN, anyone with physical access to your "
-              "{} device can spend your bitcoins.").format(plugin.device))
+              "{} device can spend your bitcoins.").format(plugin.device_name))
         clear_pin_warning.setWordWrap(True)
         clear_pin_warning.setStyleSheet("color: red")
         advanced_glayout.addWidget(clear_pin_button, 0, 2)
@@ -599,13 +620,53 @@ class SettingsDialog(WindowModalDialog):
         invoke_client(None)
 
 
-class WCKeepkeyInitMethod(WalletWizardComponent):
+class WCKeepkeyPair(WalletWizardComponent, Logger):
+    """Connects to the device: listing the devices doesn't, so whether it is initialized is not known before."""
+
     def __init__(self, parent, wizard):
-        WalletWizardComponent.__init__(self, parent, wizard, title=_('KeepKey Setup'))
+        WalletWizardComponent.__init__(self, parent, wizard, title=_('Connecting to hardware'))
+        Logger.__init__(self)
+        self.plugins = wizard.plugins
+        self._busy = True
 
     def on_ready(self):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
+        device_id = current_cosigner['hardware_uid']
+        client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
+        if client is None:
+            self.error = _("Client for hardware device was unpaired.")
+            self.busy = False
+            return
+        self.wizard.claim_hw_client(client)
+
+        def connect_task(client):
+            try:
+                self.wizard_data['keepkey_initialized'] = client.get_features().initialized
+                self.wizard.requestNext.emit()  # triggers Next GUI thread from event loop
+            except Exception as e:
+                self.error = str(e)
+                self.logger.exception(repr(e))
+            finally:
+                self.busy = False
+
+        t = threading.Thread(target=connect_task, args=(client,), daemon=True)
+        t.start()
+
+    def apply(self):
+        pass
+
+
+class WCKeepkeyInitMethod(WalletWizardComponent):
+    def __init__(self, parent, wizard):
+        WalletWizardComponent.__init__(self, parent, wizard, title=_('KeepKey Setup'))
+        self.plugins = wizard.plugins
+
+    def on_ready(self):
+        current_cosigner = self.wizard.current_cosigner(self.wizard_data)
+        device_id = current_cosigner['hardware_uid']
+        client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
+        _info = client.get_device_info_for_enumeration()
+
         msg = _("Choose how you want to initialize your {}.\n\n"
                 "The first two methods are secure as no secret information "
                 "is entered into your computer.\n\n"
@@ -640,8 +701,8 @@ class WCKeepkeyInitParams(WalletWizardComponent):
 
     def on_ready(self):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
-        self.settings_layout = KeepkeyInitLayout(current_cosigner['keepkey_init'], _info.device.id_)
+        device_id = current_cosigner['hardware_uid']
+        self.settings_layout = KeepkeyInitLayout(current_cosigner['keepkey_init'], device_id)
         self.settings_layout.validChanged.connect(self.on_settings_valid_changed)
         self.layout().addLayout(self.settings_layout)
         self.layout().addStretch(1)
@@ -672,10 +733,9 @@ class WCKeepkeyInit(WalletWizardComponent, Logger):
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
         settings = current_cosigner['keepkey_settings']
         method = current_cosigner['keepkey_init']
-        _name, _info = current_cosigner['hardware_device']
-        device_id = _info.device.id_
+        device_id = current_cosigner['hardware_uid']
         client = self.plugins.device_manager.client_by_id(device_id, scan_now=False)
-        client.handler = self.plugin.create_handler(self.wizard)
+        handler = self.wizard.claim_hw_client(client)
 
         def initialize_device_task(settings, method, device_id, handler):
             try:
@@ -692,7 +752,7 @@ class WCKeepkeyInit(WalletWizardComponent, Logger):
 
         t = threading.Thread(
             target=initialize_device_task,
-            args=(settings, method, device_id, client.handler),
+            args=(settings, method, device_id, handler),
             daemon=True)
         t.start()
 

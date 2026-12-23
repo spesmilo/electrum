@@ -14,16 +14,13 @@ from electrum.hw_wallet.qt import QtHandlerBase, QtPluginBase
 from electrum.hw_wallet.plugin import only_hook_if_libraries_available, OperationCancelled
 
 from electrum.gui.qt.wizard.wallet import WCScriptAndDerivation, WCHWUnlock, WCHWUninitialized, WCHWXPub
-from electrum.gui.qt.util import WindowModalDialog, OkButton, ButtonsTextEdit, read_QIcon
+from electrum.gui.qt.util import WindowModalDialog, OkButton, ButtonsTextEdit, read_QIcon, internal_plugin_icon_path
 
 if TYPE_CHECKING:
     from electrum.gui.qt.wizard.wallet import QENewWalletWizard
 
 
 class Plugin(BitBox02Plugin, QtPluginBase):
-    icon_unpaired = "bitbox02_unpaired.png"
-    icon_paired = "bitbox02.png"
-
     def create_handler(self, window):
         return BitBox02_Handler(window)
 
@@ -51,17 +48,29 @@ class Plugin(BitBox02Plugin, QtPluginBase):
                 partial(self.show_xpub, keystore=keystore)
             )
 
-        device_name = "{} ({})".format(self.device, keystore.label)
+        device_name = "{} ({})".format(self.device_name, keystore.label)
         mpk_text.addButton(read_QIcon("eye1.png"), on_button_click, _("Show on {}").format(device_name))
 
     # insert bitbox02 pages in new wallet wizard
     def extend_wizard(self, wizard: 'QENewWalletWizard'):
         super().extend_wizard(wizard)
         views = {
-            'bitbox02_start': {'gui': WCBitbox02ScriptAndDerivation},
-            'bitbox02_xpub': {'gui': WCHWXPub},
-            'bitbox02_not_initialized': {'gui': WCHWUninitialized},
-            'bitbox02_unlock': {'gui': WCHWUnlock}
+            'bitbox02_start': {
+                'gui': WCBitbox02ScriptAndDerivation,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'bitbox02.png')},
+            },
+            'bitbox02_xpub': {
+                'gui': WCHWXPub,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'bitbox02.png')},
+            },
+            'bitbox02_not_initialized': {
+                'gui': WCHWUninitialized,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'bitbox02.png')},
+            },
+            'bitbox02_unlock': {
+                'gui': WCHWUnlock,
+                'params': {'icon': internal_plugin_icon_path(self.name, 'bitbox02.png')},
+            }
         }
         wizard.navmap_merge(views)
 
@@ -113,13 +122,9 @@ class WCBitbox02ScriptAndDerivation(WCScriptAndDerivation):
     def on_ready(self):
         super().on_ready()
         current_cosigner = self.wizard.current_cosigner(self.wizard_data)
-        _name, _info = current_cosigner['hardware_device']
-        plugin = self.wizard.plugins.get_plugin(_info.plugin_name)
-
-        device_id = _info.device.id_
+        device_id = current_cosigner['hardware_uid']
         self.client = self.wizard.plugins.device_manager.client_by_id(device_id, scan_now=False)
-        if not self.client.handler:
-            self.client.handler = plugin.create_handler(self.wizard)
+        self.wizard.claim_hw_client(self.client)
         self.client.setupRunning = True
         self.check_device()
 
@@ -130,7 +135,7 @@ class WCBitbox02ScriptAndDerivation(WCScriptAndDerivation):
 
         def check_task():
             try:
-                self.client.pairing_dialog()
+                self.client.pair()
                 self.title = _('Script type and Derivation path')
                 self.valid = True
             except (UserCancelled, OperationCancelled):

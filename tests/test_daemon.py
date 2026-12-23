@@ -6,6 +6,7 @@ from unittest import mock
 
 from electrum.commands import Commands
 from electrum.daemon import Daemon
+from electrum.hw_wallet.keystore import Hardware_KeyStore
 from electrum.simple_config import SimpleConfig
 from electrum.wallet import Abstract_Wallet
 from electrum.lnworker import LNWallet, LNPeerManager
@@ -281,6 +282,19 @@ class TestLoadWallet(DaemonTestCase):
         path1 = self._restore_wallet_from_text("9dk", password=None)
         wallet1 = self.daemon.load_wallet(path1, password=None)
         await self.daemon._stop_wallet(path1)
+
+    async def test_stop_wallet_releases_its_hardware_devices(self):
+        # e.g. when the close_wallet command closes it: only the Qt GUI releases them when it closes a wallet
+        path1 = self._restore_wallet_from_text("9dk", password=None)
+        wallet1 = self.daemon.load_wallet(path1, password=None)
+        hw_keystore = mock.Mock(spec=Hardware_KeyStore)
+        hw_keystore.is_requesting_to_be_rewritten_to_wallet_file = False
+        hw_keystore.plugin = mock.Mock()
+        devmgr = hw_keystore.plugin.device_manager.return_value
+        with mock.patch.object(wallet1, 'get_keystores', return_value=[wallet1.keystore, hw_keystore]):
+            await self.daemon._stop_wallet(path1)
+        # without waiting for the device to be closed: this is the asyncio thread
+        devmgr.release_keystore.assert_called_once_with(hw_keystore, wait=False)
 
     async def test_password_checks_for_no_password(self):
         real_password = None

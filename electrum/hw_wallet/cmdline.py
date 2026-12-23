@@ -64,7 +64,7 @@ class CmdLineHandler(HardwareHandlerBase):
     def stop(self):
         pass
 
-    def show_message(self, msg, on_cancel=None):
+    def show_message(self, msg, on_cancel=None, *, can_cancel=True):
         print_stderr(msg)
 
     def show_warning(self, msg, blocking=False):
