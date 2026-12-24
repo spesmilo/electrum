@@ -1899,6 +1899,8 @@ class DeviceMgr(ThreadJob):
             devices: Sequence['Device'] = None,
     ) -> None:
         """Given a list of keystores, try to pair each with a connected hardware device.
+        The user is not asked to connect a device: a keystore whose device is not connected, e.g. when its wallet
+        is opened, stays unpaired until the device is needed, e.g. to sign, or the user pairs it.
 
         E.g. for a multisig-wallet, it is more user-friendly to use this method than to
         try to pair each keystore individually. Consider the following scenario:
@@ -1931,9 +1933,12 @@ class DeviceMgr(ThreadJob):
                 pass
         if allow_user_interaction:
             # now do manual selections, for the keystores that are not paired now. Getting the client of a paired
-            # one again would only talk to its device again.
+            # one again would only talk to its device again. Only if a device is connected to select: without one,
+            # select_device would ask the user to connect it.
             for ks in keystores:
                 if self.get_bound_client(ks) is not None:
+                    continue
+                if not self.list_pairable_device_infos(plugin=ks.plugin, keystore=ks, devices=devices):
                     continue
                 try:
                     ks.get_client(

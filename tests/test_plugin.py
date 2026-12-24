@@ -173,6 +173,7 @@ class FakeHandler(HardwareHandlerBase):
     def __init__(self):
         self.statuses = []
         self.questions = []
+        self.choice_queries = []
 
     def update_status(self, paired):
         self.statuses.append(paired)
@@ -180,6 +181,10 @@ class FakeHandler(HardwareHandlerBase):
     def yes_no_question(self, msg):
         self.questions.append(msg)
         return False
+
+    def query_choice(self, msg, choices):
+        self.choice_queries.append(msg)
+        return None  # the user cancels
 
 
 class FakePlugin:
@@ -210,7 +215,7 @@ class FakeThread:
 
 class FakeClient(HardwareClientBase):
     def __init__(self, plugin: FakePlugin, id_: str):
-        HardwareClientBase.__init__(self, plugin=plugin, device=SimpleNamespace(id_=id_))
+        HardwareClientBase.__init__(self, plugin=plugin, device=SimpleNamespace(id_=id_, transport=None))
         self.aborted = False
         self.closed_on = None  # name of the thread that closed the client
         self.usable = True
@@ -748,42 +753,50 @@ class DeviceMgrTestCase(ElectrumTestCase):
 
     # --- pairing the keystores of a wallet ---
 
-    def _trigger_pairings(self, keystores, *, before_lookup=None) -> list:
-        """Runs trigger_pairings, as when a wallet is opened. Returns the keystores it looked up a client for, with
-        allow_user_interaction. before_lookup(keystore, allow_user_interaction) runs before each lookup."""
+    def _trigger_pairings(self, keystores, *ids: str) -> list:
+        """Runs trigger_pairings, as when a wallet is opened, with the devices of ids connected. Returns the keystores
+        it looked up a client for, with allow_user_interaction."""
         client_for_keystore = self.devmgr.client_for_keystore
         lookups = []
 
         def lookup(plugin, keystore, force_pair, **kwargs):
             lookups.append((keystore, kwargs['allow_user_interaction']))
-            if before_lookup is not None:
-                before_lookup(*lookups[-1])
             return client_for_keystore(plugin, keystore, force_pair, **kwargs)
+        devices = [SimpleNamespace(id_=id_) for id_ in ids]
         with mock.patch.object(self.devmgr, 'client_for_keystore', side_effect=lookup):
-            self.devmgr.trigger_pairings(keystores, devices=[])
+            self.devmgr.trigger_pairings(keystores, devices=devices)
         return lookups
 
-    def test_trigger_pairings_asks_only_for_the_keystores_it_could_not_pair(self):
-        # self.keystore is paired with dev1; the device of keystore2 is not connected
+    def test_trigger_pairings_does_not_ask_to_connect_a_device(self):
+        # e.g. a wallet opened while its device is not connected: the device is asked for once it is needed
         handler2 = FakeHandler()
         keystore2 = FakeKeystore(self.plugin, 'def', handler2, root_fingerprint=ROOT_B, xpub=XPUB_B)
-        lookups = self._trigger_pairings([self.keystore, keystore2])
+        self.assertEqual([(keystore2, False)], self._trigger_pairings([keystore2]))
+        self.assertEqual([], handler2.questions)
+        self.assertIsNone(self.devmgr.get_bound_client(keystore2))
+
+    def test_trigger_pairings_asks_only_for_the_keystores_it_could_not_pair(self):
+        # self.keystore is paired with dev1; the device of keystore2 is not selected among the connected ones
+        self.client.xpub = XPUB_A  # dev1 has the passphrase of self.keystore
+        handler2 = FakeHandler()
+        keystore2 = FakeKeystore(self.plugin, 'def', handler2, root_fingerprint=ROOT_B, xpub=XPUB_B)
+        lookups = self._trigger_pairings([self.keystore, keystore2], 'dev1')
         # paired by the first pass, self.keystore is not looked up again, which would talk to its device again
         self.assertEqual([(self.keystore, False), (keystore2, False), (keystore2, True)], lookups)
-        self.assertEqual([], self.handler.questions)
-        self.assertEqual(1, len(handler2.questions))  # to insert the device
+        self.assertEqual([], self.handler.choice_queries)
+        self.assertEqual(1, len(handler2.choice_queries))  # to select the device
+        self.assertEqual([], handler2.questions)  # not to connect it
         self.assertIs(self.client, self.devmgr.get_bound_client(self.keystore))
 
     def test_trigger_pairings_asks_for_a_keystore_unpaired_after_the_first_pass_paired_it(self):
-        keystore2 = FakeKeystore(self.plugin, 'def', FakeHandler(), root_fingerprint=ROOT_B, xpub=XPUB_B)
-
-        def before_lookup(keystore, allow_user_interaction):
-            if keystore is keystore2 and not allow_user_interaction:
-                self.devmgr.on_device_removed('dev1')  # unplugged, after self.keystore was paired with it
-        lookups = self._trigger_pairings([self.keystore, keystore2], before_lookup=before_lookup)
-        self.assertEqual([(self.keystore, False), (keystore2, False), (self.keystore, True), (keystore2, True)],
-                         lookups)
-        self.assertEqual(1, len(self.handler.questions))  # to insert the device again
+        # keystore2 has another passphrase on dev1: pairing it unpairs self.keystore, while dev1 stays connected
+        self.client.xpub = XPUB_B
+        keystore2 = FakeKeystore(self.plugin, None, FakeHandler(), root_fingerprint=ROOT_B, xpub=XPUB_B)
+        lookups = self._trigger_pairings([self.keystore, keystore2], 'dev1')
+        self.assertEqual([(self.keystore, False), (keystore2, False), (self.keystore, True)], lookups)
+        self.assertIs(self.client, self.devmgr.get_bound_client(keystore2))
+        self.assertEqual(1, len(self.handler.choice_queries))  # to select the device again
+        self.assertEqual([], self.handler.questions)
 
     # --- closing ---
 
