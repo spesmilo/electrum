@@ -1,4 +1,5 @@
 import os
+import unittest
 from unittest import mock
 
 from electrum import SimpleConfig
@@ -18,6 +19,14 @@ from electrum.storage import WalletStorage
 
 from . import ElectrumTestCase
 from .test_wallet_vertical import UNICODE_HORROR, WalletIntegrityHelper
+
+try:
+    from PyQt6.QtWidgets import QApplication
+    from electrum.gui.qt.wizard.wallet import QENewWalletWizard
+    from electrum.plugins.trustedcoin.common_qt import TrustedcoinPluginQObject
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
 
 
 class NetworkMock:
@@ -68,6 +77,67 @@ class WizardTestCase(ElectrumTestCase):
         self.plugins.stop()
         self.plugins.stopped_event.wait()
         super().tearDown()
+
+
+@unittest.skipUnless(HAVE_QT, "PyQt6 is not installed")
+class QEWalletWizardTestCase(WizardTestCase):
+    """Tests for the Qt GUI wallet wizard. Run headless using the offscreen Qt platform."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        ElectrumTestCase.setUp(self)
+        self.config = SimpleConfig({
+            'electrum_path': self.electrum_path,
+            'enable_plugin_trustedcoin': True,
+        })
+        self.wallet_path = os.path.join(self.electrum_path, "somewallet")
+        self.plugins = Plugins(self.config, gui_name='qt')
+        self.plugins.load_plugin_by_name('trustedcoin')
+
+    def test_back_button_with_missing_page_widget(self):
+        """regression test for https://github.com/spesmilo/electrum/issues/8968
+
+        Resuming an unfinished 2fa wallet (WalletUnfinished during wallet load)
+        opens the wizard directly at the trustedcoin_tos view. If the wizard nav
+        stack gets ahead of the Qt widget stack there (e.g. a new view is
+        resolved and pushed, but its page widget never gets added), clicking
+        Back made update() dereference a None page:
+        AttributeError: 'NoneType' object has no attribute 'wizard_title'
+        """
+        ks = keystore.from_seed('9dk', passphrase='', for_multisig=False)
+        # this mirrors the start_viewstate built by the WalletUnfinished handler
+        # in ElectrumGui._start_wizard_to_select_or_create_wallet
+        data = {
+            'wallet_name': os.path.basename(self.wallet_path),
+            'wallet_exists': True,
+            'wallet_is_open': False,
+            'password': None,
+            'wallet_needs_hw_unlock': False,
+            'wallet_type': '2fa',
+            'xprv1': ks.xprv,
+            'xpub1': ks.xpub,
+            'xpub2': ks.xpub,
+        }
+        with mock.patch.object(TrustedcoinPluginQObject, 'fetchTermsAndConditions', lambda self: None):
+            wizard = QENewWalletWizard(
+                self.config, self.app, self.plugins, DaemonMock(self.config), self.wallet_path,
+                start_viewstate=WizardViewState('trustedcoin_tos', data, {}))
+            self.app.processEvents()  # runs the queued strt() slot
+            self.app.processEvents()
+            self.assertEqual('trustedcoin_tos', wizard._current.view)
+            self.assertIsNotNone(wizard.main_widget.currentWidget())
+            # resolve the next view without loading its page widget, leaving the
+            # nav stack ahead of the widget stack
+            wizard.submit(dict(wizard.get_wizard_data()))
+            self.assertTrue(wizard.can_go_back())
+            wizard.on_back_button_clicked()  # must not raise AttributeError (#8968)
+            self.assertIsNone(wizard.main_widget.currentWidget())
+            wizard.deleteLater()
 
 
 class ServerConnectWizardTestCase(WizardTestCase):
