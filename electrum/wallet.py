@@ -749,6 +749,10 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def get_master_public_keys(self):
         return []
 
+    def get_master_private_key(self, password) -> str:
+        """Caller must handle UserFacingException."""
+        raise UserFacingException(_("This wallet does not have a master private key."))
+
     def basename(self) -> str:
         return self.storage.basename() if self.storage else 'no_name'
 
@@ -4399,6 +4403,18 @@ class Deterministic_Wallet(Abstract_Wallet):
 
     def get_master_public_keys(self):
         return [self.get_master_public_key()]
+
+    def get_master_private_key(self, password) -> str:
+        if self.is_watching_only():
+            raise UserFacingException(_("This is a watching-only wallet."))
+        ks = self.keystore  # note: for multisig this is x1, as in get_master_public_key
+        if isinstance(ks, Hardware_KeyStore):
+            raise UserFacingException(_("The master private key cannot be exported from a hardware wallet."))
+        if ks.is_watching_only():
+            raise UserFacingException(_("The first cosigner of this multisig wallet is watching-only."))
+        if not isinstance(ks, keystore.BIP32_KeyStore):  # e.g. old seed
+            return super().get_master_private_key(password)
+        return ks.get_master_private_key(password)
 
     def get_fingerprint(self):
         return self.get_master_public_key()

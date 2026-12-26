@@ -793,7 +793,7 @@ class Commands(Logger):
     @command('wp')
     async def getmasterprivate(self, password=None, wallet: Abstract_Wallet = None):
         """Get master private key. Return your wallet\'s master private key"""
-        return str(wallet.keystore.get_master_private_key(password))
+        return wallet.get_master_private_key(password)
 
     @command('')
     async def convert_xkey(self, xkey, xtype):
