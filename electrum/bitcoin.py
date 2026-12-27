@@ -741,7 +741,11 @@ def is_b58_address(addr: str, *, net=None) -> bool:
     return True
 
 
-def is_address(addr: str, *, net=None) -> bool:
+def is_address(addr: Any | str, *, net=None) -> bool:
+    if not isinstance(addr, str):
+        return False
+    if len(addr) > 1000:  # skip expensive O(n**2) check for unrealistic lengths
+        return False
     return is_segwit_address(addr, net=net) \
            or is_b58_address(addr, net=net)
 
