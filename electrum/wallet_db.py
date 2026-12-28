@@ -121,7 +121,8 @@ for key in [
         '/channels/*/revocation_store/buckets',
         '/channels/*/log/*/unacked_updates',
         '/channels/*/unfulfilled_htlcs',
-        '/channels/*/onion_keys']:
+        '/channels/*/onion_keys',
+        '/channels/*/data_loss_protect_remote_pcp']:
     register_key(key, int)
 for key in [
         '/channels/*/log',
