@@ -947,10 +947,10 @@ class Channel(AbstractChannel):
     def pop_onion_key(self, key: int) -> bytes:
         return self.onion_keys.pop(key)
 
-    def set_data_loss_protect_remote_pcp(self, key, value):
+    def set_data_loss_protect_remote_pcp(self, key: int, value: bytes) -> None:
         self.data_loss_protect_remote_pcp[key] = value
 
-    def get_data_loss_protect_remote_pcp(self, key):
+    def get_data_loss_protect_remote_pcp(self, key: int) -> Optional[bytes]:
         return self.data_loss_protect_remote_pcp.get(key)
 
     def get_local_pubkey(self) -> bytes:
