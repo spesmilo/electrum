@@ -7,7 +7,7 @@ from electrum import util
 from electrum.util import (format_satoshis, format_fee_satoshis, is_hash256_str, chunks, is_ip_address,
                            list_enabled_bits, format_satoshis_plain, is_private_netaddress, is_hex_str,
                            is_integer, is_non_negative_integer, is_int_or_float, is_non_negative_int_or_float,
-                           ShortID)
+                           ShortID, check_password_strength)
 from electrum.bip21 import parse_bip21_URI, InvalidBitcoinURI
 from . import ElectrumTestCase, as_testnet
 
@@ -567,4 +567,30 @@ class TestUtil(ElectrumTestCase):
                 self.assertEqual([], [c['message'] for c in unretrieved])
         finally:
             loop.set_exception_handler(None)
+
+    def test_check_password_strength_levels(self):
+        self.assertEqual(0, check_password_strength("password"))
+        self.assertEqual(1, check_password_strength("Passw0rd"))
+        self.assertEqual(2, check_password_strength("Tr0ub4dor&3"))
+        self.assertEqual(3, check_password_strength("correct horse battery staple"))
+
+    def test_check_password_strength_level_boundaries(self):
+        # 8 distinct lowercase letters, repeated, so that only the length changes the score
+        chars = "abcdefgh" * 4
+        for length, level in ((9, 0), (10, 1), (19, 1), (20, 2), (28, 2), (29, 3)):
+            with self.subTest(length=length):
+                self.assertEqual(level, check_password_strength(chars[:length]))
+
+    def test_check_password_strength_rewards_character_variety(self):
+        self.assertEqual(0, check_password_strength("abcdefghi"))
+        self.assertEqual(1, check_password_strength("Abcdefghi"))  # mixed case
+        self.assertEqual(1, check_password_strength("abcdefgh1"))  # letters and digits
+        self.assertEqual(1, check_password_strength("abcdefgh!"))  # symbol
+
+    def test_check_password_strength_repeated_character_is_weak(self):
+        self.assertEqual(0, check_password_strength("a" * 100))
+
+    def test_check_password_strength_rejects_empty_password(self):
+        with self.assertRaises(ValueError):
+            check_password_strength("")
 
