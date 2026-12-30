@@ -39,7 +39,7 @@ THREAT_MODEL_FILE = os.path.join(SCRIPT_DIR, "..", "threat_model.md")
 
 MAX_DIFF_CHARS = 800_000
 CLAUDE_TIMEOUT_SECONDS = 60 * 60
-CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_MODEL = "claude-opus-5-6"
 CLAUDE_EFFORT = "max"
 
 VERDICT_PASS = "PASS"
