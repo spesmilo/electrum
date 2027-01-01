@@ -1,4 +1,5 @@
 from pprint import pprint
+import base64
 import unittest
 
 from electrum import constants
@@ -106,6 +107,42 @@ class TestValidPSBT(ElectrumTestCase):
         self.assertIsNone(tx.inputs()[0].script_sig)
         self.assertTrue(tx.inputs()[0].is_complete())
         self.assertTrue(tx.is_complete())
+
+
+    def test_valid_psbt__zero_inputs_and_zero_outputs(self):
+        # BIP-0174 valid case: PSBT with global unsigned tx that has 0 inputs and 0 outputs
+        raw_psbt = 'cHNidP8BAAoAAAAAAAAAAAAAAA=='
+        tx = PartialTransaction.from_raw_psbt(raw_psbt)
+        self.assertEqual(0, len(tx.inputs()))
+        self.assertEqual(0, len(tx.outputs()))
+        self.assertEqual(raw_psbt, base64.b64encode(tx.serialize_as_bytes(force_psbt=True)).decode('ascii'))
+
+    def test_valid_psbt__zero_inputs(self):
+        # BIP-0174 valid case: PSBT with 0 inputs
+        raw_psbt = 'cHNidP8BAEwCAAAAAALT3/UFAAAAABl2qRTQxZkDxbrChodg6Q/VIaRmWqdlIIisAOH1BQAAAAAXqRQ1RebjO4MsRwUPJNPuuTycA5SLx4ezLhMAAAAA'
+        tx = PartialTransaction.from_raw_psbt(raw_psbt)
+        self.assertEqual(0, len(tx.inputs()))
+        self.assertEqual(2, len(tx.outputs()))
+        self.assertEqual(raw_psbt, base64.b64encode(tx.serialize_as_bytes(force_psbt=True)).decode('ascii'))
+
+    def test_network_tx_with_zero_inputs_is_still_rejected(self):
+        from electrum.transaction import Transaction
+        with self.assertRaises(SerializationError):
+            Transaction('00000000000000000000').inputs()
+
+    def test_serialize_does_not_write_empty_final_scriptwitness_for_legacy_input(self):
+        # BIP-0174 valid case: one P2PKH input and one P2SH-P2WPKH input. First input is signed and finalized.
+        # BIP-0174: if no scriptWitness exists for an input, 0x08 should remain unset.
+        raw_psbt = bytes.fromhex('70736274ff0100a00200000002ab0949a08c5af7c49b8212f417e2f15ab3f5c33dcf153821a8139f877a5b7be40000000000feffffffab0949a08c5af7c49b8212f417e2f15ab3f5c33dcf153821a8139f877a5b7be40100000000feffffff02603bea0b000000001976a914768a40bbd740cbe81d988e71de2a4d5c71396b1d88ac8e240000000000001976a9146f4620b553fa095e721b9ee0efe9fa039cca459788ac000000000001076a47304402204759661797c01b036b25928948686218347d89864b719e1f7fcf57d1e511658702205309eabf56aa4d8891ffd111fdf1336f3a29da866d7f8486d75546ceedaf93190121035cdc61fc7ba971c0b501a646a2a83b102cb43881217ca682dc86e2d73fa882920001012000e1f5050000000017a9143545e6e33b832c47050f24d3eeb93c9c03948bc787010416001485d13537f2e265405a34dbafa9e3dda01fb82308000000')
+        tx = tx_from_any(raw_psbt)
+        self.assertEqual(raw_psbt, tx.serialize_as_bytes(force_psbt=True))
+
+    def test_serialize_does_not_write_empty_final_scriptsig_for_native_segwit_input(self):
+        # Case: PSBT with one finalized P2WPKH input and no final scriptSig (as written by Bitcoin Core). see #10986
+        # BIP-0174: if scriptSig is empty for an input, 0x07 should remain unset.
+        raw_psbt = bytes.fromhex('70736274ff01005201000000010d350cefa29138de18a2d63a93cffda63721b07a6ecfa80a902f9514104b55ca0000000000fdffffff012a4a824a00000000160014b869999d342a5d42d6dc7af1efc28456da40297ac80100000001011f807c814a00000000160014460fc70f208bffa9abf3ae4abbd2f629d9cdcf5901086b024730440220475bb55814a52ea1036919e4408218c693b8bf93637b9f54c821b5baa3b846e102207276ed7a79493142c11fb01808a4142bbdd525ae7bdccdf8ecb7b8e3c856b4d90121024cdeaca7a53a7e23a1edbe9260794eaa83063534b5f111ee3c67d8b0cb88f0ee0000')
+        tx = tx_from_any(raw_psbt)
+        self.assertEqual(raw_psbt, tx.serialize_as_bytes(force_psbt=True))
 
 
 class TestInvalidPSBT(ElectrumTestCase):

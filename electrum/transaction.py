@@ -929,6 +929,8 @@ class Transaction:
         self._outputs = None  # type: List[TxOutput] | None
         self._locktime = 0
         self._version = 2
+        # Only the unsigned tx inside a PSBT may legitimately have no inputs or no outputs.
+        self._allow_empty_inputs_outputs = False
 
         self._cached_txid = None  # type: Optional[str]
 
@@ -979,23 +981,44 @@ class Transaction:
             return
 
         raw_bytes = bfh(self._cached_network_ser)
+        if not self._allow_empty_inputs_outputs:
+            self._deserialize_from_stream(raw_bytes, allow_empty=False, segwit_ser=None)
+            return
+        # A zero input count is encoded as 0x00, which is also the segwit marker.
+        # If the following byte is 0x01 (a valid segwit flag, but also a possible
+        # output count of 1), the encoding is ambiguous, so try both and keep the
+        # one that parses cleanly. Prefer the legacy (non-segwit) interpretation.
+        errors = []
+        for segwit_ser in (False, True):
+            try:
+                self._deserialize_from_stream(raw_bytes, allow_empty=True, segwit_ser=segwit_ser)
+                return
+            except SerializationError as e:
+                errors.append(e)
+                self._inputs = None
+                self._outputs = None
+        raise errors[0]
+
+    def _deserialize_from_stream(self, raw_bytes: bytes, *, allow_empty: bool, segwit_ser: Optional[bool]) -> None:
         vds = BCDataStream()
         vds.write(raw_bytes)
         self._version = vds.read_int32()
         n_vin = vds.read_compact_size()
         is_segwit = (n_vin == 0)
+        if is_segwit and allow_empty and segwit_ser is False:
+            is_segwit = False  # treat the 0x00 as a zero input count (legacy encoding)
         if is_segwit:
             marker = vds.read_bytes(1)
             if marker != b'\x01':
                 raise SerializationError('invalid txn marker byte: {}'.format(marker))
             n_vin = vds.read_compact_size()
-        if n_vin < 1:
+        if n_vin < 1 and not allow_empty:
             raise SerializationError('tx needs to have at least 1 input')
         txins = [parse_input(vds) for i in range(n_vin)]
         if len(set(txin.prevout for txin in txins)) != n_vin:
             raise SerializationError('tx has duplicate inputs')
         n_vout = vds.read_compact_size()
-        if n_vout < 1:
+        if n_vout < 1 and not allow_empty:
             raise SerializationError('tx needs to have at least 1 output')
         self._outputs = [parse_output(vds) for i in range(n_vout)]
         if is_segwit:
@@ -1919,9 +1942,16 @@ class PartialTxInput(TxInput, PSBTSection):
         for k in sorted(self.bip32_paths):
             packed_path = pack_bip32_root_fingerprint_and_int_path(*self.bip32_paths[k])
             wr(PSBTInputType.BIP32_DERIVATION, packed_path, k)
-        if self.script_sig is not None:
+        # BIP-174: "If scriptSig is empty for an input, 0x07 should remain unset rather
+        #           than assigned an empty array. Likewise, if no scriptWitness exists for
+        #           an input, 0x08 should remain unset rather than assigned an empty array."
+        # Only omit empty fields of finalized inputs (both fields set). For inputs that are
+        # not finalized, Electrum uses e.g. script_sig == b'' as a marker for native segwit
+        # inputs, which must survive a serialization roundtrip.
+        is_finalized = self.script_sig is not None and self.witness is not None
+        if self.script_sig is not None and not (is_finalized and self.script_sig == b''):
             wr(PSBTInputType.FINAL_SCRIPTSIG, self.script_sig)
-        if self.witness is not None:
+        if self.witness is not None and not (is_finalized and self.witness in (b'', b'\x00')):
             wr(PSBTInputType.FINAL_SCRIPTWITNESS, self.witness)
         if self.slip_19_ownership_proof:
             wr(PSBTInputType.SLIP19_OWNERSHIP_PROOF, self.slip_19_ownership_proof)
@@ -2291,6 +2321,7 @@ class PartialTransaction(Transaction):
                     if key:
                         raise SerializationError(f"key for {repr(kt)} must be empty")
                     unsigned_tx = Transaction(val.hex())
+                    unsigned_tx._allow_empty_inputs_outputs = True
                     for txin in unsigned_tx.inputs():
                         if txin.script_sig or txin.witness:
                             raise SerializationError(f"PSBT {repr(kt)} must have empty scriptSigs and witnesses")
