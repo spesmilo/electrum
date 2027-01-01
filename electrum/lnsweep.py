@@ -20,7 +20,8 @@ from .lnutil import (make_commitment_output_to_remote_address, make_commitment_o
                      extract_ctn_from_tx_and_chan, UnableToDeriveSecret, SENT, RECEIVED,
                      map_htlcs_to_ctx_output_idxs, Direction, make_commitment_output_to_remote_witness_script,
                      derive_payment_basepoint, ctx_has_anchors, SCRIPT_TEMPLATE_FUNDING, Keypair,
-                     derive_multisig_funding_key_if_we_opened, derive_multisig_funding_key_if_they_opened)
+                     derive_multisig_funding_key_if_we_opened, derive_multisig_funding_key_if_they_opened,
+                     serialize_htlc_key)
 from .transaction import (Transaction, TxInput, PartialTxInput,
                           PartialTxOutput, TxOutpoint, script_GetOp, match_script_against_template)
 from .logging import get_logger, Logger
@@ -308,7 +309,8 @@ def sweep_our_ctx(
                 #   - in particular, it would be safe to batch htlcs where
                 #        htlc_direction, htlc.payment_hash, htlc.cltv_abs
                 #     all match. That is, MPP htlcs for the same payment.
-                dust_override=False,
+                # the timeout tx must be mined for a forwarded htlc to be failed upstream
+                dust_override=htlc_direction == SENT and _is_forwarded_htlc(chan, htlc),
             )
         else:
             # second-stage
@@ -365,6 +367,12 @@ def sweep_our_ctx(
             htlc_relative_idx=htlc_relative_idx,
             preimage=preimage)
     return txs
+
+
+def _is_forwarded_htlc(chan: 'AbstractChannel', htlc: 'UpdateAddHtlc') -> bool:
+    """Whether we offered htlc to forward a payment."""
+    htlc_key = serialize_htlc_key(chan.get_scid_or_local_alias(), htlc.htlc_id)
+    return chan.lnworker.is_forwarded_htlc(htlc_key) is not None
 
 
 def _maybe_reveal_preimage_for_htlc(
@@ -692,7 +700,8 @@ def sweep_their_ctx(
                 txout=None,
                 can_be_contested=True,
                 # (still, in some cases we could batch, see comment in sweep_our_ctx)
-                dust_override=False,
+                # our offered htlc: the timeout must be mined for a forwarded htlc to be failed upstream
+                dust_override=is_received_htlc and not is_revocation and _is_forwarded_htlc(chan, htlc),
             )
     # received HTLCs, in their ctx --> "timeout"
     # offered HTLCs, in their ctx --> "success"
