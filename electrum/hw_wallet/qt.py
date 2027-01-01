@@ -45,13 +45,46 @@ from electrum.gui.qt.util import (
 from electrum.gui.qt.main_window import StatusBarButton
 
 
-from .plugin import OutdatedHwFirmwareException, HW_PluginBase, HardwareHandlerBase
+from .plugin import OutdatedHwFirmwareException, HW_PluginBase, HardwareHandlerBase, constant_handler_delegate
 
 if TYPE_CHECKING:
     from electrum.wallet import Abstract_Wallet
-    from electrum.keystore import Hardware_KeyStore
+    from .keystore import Hardware_KeyStore
     from electrum.gui.qt import ElectrumWindow
     from electrum.gui.qt.wizard.wallet import QENewWalletWizard
+
+
+class _PromptAnswer(threading.Event):
+    """Set when the user answered a prompt, which a device operation waits for. Once closed, waiting for
+    an answer raises UserCancelled instead, as no one will give it."""
+
+    def __init__(self):
+        threading.Event.__init__(self)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+        self.set()
+
+    def wait(self, timeout=None) -> bool:
+        answered = self.closed or threading.Event.wait(self, timeout)
+        if self.closed:
+            raise UserCancelled()
+        return answered
+
+
+class _DeviceMessageDialog(WindowModalDialog):
+    """The message shown while the device does an operation. If the operation can only be cancelled on the
+    device, the user can't close it: it closes when the operation ends (QtHandlerBase.finished)."""
+
+    def __init__(self, parent, title, *, closable: bool):
+        WindowModalDialog.__init__(self, parent, title)
+        self._closable = closable
+
+    def reject(self):
+        # Escape, and the close button of the window, as QDialog.closeEvent rejects
+        if self._closable:
+            WindowModalDialog.reject(self)
 
 
 # The trickiest thing about this handler was getting windows properly
@@ -61,7 +94,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
     logic for handling I/O."""
 
     passphrase_signal = pyqtSignal(object, object)
-    message_signal = pyqtSignal(object, object)
+    message_signal = pyqtSignal(object, object, bool)
     warning_signal = pyqtSignal(object, object)
     error_signal = pyqtSignal(object, object)
     word_signal = pyqtSignal(object)
@@ -70,7 +103,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
     yes_no_signal = pyqtSignal(object)
     status_signal = pyqtSignal(object)
 
-    def __init__(self, win: Union['ElectrumWindow', 'QENewWalletWizard'], device: str):
+    def __init__(self, win: Union['ElectrumWindow', 'QENewWalletWizard'], device_name: str):
         QObject.__init__(self)
         Logger.__init__(self)
         assert win.gui_thread == threading.current_thread(), 'must be called from GUI thread'
@@ -84,11 +117,15 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.yes_no_signal.connect(self.win_yes_no_question)
         self.status_signal.connect(self._update_status)
         self.win = win
-        self.device = device
+        self.device_name = device_name
         self.dialog = None
         self._dialog_label = None
         self._dialog_on_cancel = None
-        self.done = threading.Event()
+        self._dialog_can_cancel = True
+        self.done = _PromptAnswer()
+
+    def close(self):
+        self.done.close()
 
     def top_level_window(self):
         return self.win.top_level_window()
@@ -115,8 +152,8 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.done.wait()
         return self.ok
 
-    def show_message(self, msg, on_cancel=None):
-        self.message_signal.emit(msg, on_cancel)
+    def show_message(self, msg, on_cancel=None, *, can_cancel=True):
+        self.message_signal.emit(msg, on_cancel, can_cancel)
 
     def show_warning(self, msg, blocking=False):
         self.done.clear()
@@ -183,12 +220,12 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.done.set()
 
     MESSAGE_DIALOG_TITLE = None  # type: Optional[str]
-    def message_dialog(self, msg, on_cancel=None):
+    def message_dialog(self, msg, on_cancel=None, can_cancel=True):
         # If a dialog is already open, update its text instead of rebuilding it.
         # A device emits one button request per output, and rebuilding the
         # window-modal dialog each time is slow and visibly janky on macOS
         # (the modal "sheet" animates closed/open between outputs). See #10718.
-        if self.dialog is not None and self._dialog_on_cancel == on_cancel:
+        if self.dialog is not None and self._dialog_on_cancel == on_cancel and self._dialog_can_cancel == can_cancel:
             with ignore_if_destroyed(self.dialog):
                 self._dialog_label.setText(msg)
                 if not self.dialog.isVisible():  # e.g. was hidden by a user "cancel"
@@ -197,14 +234,18 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
         self.clear_dialog()
         title = self.MESSAGE_DIALOG_TITLE
         if title is None:
-            title = _('Please check your {} device').format(self.device)
-        self.dialog = dialog = WindowModalDialog(self.top_level_window(), title)
+            title = _('Please check your {} device').format(self.device_name)
+        self.dialog = dialog = _DeviceMessageDialog(self.top_level_window(), title, closable=can_cancel)
         self._dialog_on_cancel = on_cancel
+        self._dialog_can_cancel = can_cancel
         self._dialog_label = label = QLabel(msg)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         vbox = QVBoxLayout(dialog)
         vbox.addWidget(label)
-        if on_cancel:
+        if not can_cancel:
+            vbox.addWidget(QLabel(
+                _('This operation can only be cancelled on your {} device.').format(self.device_name)))
+        elif on_cancel:
             dialog.rejected.connect(on_cancel)
             vbox.addLayout(Buttons(CancelButton(dialog)))
         dialog.show()
@@ -226,6 +267,7 @@ class QtHandlerBase(HardwareHandlerBase, QObject, Logger):
             self.dialog = None
             self._dialog_label = None
             self._dialog_on_cancel = None
+            self._dialog_can_cancel = True
 
     def win_query_choice(self, msg: str, choices: Sequence[ChoiceItem]):
         try:
@@ -252,7 +294,7 @@ class QtPluginBase(object):
                 message = keystore.plugin.get_library_not_available_message()
                 window.show_error(message)
                 return
-            tooltip = self.device + '\n' + (keystore.label or 'unnamed')
+            tooltip = self.device_name + '\n' + (keystore.label or 'unnamed')
             cb = partial(self._on_status_bar_button_click, window=window, keystore=keystore)
             sb = window.statusBar()
             icon = read_QIcon_from_bytes(self.read_file(self.icon_unpaired))
@@ -262,7 +304,7 @@ class QtPluginBase(object):
             sb.addPermanentWidget(button)
             handler = self.create_handler(window)
             handler.button = button
-            keystore.handler = handler
+            keystore.set_handler_delegate(constant_handler_delegate(handler))
             keystore.thread = TaskThread(window, on_error=partial(self.on_task_thread_error, window, keystore))
             self.add_show_address_on_hw_device_button_for_receive_addr(wallet, keystore, window)
         # Trigger pairings
@@ -305,7 +347,7 @@ class QtPluginBase(object):
         device_id = self.device_manager().id_by_pairing_code(keystore.pairing_code())
         if not device_id:
             try:
-                info = self.device_manager().select_device(self, keystore.handler, keystore)
+                info = self.device_manager().select_device(self, keystore)
             except UserCancelled:
                 return
             device_id = info.device.id_
@@ -331,7 +373,7 @@ class QtPluginBase(object):
             addr = str(receive_tab.addr)
             keystore.thread.add(partial(plugin.show_address, wallet, addr, keystore))
 
-        dev_name = f"{plugin.device} ({keystore.label})"
+        dev_name = f"{plugin.device_name} ({keystore.label})"
         receive_tab.toolbar_menu.addAction(read_QIcon("eye1.png"), _("Show address on {}").format(dev_name), show_address)
 
     def create_handler(self, window: Union['ElectrumWindow', 'QENewWalletWizard']) -> 'QtHandlerBase':
@@ -346,5 +388,5 @@ class QtPluginBase(object):
                 def show_address(keystore=keystore):
                     keystore.thread.add(partial(self.show_address, wallet, address, keystore=keystore))
 
-                device_name = "{} ({})".format(self.device, keystore.label)
+                device_name = "{} ({})".format(self.device_name, keystore.label)
                 menu.addAction(read_QIcon("eye1.png"), _("Show address on {}").format(device_name), show_address)

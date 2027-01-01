@@ -25,7 +25,7 @@ from unicodedata import normalize
 import hashlib
 import re
 import copy
-from typing import Tuple, TYPE_CHECKING, Union, Sequence, Optional, Dict, List, NamedTuple, Any, Type
+from typing import Tuple, TYPE_CHECKING, Union, Sequence, Optional, Dict, List, NamedTuple, Any
 from functools import wraps
 from abc import ABC, abstractmethod
 
@@ -47,16 +47,12 @@ from .crypto import (pw_decode, pw_encode, sha256, sha256d, PW_HASH_VERSION_LATE
 from .util import (InvalidPassword, WalletFileException, UserFacingException,
                    BitcoinException, bfh, inv_dict, is_hex_str)
 from .mnemonic import Mnemonic, Wordlist, calc_seed_type, is_seed
-from .plugin import run_hook
 from .logging import Logger
 from .lrucache import LRUCache
 from .i18n import _
 
 if TYPE_CHECKING:
-    from .gui.common_qt.util import TaskThread
-    from .hw_wallet import HW_PluginBase, HardwareClientBase, HardwareHandlerBase
     from .wallet_db import WalletDB
-    from .plugin import Device
 
 
 class CannotDerivePubkey(Exception): pass
@@ -921,113 +917,6 @@ class Old_KeyStore(MasterPublicKeyMixin, Deterministic_KeyStore):
         self.pw_hash_version = PW_HASH_VERSION_LATEST
 
 
-class Hardware_KeyStore(Xpub, KeyStore):
-    hw_type: str
-    device: str
-    plugin: 'HW_PluginBase'
-    thread: Optional['TaskThread'] = None
-
-    type = 'hardware'
-
-    def __init__(self, d):
-        Xpub.__init__(self, derivation_prefix=d.get('derivation'), root_fingerprint=d.get('root_fingerprint'))
-        KeyStore.__init__(self)
-        # Errors and other user interaction is done through the wallet's
-        # handler.  The handler is per-window and preserved across
-        # device reconnects
-        self.xpub = d.get('xpub')
-        self.label = d.get('label')  # type: Optional[str]
-        self.soft_device_id = d.get('soft_device_id')  # type: Optional[str]
-        self.handler = None  # type: Optional[HardwareHandlerBase]
-        run_hook('init_keystore', self)
-
-    def watching_only_keystore(self):
-        return BIP32_KeyStore({
-            'xpub': self.xpub,
-            'root_fingerprint': self.get_root_fingerprint(),
-            'derivation': self.get_derivation_prefix(),
-        })
-
-    def set_label(self, label: Optional[str]) -> None:
-        self.label = label
-
-    def may_have_password(self):
-        return False
-
-    def is_deterministic(self):
-        return True
-
-    def get_type_text(self) -> str:
-        return f'hw[{self.hw_type}]'
-
-    def dump(self):
-        return {
-            'type': self.type,
-            'hw_type': self.hw_type,
-            'xpub': self.xpub,
-            'derivation': self.get_derivation_prefix(),
-            'root_fingerprint': self.get_root_fingerprint(),
-            'label': self.label,
-            'soft_device_id': self.soft_device_id,
-        }
-
-    def is_watching_only(self):
-        """The wallet is not watching-only; the user will be prompted for
-        pin and passphrase as appropriate when needed."""
-        assert not self.has_seed()
-        return False
-
-    def get_client(
-            self,
-            force_pair: bool = True,
-            *,
-            devices: Sequence['Device'] = None,
-            allow_user_interaction: bool = True,
-    ) -> Optional['HardwareClientBase']:
-        return self.plugin.get_client(
-            self,
-            force_pair=force_pair,
-            devices=devices,
-            allow_user_interaction=allow_user_interaction,
-        )
-
-    def get_password_for_storage_encryption(self) -> str:
-        client = self.get_client()
-        return client.get_password_for_storage_encryption()
-
-    def has_usable_connection_with_device(self) -> bool:
-        # we try to create a client even if there isn't one already,
-        # but do not prompt the user if auto-select fails:
-        client = self.get_client(
-            force_pair=True,
-            allow_user_interaction=False,
-        )
-        if client is None:
-            return False
-        return client.has_usable_connection_with_device()
-
-    def ready_to_sign(self):
-        return super().ready_to_sign() and self.has_usable_connection_with_device()
-
-    def opportunistically_fill_in_missing_info_from_device(self, client: 'HardwareClientBase'):
-        assert client is not None
-        if self._root_fingerprint is None:
-            self._root_fingerprint = client.request_root_fingerprint_from_device()
-            self.is_requesting_to_be_rewritten_to_wallet_file = True
-        if self.label != client.label():
-            self.label = client.label()
-            self.is_requesting_to_be_rewritten_to_wallet_file = True
-        if self.soft_device_id != client.get_soft_device_id():
-            self.soft_device_id = client.get_soft_device_id()
-            self.is_requesting_to_be_rewritten_to_wallet_file = True
-
-    def pairing_code(self) -> Optional[str]:
-        """Used by the DeviceMgr to keep track of paired hw devices."""
-        if not self.soft_device_id:
-            return None
-        return f"{self.plugin.name}/{self.soft_device_id}"
-
-
 KeyStoreWithMPK = Union[KeyStore, MasterPublicKeyMixin]  # intersection really...
 AddressIndexGeneric = Union[Sequence[int], str]  # can be hex pubkey str
 
@@ -1123,20 +1012,8 @@ def xtype_from_derivation(derivation: str) -> str:
     return 'standard'
 
 
-hw_keystores = {}  # type: Dict[str, Type[Hardware_KeyStore]]
-
-def register_keystore(hw_type: str, constructor: Type[Hardware_KeyStore]) -> None:
-    hw_keystores[hw_type] = constructor
-
-def hardware_keystore(d) -> Hardware_KeyStore:
-    hw_type = d['hw_type']
-    if hw_type in hw_keystores:
-        constructor = hw_keystores[hw_type]
-        return constructor(d)
-    raise WalletFileException(f'unknown hardware type: {hw_type}. '
-                              f'hw_keystores: {list(hw_keystores)}')
-
 def load_keystore(db: 'WalletDB', name: str) -> KeyStore:
+    from .hw_wallet.keystore import hardware_keystore  # not at the top: it imports this module
     # deepcopy object to avoid keeping a pointer to db.data
     # note: this is needed as type(wallet.db.get("keystore")) != StoredDict
     d = copy.deepcopy(db.get(name, {}))
