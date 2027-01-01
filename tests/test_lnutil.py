@@ -9,7 +9,7 @@ from electrum.lnutil import (
     RevocationStore, get_per_commitment_secret_from_seed, make_offered_htlc, make_received_htlc, make_commitment,
     make_htlc_tx_witness, make_htlc_tx_output, make_htlc_tx_inputs, secret_to_pubkey, derive_blinded_pubkey,
     derive_privkey, derive_pubkey, make_htlc_tx, extract_ctn_from_tx, get_compressed_pubkey_from_bech32,
-    ScriptHtlc, calc_fees_for_commitment_tx, UpdateAddHtlc, LnFeatures, ln_compare_features,
+    ScriptHtlc, calc_commitment_tx_costs, UpdateAddHtlc, LnFeatures, ln_compare_features,
     IncompatibleLightningFeatures, ChannelType, offered_htlc_trim_threshold_sat, received_htlc_trim_threshold_sat,
     ImportedChannelBackupStorage, OnchainChannelBackupStorage, list_enabled_ln_feature_bits, PaymentFeeBudget,
     LnFeatureContexts, Keypair, OnlyPubkeyKeypair, LOCAL
@@ -585,7 +585,7 @@ class TestLNUtil(ElectrumTestCase):
             local_amount=to_local_msat,
             remote_amount=to_remote_msat,
             dust_limit_sat=local_dust_limit_satoshi,
-            fees_per_participant=calc_fees_for_commitment_tx(num_htlcs=len(htlcs), feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
+            costs_per_participant=calc_commitment_tx_costs(num_htlcs=len(htlcs), feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
             htlcs=htlcs,
             has_anchors=False
         )
@@ -691,7 +691,7 @@ class TestLNUtil(ElectrumTestCase):
             local_amount=to_local_msat,
             remote_amount=to_remote_msat,
             dust_limit_sat=local_dust_limit_satoshi,
-            fees_per_participant=calc_fees_for_commitment_tx(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
+            costs_per_participant=calc_commitment_tx_costs(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
             htlcs=[],
             has_anchors=False
         )
@@ -722,7 +722,7 @@ class TestLNUtil(ElectrumTestCase):
             local_amount=to_local_msat,
             remote_amount=to_remote_msat,
             dust_limit_sat=local_dust_limit_satoshi,
-            fees_per_participant=calc_fees_for_commitment_tx(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
+            costs_per_participant=calc_commitment_tx_costs(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
             htlcs=[],
             has_anchors=False
         )
@@ -791,7 +791,7 @@ class TestLNUtil(ElectrumTestCase):
             local_amount=to_local_msat,
             remote_amount=to_remote_msat,
             dust_limit_sat=local_dust_limit_satoshi,
-            fees_per_participant=calc_fees_for_commitment_tx(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
+            costs_per_participant=calc_commitment_tx_costs(num_htlcs=0, feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=False),
             htlcs=[],
             has_anchors=False
         )
@@ -877,7 +877,7 @@ class TestLNUtil(ElectrumTestCase):
                     local_amount=to_local_msat,
                     remote_amount=to_remote_msat,
                     dust_limit_sat=local_dust_limit_satoshi,
-                    fees_per_participant=calc_fees_for_commitment_tx(num_htlcs=len(test_htlcs), feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=True),
+                    costs_per_participant=calc_commitment_tx_costs(num_htlcs=len(test_htlcs), feerate=local_feerate_per_kw, is_local_initiator=True, has_anchors=True),
                     htlcs=list(test_htlcs.values()),
                     has_anchors=True
                 )

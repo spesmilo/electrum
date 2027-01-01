@@ -2,7 +2,7 @@
 # Distributed under the MIT software license, see the accompanying
 # file LICENCE or http://www.opensource.org/licenses/mit-license.php
 
-from typing import Optional, Dict, Tuple, TYPE_CHECKING, NamedTuple, Callable
+from typing import Optional, Dict, Tuple, TYPE_CHECKING, NamedTuple, Callable, Set
 
 import electrum_ecc as ecc
 
@@ -197,8 +197,8 @@ def sweep_our_ctx(
         htlc timeout: CSV delay with anchors, CLTV locktime
         second-stage htlc transactions: CSV delay
 
-    'to_local' can be swept even if this is a breach (by us),
-    but HTLCs cannot (old HTLCs are no longer stored).
+    'to_local' is swept from any ctx of ours, even if this is a breach (by us).
+    We only hold htlc_signatures from the remote for the latest ctx, so only those HTLCs are swept.
 
     Outputs with CSV/CLTV are redeemed by LNWatcher.
     """
@@ -217,19 +217,19 @@ def sweep_our_ctx(
     to_local_witness_script = make_commitment_output_to_local_witness_script(
         their_revocation_pubkey, to_self_delay, our_localdelayed_pubkey)
     to_local_address = redeem_script_to_address('p2wsh', to_local_witness_script)
-    to_remote_address = None
-    # test if this is our_ctx
-    found_to_local = bool(ctx.get_output_idxs_from_address(to_local_address))
-    if not chan.is_backup():
-        assert chan.is_static_remotekey_enabled()
-        their_payment_pubkey = their_conf.payment_basepoint.pubkey
-        to_remote_address = make_commitment_output_to_remote_address(their_payment_pubkey, has_anchors=chan.has_anchors())
-        found_to_remote = bool(ctx.get_output_idxs_from_address(to_remote_address))
-    else:
-        found_to_remote = False
-    if not found_to_local and not found_to_remote:
+    to_local_output_idxs = ctx.get_output_idxs_from_address(to_local_address)
+    # offered HTLCs, in our ctx --> "timeout"
+    # received HTLCs, in our ctx --> "success"
+    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
+        chan=chan,
+        ctx=ctx,
+        pcp=our_pcp,
+        subject=LOCAL,
+        ctn=ctn)
+    # test if this is our ctx
+    # note: if it has neither our to_local nor htlc outputs, there is nothing in it that we can claim
+    if not to_local_output_idxs and not htlc_to_ctx_output_idx_map:
         return {}
-    #chan.logger.debug(f'(lnsweep) found our ctx: {to_local_address} {to_remote_address}')
     # other outputs are htlcs
     # if they are spent, we need to generate the script
     # so, second-stage htlc sweep should not be returned here
@@ -248,9 +248,8 @@ def sweep_our_ctx(
             )
 
     # to_local
-    output_idxs = ctx.get_output_idxs_from_address(to_local_address)
-    if actual_htlc_tx is None and output_idxs:
-        output_idx = output_idxs.pop()
+    if actual_htlc_tx is None and to_local_output_idxs:
+        output_idx = to_local_output_idxs.pop()
         if txin := sweep_ctx_to_local(
                 ctx=ctx,
                 output_idx=output_idx,
@@ -268,10 +267,11 @@ def sweep_our_ctx(
                 can_be_contested=False,
                 dust_override=False,
             )
-    we_breached = ctn < chan.get_oldest_unrevoked_ctn(LOCAL)
-    if we_breached:
-        chan.logger.info(f"(lnsweep) we breached. txid: {ctx.txid()}")
-        # return only our_ctx_to_local, because we don't keep htlc_signatures for old states
+    latest_ctn = chan.get_latest_ctn(LOCAL)
+    if ctn != latest_ctn:
+        # we have no htlc_signatures for any ctx except the latest one, so return early
+        if ctn < latest_ctn:
+            chan.logger.info(f"(lnsweep) we breached. txid: {ctx.txid()}")
         return txs
 
     # HTLCs
@@ -335,14 +335,6 @@ def sweep_our_ctx(
                         dust_override=False,
                     )
 
-    # offered HTLCs, in our ctx --> "timeout"
-    # received HTLCs, in our ctx --> "success"
-    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
-        chan=chan,
-        ctx=ctx,
-        pcp=our_pcp,
-        subject=LOCAL,
-        ctn=ctn)
     for (direction, htlc), (ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
         preimage = None
         if direction == RECEIVED:
@@ -556,9 +548,57 @@ def sweep_their_ctx_to_remote_backup(
 
 
 
+def _sweep_their_ctx_anchor_and_to_remote(
+        *, chan: 'Channel',
+        ctx: Transaction,
+        to_remote_output_idxs: Set[int],
+) -> Dict[str, MaybeSweepInfo]:
+    """Sweep our anchor and to_remote, the outputs of their ctx that pay to static keys of ours.
+    Unlike for to_local and the htlcs, we do not need their per-commitment point.
+
+    to_remote_output_idxs: the outputs of ctx that pay to our payment_basepoint
+    """
+    txs = {}  # type: Dict[str, MaybeSweepInfo]
+    if not chan.has_anchors():
+        # there is no anchor, and to_remote pays to a wallet address
+        return txs
+
+    # remote anchor
+    if txin := sweep_ctx_anchor(ctx=ctx, multisig_key=chan.keys.multisig_key):
+        txs[txin.prevout.to_str()] = SweepInfo(
+            name='remote_anchor',
+            our_cltv_abs=None,
+            txin=txin,
+            txout=None,
+            can_be_contested=False,
+            dust_override=True,
+        )
+
+    # to_remote
+    our_payment_privkey = ecc.ECPrivkey(chan.get_payment_basepoint_privkey())
+    for output_idx in to_remote_output_idxs:
+        prevout = ctx.txid() + ':%d' % output_idx
+        if txin := sweep_their_ctx_to_remote(
+                ctx=ctx,
+                output_idx=output_idx,
+                our_payment_privkey=our_payment_privkey,
+                has_anchors=True,
+        ):
+            # todo: we might not want to sweep this at all, if we add it to the wallet addresses
+            txs[prevout] = SweepInfo(
+                name='their_ctx_to_remote',
+                our_cltv_abs=None,
+                txin=txin,
+                txout=None,
+                can_be_contested=False,
+                dust_override=False,
+            )
+    return txs
+
+
 def sweep_their_ctx(
         *, chan: 'Channel',
-        ctx: Transaction) -> Optional[Dict[str, MaybeSweepInfo]]:
+        ctx: Transaction) -> Dict[str, MaybeSweepInfo]:
     """Handle the case when the remote force-closes with their ctx.
     Sweep outputs that do not have a CSV delay ('to_remote' and first-stage HTLCs).
     Outputs with CSV delay ('to_local' and second-stage HTLCs) are redeemed by LNWatcher.
@@ -572,11 +612,18 @@ def sweep_their_ctx(
 
     Outputs with CSV/CLTV are redeemed by LNWatcher.
     """
-    txs = {}  # type: Dict[str, MaybeSweepInfo]
     our_conf, their_conf = get_ordered_channel_configs(chan=chan, for_us=True)
+    assert chan.is_static_remotekey_enabled()
+    to_remote_address = make_commitment_output_to_remote_address(
+        our_conf.payment_basepoint.pubkey, has_anchors=chan.has_anchors())
+    to_remote_output_idxs = ctx.get_output_idxs_from_address(to_remote_address)
     x = extract_ctx_secrets(chan, ctx)
     if not x:
-        return
+        # We do not know their per-commitment point for this ctx, so we cannot find its to_local and its htlcs.
+        # to_remote and our anchor pay to static keys of ours: we sweep them regardless.
+        if not to_remote_output_idxs:
+            return {}
+        return _sweep_their_ctx_anchor_and_to_remote(chan=chan, ctx=ctx, to_remote_output_idxs=to_remote_output_idxs)
     ctn, their_pcp, is_revocation, per_commitment_secret = x
     # to_local
     our_revocation_pubkey = derive_blinded_pubkey(our_conf.revocation_basepoint.pubkey, their_pcp)
@@ -584,31 +631,22 @@ def sweep_their_ctx(
     witness_script = make_commitment_output_to_local_witness_script(
         our_revocation_pubkey, our_conf.to_self_delay, their_delayed_pubkey)
     to_local_address = redeem_script_to_address('p2wsh', witness_script)
-    to_remote_address = None
     # test if this is their ctx
     found_to_local = bool(ctx.get_output_idxs_from_address(to_local_address))
-    if not chan.is_backup():
-        assert chan.is_static_remotekey_enabled()
-        our_payment_pubkey = our_conf.payment_basepoint.pubkey
-        to_remote_address = make_commitment_output_to_remote_address(our_payment_pubkey, has_anchors=chan.has_anchors())
-        found_to_remote = bool(ctx.get_output_idxs_from_address(to_remote_address))
-    else:
-        found_to_remote = False
-    if not found_to_local and not found_to_remote:
-        return
+    # received HTLCs, in their ctx --> "timeout"
+    # offered HTLCs, in their ctx --> "success"
+    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
+        chan=chan,
+        ctx=ctx,
+        pcp=their_pcp,
+        subject=REMOTE,
+        ctn=ctn)
+    # note: to_local and to_remote can both be below the dust limit, in a ctx that has htlc outputs
+    if not found_to_local and not to_remote_output_idxs and not htlc_to_ctx_output_idx_map:
+        return {}
     chan.logger.debug(f'(lnsweep) found their ctx: {to_local_address} {to_remote_address}')
 
-    # remote anchor
-    if chan.has_anchors():
-        if txin := sweep_ctx_anchor(ctx=ctx, multisig_key=chan.keys.multisig_key):
-            txs[txin.prevout.to_str()] = SweepInfo(
-                name='remote_anchor',
-                our_cltv_abs=None,
-                txin=txin,
-                txout=None,
-                can_be_contested=False,
-                dust_override=True,
-            )
+    txs = _sweep_their_ctx_anchor_and_to_remote(chan=chan, ctx=ctx, to_remote_output_idxs=to_remote_output_idxs)
 
     # to_local is handled by lnwatcher
     if is_revocation:
@@ -622,37 +660,6 @@ def sweep_their_ctx(
                 can_be_contested=True,
                 dust_override=False,
             )
-
-    # to_remote
-    if chan.has_anchors():
-        sweep_to_remote = True
-        our_payment_privkey = ecc.ECPrivkey(chan.get_payment_basepoint_privkey())
-    else:
-        assert chan.is_static_remotekey_enabled()
-        sweep_to_remote = False
-        our_payment_privkey = None
-
-    if sweep_to_remote:
-        assert our_payment_pubkey == our_payment_privkey.get_public_key_bytes(compressed=True)
-        output_idxs = ctx.get_output_idxs_from_address(to_remote_address)
-        if output_idxs:
-            output_idx = output_idxs.pop()
-            prevout = ctx.txid() + ':%d' % output_idx
-            if txin := sweep_their_ctx_to_remote(
-                    ctx=ctx,
-                    output_idx=output_idx,
-                    our_payment_privkey=our_payment_privkey,
-                    has_anchors=chan.has_anchors()
-            ):
-                # todo: we might not want to sweep this at all, if we add it to the wallet addresses
-                txs[prevout] = SweepInfo(
-                    name='their_ctx_to_remote',
-                    our_cltv_abs=None,
-                    txin=txin,
-                    txout=None,
-                    can_be_contested=False,
-                    dust_override=False,
-                )
 
     # HTLCs
     our_htlc_privkey = derive_privkey(secret=int.from_bytes(chan.keys.htlc_basepoint.privkey, 'big'), per_commitment_point=their_pcp)
@@ -694,14 +701,6 @@ def sweep_their_ctx(
                 # (still, in some cases we could batch, see comment in sweep_our_ctx)
                 dust_override=False,
             )
-    # received HTLCs, in their ctx --> "timeout"
-    # offered HTLCs, in their ctx --> "success"
-    htlc_to_ctx_output_idx_map = map_htlcs_to_ctx_output_idxs(
-        chan=chan,
-        ctx=ctx,
-        pcp=their_pcp,
-        subject=REMOTE,
-        ctn=ctn)
     for (direction, htlc), (ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
         preimage = None
         is_received_htlc = direction == RECEIVED

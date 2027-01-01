@@ -230,15 +230,15 @@ class LNWatcher(Logger, EventListener):
         if not chan:
             return False
         self._pending_force_closes.pop(chan, None)  # recomputed below
-        # detect who closed and get information about how to claim outputs
-        is_local_ctx, sweep_info_dict = chan.get_ctx_sweep_info(closing_tx)
+        # get information about how to claim outputs
+        sweep_info_dict = chan.get_ctx_sweep_info(closing_tx)
         # note: we need to keep watching *at least* until the closing tx is deeply mined,
         #       possibly longer if there are TXOs to sweep
         keep_watching = not self.adb.is_deeply_mined(closing_tx.txid())
         # create and broadcast transactions
         for prevout, sweep_info in sweep_info_dict.items():
             try:
-                keep_watching |= self._sweep_ctx_output(prevout, sweep_info, chan, closing_tx, is_local_ctx)
+                keep_watching |= self._sweep_ctx_output(prevout, sweep_info, chan, closing_tx)
             except Exception as e:
                 # in case a single sweep crashes we keep sweeping the other outputs
                 self.logger.exception(f"failed to sweep {prevout=}")
@@ -251,7 +251,6 @@ class LNWatcher(Logger, EventListener):
         sweep_info: MaybeSweepInfo,
         chan: 'AbstractChannel',
         closing_tx: Transaction,
-        is_local_ctx: bool,
     ) -> bool:
         keep_watching = False
         local_height = self.adb.get_local_height()
@@ -294,7 +293,6 @@ class LNWatcher(Logger, EventListener):
         self.maybe_add_pending_forceclose(
             chan=chan,
             spender_txid=spender_txid,
-            is_local_ctx=is_local_ctx,
             sweep_info=sweep_info,
         )
         return keep_watching
@@ -363,13 +361,12 @@ class LNWatcher(Logger, EventListener):
         *,
         chan: 'AbstractChannel',
         spender_txid: Optional[str],
-        is_local_ctx: bool,
         sweep_info: 'SweepInfo',
     ) -> None:
         """Adds chan into dict of ongoing force-closures if the user should keep the wallet open, waiting for it.
         (we are waiting for ctx to be confirmed and there are received htlcs)
         """
-        if is_local_ctx and sweep_info.name == 'received-htlc':
+        if sweep_info.name == 'received-htlc':  # htlc-success tx of our own ctx (see sweep_our_ctx)
             their_cltv = sweep_info.their_cltv_abs
             assert their_cltv is not None, f"missing cltv for {sweep_info}"
             if self.adb.get_local_height() > their_cltv + REDEEM_AFTER_DOUBLE_SPENT_DELAY:

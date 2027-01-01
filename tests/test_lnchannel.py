@@ -879,8 +879,7 @@ class TestChannel(ElectrumTestCase):
 
         # if bob force-closes, the sweep info for the received htlc must expose the correct cltv heights for both sides.
         bob_lnwallet.save_preimage(htlc.payment_hash, preimage, mark_as_public=True)
-        is_local_ctx, sweep_info_dict = bob_channel.get_ctx_sweep_info(bob_channel.force_close_tx())
-        self.assertTrue(is_local_ctx)
+        sweep_info_dict = bob_channel.get_ctx_sweep_info(bob_channel.force_close_tx())
         sweep_infos = [si for si in sweep_info_dict.values() if si.name == 'received-htlc']
         self.assertEqual(1, len(sweep_infos))
         self.assertEqual(0, sweep_infos[0].our_cltv_abs)
@@ -892,7 +891,6 @@ class TestChannel(ElectrumTestCase):
             lnwatcher.maybe_add_pending_forceclose(
                 chan=bob_channel,
                 spender_txid=None,
-                is_local_ctx=is_local_ctx,
                 sweep_info=sweep_infos[0],
             )
         self.assertEqual({bob_channel: htlc.cltv_abs}, lnwatcher.get_pending_force_closes())
@@ -906,7 +904,6 @@ class TestChannel(ElectrumTestCase):
             lnwatcher.maybe_add_pending_forceclose(
                 chan=bob_channel,
                 spender_txid=None,
-                is_local_ctx=is_local_ctx,
                 sweep_info=sweep_infos[0],
             )
         self.assertEqual({}, lnwatcher.get_pending_force_closes())
@@ -1321,9 +1318,11 @@ class TestDust(ElectrumTestCase):
         # htlc in bob's case goes to miner fees
         self.assertEqual(2, len(bob_ctx.outputs()) - (2 if self.TEST_ANCHOR_CHANNELS else 0))
         self.assertEqual(htlc_amt, sum(bobs_original_outputs) - sum(bobs_second_outputs))
-        empty_ctx_fee = lnutil.calc_fees_for_commitment_tx(
+        empty_ctx_fee = lnutil.calc_commitment_tx_costs(
             num_htlcs=0, feerate=fee_per_kw, is_local_initiator=True,
             round_to_sat=True, has_anchors=self.TEST_ANCHOR_CHANNELS)[LOCAL] // 1000
+        if self.TEST_ANCHOR_CHANNELS:
+            empty_ctx_fee -= 2 * lnutil.FIXED_ANCHOR_SAT
         self.assertEqual(empty_ctx_fee + htlc_amt, bob_channel.get_next_fee(LOCAL))
 
         bob_channel.settle_htlc(paymentPreimage, bob_htlc_id)
@@ -1420,7 +1419,7 @@ class TestHtlcSpendWitnesses(ElectrumTestCase):
         serialized as they would be seen on-chain.
         """
         txins = []
-        _is_local_ctx, sweep_info_dict = spender_chan.get_ctx_sweep_info(ctx)
+        sweep_info_dict = spender_chan.get_ctx_sweep_info(ctx)
         for sweep_info in sweep_info_dict.values():
             if not isinstance(sweep_info, SweepInfo) or 'htlc' not in sweep_info.name:
                 continue

@@ -232,18 +232,23 @@ class ChannelConfig(StoredObject):
             **kwargs,
         )
 
+    @property
+    def static_pubkeys(self) -> Tuple[bytes, ...]:
+        """The funding pubkey and the basepoints of this side. Determined on channel setup."""
+        return tuple(key.pubkey for key in (
+            self.payment_basepoint,
+            self.multisig_key,
+            self.htlc_basepoint,
+            self.delayed_basepoint,
+            self.revocation_basepoint,
+        ))
+
     def validate_params(
             self, *, funding_sat: int, config: 'SimpleConfig', peer_features: 'LnFeatures',
             is_local: bool = False) -> None:
         conf_name = 'LOCAL' if is_local else 'REMOTE'
-        for key in (
-                self.payment_basepoint,
-                self.multisig_key,
-                self.htlc_basepoint,
-                self.delayed_basepoint,
-                self.revocation_basepoint
-        ):
-            if not (len(key.pubkey) == 33 and ecc.ECPubkey.is_pubkey_bytes(key.pubkey)):
+        for pubkey in self.static_pubkeys:
+            if not (len(pubkey) == 33 and ecc.ECPubkey.is_pubkey_bytes(pubkey)):
                 raise Exception(f"{conf_name}. invalid pubkey in channel config")
         if funding_sat < MIN_FUNDING_SAT:
             raise Exception(f"funding_sat too low: {funding_sat} sat < {MIN_FUNDING_SAT}")
@@ -302,6 +307,9 @@ class ChannelConfig(StoredObject):
         local_config.validate_params(funding_sat=funding_sat, config=config, peer_features=peer_features, is_local=True)
         remote_config.validate_params(funding_sat=funding_sat, config=config, peer_features=peer_features)
         # now do tests that need access to both configs
+        if set(local_config.static_pubkeys) & set(remote_config.static_pubkeys):
+            # lnsweep decides who closed based on the pubkeys, they must not reuse our pubkeys to create confusion
+            raise Exception("the remote uses a pubkey of ours as one of its own")
         if is_local_initiator:
             funder, fundee = LOCAL, REMOTE
             funder_config, fundee_config = local_config, remote_config
@@ -319,7 +327,7 @@ class ChannelConfig(StoredObject):
         # The receiving node MUST fail the channel if:
         #     the funder's amount for the initial commitment transaction is not
         #     sufficient for full fee payment.
-        if funder_config.initial_msat < calc_fees_for_commitment_tx(
+        if funder_config.initial_msat < calc_commitment_tx_costs(
                 num_htlcs=0,
                 feerate=initial_feerate_per_kw,
                 is_local_initiator=is_local_initiator,
@@ -1343,14 +1351,13 @@ REMOTE = HTLCOwner.REMOTE
 
 def make_commitment_outputs(
     *,
-    fees_per_participant: Mapping[HTLCOwner, int],
+    costs_per_participant: Mapping[HTLCOwner, int],
     local_amount_msat: int,
     remote_amount_msat: int,
     local_script: bytes,
     remote_script: bytes,
     htlcs: List[ScriptHtlc],
     dust_limit_sat: int,
-    has_anchors: bool,
     local_anchor_script: Optional[str],
     remote_anchor_script: Optional[str]
 ) -> List[PartialTxOutput]:
@@ -1369,20 +1376,13 @@ def make_commitment_outputs(
     # BOLT-03: "Base commitment transaction fees are extracted from the funder's amount;
     #           if that amount is insufficient, the entire amount of the funder's output is used."
     non_htlc_outputs = []
-    to_local_amt_msat = local_amount_msat - fees_per_participant[LOCAL]
-    to_remote_amt_msat = remote_amount_msat - fees_per_participant[REMOTE]
+    to_local_amt_msat = local_amount_msat - costs_per_participant[LOCAL]
+    to_remote_amt_msat = remote_amount_msat - costs_per_participant[REMOTE]
 
     anchor_outputs = []
     # if no anchor scripts are set, we ignore anchor outputs, useful when this
     # function is used to determine outputs for a collaborative close
-    if has_anchors and local_anchor_script and remote_anchor_script:
-        local_pays_anchors = bool(fees_per_participant[LOCAL])
-        # we always allocate for two anchor outputs even if they are not added
-        if local_pays_anchors:
-            to_local_amt_msat -= 2 * FIXED_ANCHOR_SAT * 1000
-        else:
-            to_remote_amt_msat -= 2 * FIXED_ANCHOR_SAT * 1000
-
+    if local_anchor_script and remote_anchor_script:
         # include anchors for outputs that materialize, include both if there are HTLCs present
         if to_local_amt_msat // 1000 >= dust_limit_sat or htlc_outputs:
             anchor_outputs.append(PartialTxOutput(scriptpubkey=local_anchor_script, value=FIXED_ANCHOR_SAT))
@@ -1435,7 +1435,7 @@ def fee_for_htlc_output(*, feerate: int) -> int:
     return feerate * HTLC_OUTPUT_WEIGHT
 
 
-def calc_fees_for_commitment_tx(
+def calc_commitment_tx_costs(
         *, num_htlcs: int,
         feerate: int,
         is_local_initiator: bool,
@@ -1443,7 +1443,7 @@ def calc_fees_for_commitment_tx(
         has_anchors: bool
 ) -> Dict['HTLCOwner', int]:
     # feerate is in sat/kw
-    # returns fees in msats
+    # returns what each party pays for the ctx, in msats: the funder pays the base fee and the anchor outputs
     # note: BOLT-02 specifies that msat fees need to be rounded down to sat.
     #       However, the rounding needs to happen for the total fees, so if the return value
     #       is to be used as part of additional fee calculation then rounding should be done after that.
@@ -1455,9 +1455,13 @@ def calc_fees_for_commitment_tx(
     fee = feerate * overall_weight
     if round_to_sat:
         fee = fee // 1000 * 1000
+    cost = fee
+    if has_anchors:
+        # both anchors are paid for, even if only one of them is in the ctx
+        cost += 2 * FIXED_ANCHOR_SAT * 1000
     return {
-        LOCAL: fee if is_local_initiator else 0,
-        REMOTE: fee if not is_local_initiator else 0,
+        LOCAL: cost if is_local_initiator else 0,
+        REMOTE: cost if not is_local_initiator else 0,
     }
 
 
@@ -1478,7 +1482,7 @@ def make_commitment(
         local_amount: int,
         remote_amount: int,
         dust_limit_sat: int,
-        fees_per_participant: Mapping[HTLCOwner, int],
+        costs_per_participant: Mapping[HTLCOwner, int],
         htlcs: List[ScriptHtlc],
         has_anchors: bool
 ) -> PartialTransaction:
@@ -1509,14 +1513,13 @@ def make_commitment(
     htlcs.sort(key=lambda x: x.htlc.cltv_abs)
 
     c_outputs_filtered = make_commitment_outputs(
-        fees_per_participant=fees_per_participant,
+        costs_per_participant=costs_per_participant,
         local_amount_msat=local_amount,
         remote_amount_msat=remote_amount,
         local_script=address_to_script(local_address),
         remote_script=address_to_script(remote_address),
         htlcs=htlcs,
         dust_limit_sat=dust_limit_sat,
-        has_anchors=has_anchors,
         local_anchor_script=address_to_script(local_anchor_address) if local_anchor_address else None,
         remote_anchor_script=address_to_script(remote_anchor_address) if remote_anchor_address else None
     )
