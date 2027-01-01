@@ -23,34 +23,15 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-import re
-import math
-
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QLabel, QGridLayout, QVBoxLayout, QCheckBox
 
 from electrum.i18n import _
 from electrum.plugin import run_hook
+from electrum.util import check_password_strength
 
 from .util import icon_path, WindowModalDialog, OkButton, CancelButton, Buttons, PasswordLineEdit
-
-
-def check_password_strength(password):
-
-    '''
-    Check the strength of the password entered by the user and return back the same
-    :param password: password entered by user in New Password
-    :return: password strength Weak or Medium or Strong
-    '''
-    password = password
-    n = math.log(len(set(password)))
-    num = re.search("[0-9]", password) is not None and re.match("^[0-9]*$", password) is None
-    caps = password != password.upper() and password != password.lower()
-    extra = re.match("^[a-zA-Z0-9]*$", password) is None
-    score = len(password)*(n + caps + num + extra)/20
-    password_strength = {0:"Weak",1:"Medium",2:"Strong",3:"Very Strong"}
-    return password_strength[min(3, int(score))]
 
 
 PW_NEW, PW_CHANGE, PW_PASSPHRASE = range(0, 3)
@@ -143,11 +124,14 @@ class PasswordLayout(object):
     def pw_changed(self):
         password = self.new_pw.text()
         if password:
-            colors = {"Weak":"Red", "Medium":"Blue", "Strong":"Green",
-                      "Very Strong":"Green"}
-            strength = check_password_strength(password)
-            label = (_("Password Strength") + ": " + "<font color="
-                     + colors[strength] + ">" + strength + "</font>")
+            strength_labels = {
+                0: (_("Weak"), "Red"),
+                1: (_("Medium"), "Blue"),
+                2: (_("Strong"), "Green"),
+                3: (_("Very Strong"), "Green"),
+            }
+            text, color = strength_labels[check_password_strength(password)]
+            label = _("Password Strength") + ": " + f"<font color={color}>{text}</font>"
         else:
             label = ""
         self.pw_strength.setText(label)

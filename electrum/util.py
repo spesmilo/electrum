@@ -63,6 +63,7 @@ import traceback
 import inspect
 import weakref
 import queue
+import math
 
 import aiohttp
 from aiohttp_socks import ProxyConnector, ProxyType
@@ -2687,3 +2688,17 @@ class ChoiceItem:
     key: Any
     label: str  # user facing string
     extra_data: Any = None
+
+
+def check_password_strength(password: str) -> int:
+    """Check the strength of the password entered by the user and return back the same
+        :param password: password entered by user in New Password
+        :return: password strength Weak or Medium or Strong
+    The password should not be empty"""
+
+    n = math.log(len(set(password)))
+    num = re.search("[0-9]", password) is not None and re.match("^[0-9]*$", password) is None
+    caps = password != password.upper() and password != password.lower()
+    extra = re.match("^[a-zA-Z0-9]*$", password) is None
+    score = len(password)*(n + caps + num + extra)/20
+    return min(3, int(score))
