@@ -408,6 +408,14 @@ class TrezorClientBase(HardwareClientBase, Logger):
             raise Cancelled
         return pin
 
+    def _passphrase_limit(self) -> int:
+        """Return max supported BIP-39 passphrase length in UTF-8 bytes."""
+        # Core models raised the limit from 50 to 128 bytes in firmware 2.13.0.
+        # https://github.com/trezor/trezor-firmware/pull/4084
+        if self.get_trezor_model() != "1" and (2, 13, 0) <= self.client.version:
+            return 128
+        return 50
+
     def get_passphrase(self, available_on_device):
         if self.creating_wallet:
             msg = _("Enter a passphrase to generate this wallet.  Each time "
@@ -424,9 +432,10 @@ class TrezorClientBase(HardwareClientBase, Logger):
         if passphrase is None:
             raise Cancelled
         passphrase = bip39_normalize_passphrase(passphrase)
-        length = len(passphrase)
-        if length > 50:
-            self.handler.show_error(_("Too long passphrase ({} > 50 chars).").format(length))
+        limit = self._passphrase_limit()
+        length = len(passphrase.encode("utf-8"))
+        if length > limit:
+            self.handler.show_error(_("Too long passphrase ({} > {} bytes).").format(length, limit))
             raise Cancelled
         return passphrase
 
