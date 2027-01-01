@@ -186,6 +186,10 @@ class QEAbstractWizard(QDialog, MessageBoxMixin):
 
     def update(self):
         page = self.main_widget.currentWidget()
+        if page is None:
+            # can happen if the nav stack gets ahead of the widget stack,
+            # and then the Back button is clicked (see #8968)
+            return
         self.setWindowTitle(page.wizard_title if page.wizard_title else self.window_title)
         self.title.setText(f'<b>{page.title}</b>' if page.title else '')
         self.back_button.setText(_('Back') if self.can_go_back() else _('Cancel'))
