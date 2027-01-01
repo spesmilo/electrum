@@ -27,6 +27,8 @@ WORKSPACE="/tmp/electrum_compare_dmg"
 # hdiutil mounts each volume of a DMG at <mountroot>/<volume name>
 UNSIGNED_MNT="$WORKSPACE/unsigned.mnt"
 RELEASE_MNT="$WORKSPACE/release.mnt"
+UNSIGNED_COPY="$WORKSPACE/unsigned_copy"
+RELEASE_COPY="$WORKSPACE/release_copy"
 # read from the mounted DMG: a copy on a case-insensitive disk could not keep "a" and "A" apart
 RELEASE_APP="$RELEASE_MNT/Electrum/Electrum.app"
 # a writable copy, as the release app's signatures get written into it
@@ -51,6 +53,10 @@ mkdir -p "$UNSIGNED_MNT" "$RELEASE_MNT"
 trap cleanup EXIT
 hdiutil attach -readonly -nobrowse -mountroot "$UNSIGNED_MNT" "$1" > /dev/null
 hdiutil attach -readonly -nobrowse -mountroot "$RELEASE_MNT" "$2" > /dev/null
+
+# create copies of the DMG contents, for easier manual inspection if exiting with failure
+cp -a "$UNSIGNED_MNT" "$UNSIGNED_COPY"
+cp -a "$RELEASE_MNT" "$RELEASE_COPY"
 
 # users get every volume of a DMG, and see everything at its top level
 if ! diff <(toplevel "$UNSIGNED_MNT") <(toplevel "$RELEASE_MNT"); then
