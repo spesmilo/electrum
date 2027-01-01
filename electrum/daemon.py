@@ -330,6 +330,7 @@ class CommandsServer(Logger):
         if self.socktype == 'unix':
             # set restrictive permissions on unix domain socket.
             # FIXME race? we are late. should set this during socket-file creation but aiohttp API does not let us.
+            #       In practice we set an application-wide umask of 0077, so this does not matter.
             os_chmod(self.sockpath, stat.S_IREAD | stat.S_IWRITE)
         # write server conn details into lockfile fd
         if self.socktype == 'unix':
