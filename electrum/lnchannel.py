@@ -1997,6 +1997,10 @@ class Channel(AbstractChannel):
         assert tx.is_complete()
         return tx
 
+    def is_deprecated(self) -> bool:
+        """static_remotekey channels are deprecated"""
+        return not self.has_anchors() and not self.lnworker.TEST_OPEN_SRK_CHANNELS
+
     def get_close_options(self) -> Sequence[ChanCloseOption]:
         # This method is used both in the GUI, and in lnpeer.schedule_force_closing
         # in the latter case, the result does not depend on peer_state

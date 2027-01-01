@@ -802,8 +802,8 @@ class TestChannelBackup(ToyServerTestCase):
     async def fund_and_open_channel(self, alice: Abstract_Wallet, *, anchors: bool) -> Channel:
         """Fund alice from the faucet, and open a channel from her to bob."""
         if not anchors:  # both peers have to agree on the channel type
-            self.alice_instance.config.TEST_LN_OPEN_SRK_CHANNELS = True
-            self.bob_instance.config.TEST_LN_OPEN_SRK_CHANNELS = True
+            alice.lnworker.TEST_OPEN_SRK_CHANNELS = True
+            self.bob.lnworker.TEST_OPEN_SRK_CHANNELS = True
         await self.pay_to_address(alice.get_receiving_address(), 1 * COIN)
         await self.mine_blocks(1)
         chan = await self.open_channel(alice, self.bob)

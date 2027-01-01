@@ -2,8 +2,6 @@
 export HOME=~
 set -eu
 
-TEST_SRK_CHANNELS=False
-
 # alice -> bob -> carol
 
 alice="./run_electrum --regtest -D /tmp/alice"
@@ -191,7 +189,6 @@ if [[ $1 == "init" ]]; then
     rm -rf /tmp/$2/
     agent="./run_electrum --regtest -D /tmp/$2"
     $agent create --offline > /dev/null
-    $agent setconfig --offline test_ln_open_srk_channels $TEST_SRK_CHANNELS
     $agent setconfig --offline log_to_file True
     $agent setconfig --offline use_gossip True
     $agent setconfig --offline server 127.0.0.1:51001:t
@@ -327,11 +324,7 @@ if [[ $1 == "swapserver_forceclose" ]]; then
     new_blocks 1
     wait_until_spent $funding_txid 0 # alice reveals preimage
     new_blocks 1
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        output_index=3  # received_htlc_output in bob's ctx. FIXME index depends on Alice not using MPP
-    else  # srk
-        output_index=1
-    fi
+    output_index=3  # received_htlc_output in bob's ctx. FIXME index depends on Alice not using MPP
     # wait until Bob finds preimage onchain and uses it to create an htlc_success tx
     wait_until_spent $ctx_id $output_index
     new_blocks 144
@@ -413,16 +406,10 @@ if [[ $1 == "lnwatcher_waits_until_fees_go_down" ]]; then
     new_blocks 1
     wait_until_channel_state alice CLOSED
     ctx_id=$($alice list_channels | jq -r ".[0].closing_txid")
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        htlc_output_index1=2
-        htlc_output_index2=3
-        to_alice_index=4  # Bob's to_remote
-        wait_until_spent $ctx_id $to_alice_index
-    else  # srk
-        htlc_output_index1=0
-        htlc_output_index2=1
-        to_alice_index=2
-    fi
+    htlc_output_index1=2
+    htlc_output_index2=3
+    to_alice_index=4  # Bob's to_remote
+    wait_until_spent $ctx_id $to_alice_index
     new_blocks 1
     assert_utxo_exists $ctx_id $htlc_output_index1
     assert_utxo_exists $ctx_id $htlc_output_index2
@@ -616,18 +603,11 @@ if [[ $1 == "breach_with_unspent_htlc" ]]; then
     # bob's balance includes his justice txs as soon as they are saved in his wallet, which
     # is before he broadcasts them. wait until they are in the mempool, otherwise the blocks
     # mined below might not include them, and they would never become deeply mined.
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
-        # htlcs: 2 and 3 (alice is forced to use MPP), to_local: 4
-        wait_until_spent $ctx_id 2
-        wait_until_spent $ctx_id 3
-        wait_until_spent $ctx_id 4
-    else  # srk
-        # htlcs: 0 and 1, to_local: 2
-        wait_until_spent $ctx_id 0
-        wait_until_spent $ctx_id 1
-        wait_until_spent $ctx_id 2
-    fi
+    # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
+    # htlcs: 2 and 3 (alice is forced to use MPP), to_local: 4
+    wait_until_spent $ctx_id 2
+    wait_until_spent $ctx_id 3
+    wait_until_spent $ctx_id 4
     # bob has now spent the htlc outputs with justice txs. He must keep processing the
     # outputs of the ctx after seeing it, else the channel never gets marked as redeemed.
     new_blocks 25
@@ -674,17 +654,11 @@ if [[ $1 == "breach_with_spent_htlc" ]]; then
     $alice load_wallet -w /tmp/alice/regtest/wallets/toxic_wallet
     # wait until alice has spent both ctx outputs
     echo "alice spends to_local and htlc outputs"
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
-        # htlcs: 2 and 3 (alice uses mpp), to_local: 4
-        wait_until_spent $ctx_id 2
-        new_blocks 1  # each htlc tx needs a confirmed coin: the second one spends the change of the first one
-        wait_until_spent $ctx_id 3
-    else  # srk
-        # htlc: 0, to_local: 1
-        wait_until_spent $ctx_id 0
-        wait_until_spent $ctx_id 1
-    fi
+    # to_local_anchor/to_remote_anchor: 0 and 1 (both are present due to untrimmed htlcs)
+    # htlcs: 2 and 3 (alice uses mpp), to_local: 4
+    wait_until_spent $ctx_id 2
+    new_blocks 1  # each htlc tx needs a confirmed coin: the second one spends the change of the first one
+    wait_until_spent $ctx_id 3
     new_blocks 1
     echo "bob comes back"
     $bob daemon -d
@@ -719,11 +693,7 @@ if [[ $1 == "fw_fail_htlc" ]]; then
     sleep 1
     new_blocks 150 # cltv before bob can broadcast
     # index of htlc
-    if [ $TEST_SRK_CHANNELS != True ] ; then  # anchors
-        output_index=2
-    else  # srk
-        output_index=0
-    fi
+    output_index=2
     wait_until_spent $ctx_id $output_index
     new_blocks 1   # confirm 2nd stage.
     sleep 1
