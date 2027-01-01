@@ -11,7 +11,7 @@ import shutil
 
 import electrum
 from electrum.commands import Commands, eval_bool, get_parser
-from electrum import storage, wallet
+from electrum import keystore, storage, wallet
 from electrum.lnutil import RECEIVED, channel_id_from_funding_tx
 from electrum.lnworker import RecvMPPResolution
 from electrum.wallet import Abstract_Wallet, CannotDoubleSpendTx
@@ -251,6 +251,49 @@ class TestCommandsTestnet(ElectrumTestCase):
         for xkey1, xtype1 in xprvs:
             for xkey2, xtype2 in xprvs:
                 self.assertEqual(xkey2, await cmds.convert_xkey(xkey1, xtype2))
+
+    async def test_getmasterprivate(self):
+        cmds = Commands(config=self.config)
+        wallet = restore_wallet_from_text__for_unittest(
+            'disagree rug lemon bean unaware square alone beach tennis exhibit fix mimic',
+            path=None, config=self.config)['wallet']
+        self.assertEqual(
+            "vprv9FsHmuR8BMvaPvAedyorBKVJTEXysZCBQmRibvSCEa8kZ2dsQfttCn2xpPeN1DEKzvnKeRaPNaHrDvBQRA7cTftcnkFSCigZZ5XgWnr1j58",
+            await cmds.getmasterprivate(wallet=wallet))
+        for text, error in (
+            (wallet.get_master_public_key(), "watching-only wallet"),
+            # old seed:
+            ('powerful random nobody notice nothing important anyway look away hidden message over', "does not have a master private key"),
+            # imported private key:
+            ('p2wpkh:cVtE728tULSA4gut4QWxo218q6PRsXHQAv84SXix83cuvScvGd1H', "does not have a master private key"),
+            # imported address:
+            ('tb1qyla7xurmc4l9hd3adu2hx0kgscndsxy2snf2gg', "does not have a master private key"),
+        ):
+            other_wallet = restore_wallet_from_text__for_unittest(text, path=None, config=self.config)['wallet']
+            with self.subTest(wallet_type=type(other_wallet.keystore).__name__):
+                with self.assertRaisesRegex(UserFacingException, error):
+                    await cmds.getmasterprivate(wallet=other_wallet)
+
+    async def test_getmasterprivate_multisig(self):
+        cmds = Commands(config=self.config)
+        ks1 = keystore.from_seed('snow nest raise royal more walk demise rotate smooth spirit canyon gun', passphrase='', for_multisig=True)
+        ks2 = keystore.from_seed('hedgehog sunset update estate number jungle amount piano friend donate upper wool', passphrase='', for_multisig=True)
+        xpub1, xpub2 = (keystore.from_master_key(ks.xpub) for ks in (ks1, ks2))
+
+        def create_wallet(*keystores):
+            return WalletIntegrityHelper.create_multisig_wallet(keystores, '2of2', config=self.config)
+
+        self.assertEqual(ks1.xprv, await cmds.getmasterprivate(wallet=create_wallet(ks1, xpub2)))
+        # only x1 is looked at, same as getmpk
+        with self.assertRaisesRegex(UserFacingException, "first cosigner .* watching-only"):
+            await cmds.getmasterprivate(wallet=create_wallet(xpub1, ks2))
+        with self.assertRaisesRegex(UserFacingException, "watching-only wallet"):
+            await cmds.getmasterprivate(wallet=create_wallet(xpub1, xpub2))
+        # hardware wallet (mocked)
+        wallet = create_wallet(xpub1, ks2)
+        wallet.keystore = mock.Mock(spec=keystore.Hardware_KeyStore)
+        with self.assertRaisesRegex(UserFacingException, "cannot be exported from a hardware wallet"):
+            await cmds.getmasterprivate(wallet=wallet)
 
     async def test_serialize(self):
         cmds = Commands(config=self.config)
