@@ -479,8 +479,10 @@ def sweep_their_ctx_to_remote_backup(
             # might be from a channel backup < v3, if LNWallet got seeded deterministically from an Electrum-type seed
             # the basepoint derivation is deterministic too. If they used a nondeterministic seed their funds are lost.
             _logger.debug(f'checking their ctx for funding pubkeys: {[pk.hex() for pk in funding_pubkeys]}')
+            if chan.ln_keys is None:
+                return {}
             for fp_idx, pubkey in enumerate(funding_pubkeys):
-                candidate_basepoint = derive_payment_basepoint(chan.lnworker.static_payment_key.privkey, funding_pubkey=pubkey)
+                candidate_basepoint = derive_payment_basepoint(chan.ln_keys.static_payment_key.privkey, funding_pubkey=pubkey)
                 candidate_to_remote_address = make_commitment_output_to_remote_address(candidate_basepoint.pubkey, has_anchors=True)
                 if ctx.get_output_idxs_from_address(candidate_to_remote_address):
                     our_payment_keypair = candidate_basepoint
@@ -507,13 +509,13 @@ def sweep_their_ctx_to_remote_backup(
         remote_node_id = chan.node_id  # for onchain backups, this is only the prefix
         if chan.is_initiator():
             funding_kp_cand = derive_multisig_funding_key_if_we_opened(
-                funding_root_secret=chan.lnworker.funding_root_keypair.privkey,
+                funding_root_secret=chan.ln_keys.funding_root_keypair.privkey,
                 remote_node_id_or_prefix=remote_node_id,
                 nlocktime=funding_tx.locktime,
             )
         else:
             funding_kp_cand = derive_multisig_funding_key_if_they_opened(
-                funding_root_secret=chan.lnworker.funding_root_keypair.privkey,
+                funding_root_secret=chan.ln_keys.funding_root_keypair.privkey,
                 remote_node_id_or_prefix=remote_node_id,
                 remote_funding_pubkey=their_funding_pubkey,
             )

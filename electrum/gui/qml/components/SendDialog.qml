@@ -43,14 +43,6 @@ ElDialog {
     }
 
     onChannelBackupFound: (data) => {
-        if (!Daemon.currentWallet.isLightning) {
-            var dialog = app.messageDialog.createObject(app, {
-                title: qsTr('Cannot import Channel Backup, Lightning not enabled.')
-            })
-            dialog.open()
-            return
-        }
-
         var dialog = app.messageDialog.createObject(app, {
             title: qsTr('Import Channel Backup?'),
             yesno: true

@@ -49,10 +49,9 @@ from aiorpcx import ignore_after, run_in_thread
 
 from . import util, keystore, transaction, bitcoin, coinchooser, bip32, descriptor
 from . import constants
-from . import crandom
 from . import crypto
 from .i18n import _
-from .bip32 import BIP32Node, convert_bip32_intpath_to_strpath, convert_bip32_strpath_to_intpath
+from .bip32 import convert_bip32_intpath_to_strpath, convert_bip32_strpath_to_intpath
 from .logging import get_logger, Logger
 from .util import (
     NotEnoughFunds, UserCancelled, profiler, OldTaskGroup, format_fee_satoshis,
@@ -82,6 +81,9 @@ from .invoices import BaseInvoice, Invoice, Request, PR_PAID, PR_UNPAID, PR_EXPI
 from .contacts import Contacts
 from .mnemonic import Mnemonic
 from .lnworker import LNWallet
+from .lnwatcher import LNWatcher
+from .lnbackups import LNBackups
+from .lnchannel import ChannelState
 from .lnutil import MIN_FUNDING_SAT, RECEIVED, SENT
 from .lntransport import extract_nodeid
 from .descriptor import Descriptor
@@ -455,7 +457,9 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
         self.load_keystore()
         self.txbatcher = TxBatcher(self)
+        self.lnwatcher = LNWatcher(self)
         self._init_lnworker()
+        self.lnbackups = LNBackups(self)
         self._init_requests_rhash_index()
         self._prepare_onchain_invoice_paid_detection()
         self._calc_unused_change_addresses()
@@ -530,6 +534,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         warnings = []  # type: List[WalletWarning]
         if self.lnworker:
             warnings += self.lnworker.get_lightning_startup_warnings()
+        warnings += self.lnbackups.get_startup_warnings()
         acknowledged = self.db.get('acknowledged_warnings', [])
         return [warning for warning in warnings if warning.key not in acknowledged or warning.show_once is False]
 
@@ -569,37 +574,16 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # we want static_remotekey to be a wallet address
         if not self.txin_type == 'p2wpkh':
             return False
-        if not self.config.TEST_LN_OPEN_SRK_CHANNELS:  # anchors
-            if not self.keystore:
-                return False
-            if self.keystore.is_watching_only():
-                return False
-            # exclude hardware wallets
-            if not self.keystore.may_have_password():
-                return False
-        return True
-
-    def can_have_deterministic_lightning(self) -> bool:
-        if not self.can_have_lightning():
+        if self.db.get('lightning_privkey2'):  # non-deterministic, deprecated
             return False
-        return self.keystore.can_have_deterministic_lightning_xprv()
+        return bool(self.keystore) and self.keystore.can_have_deterministic_lightning_xprv()
 
     def init_lightning(self, *, password) -> None:
         assert self.can_have_lightning()
         assert self.db.get('lightning_xprv') is None
-        assert self.db.get('lightning_privkey2') is None
-        if self.can_have_deterministic_lightning():
-            assert isinstance(self.keystore, keystore.BIP32_KeyStore)
-            ln_xprv = self.keystore.get_lightning_xprv(password)
-            self.db.put('lightning_xprv', ln_xprv)
-        else:
-            # bip39 seeds and imported zprv.
-            # also, watching-only and hw wallets, if the user disables anchors.
-            # todo: we should kill that branch, it is a footgun.
-            seed = crandom.get_rand_bytes(32)
-            node = BIP32Node.from_rootseed(seed, xtype='standard')
-            ln_xprv = node.to_xprv()
-            self.db.put('lightning_privkey2', ln_xprv)
+        assert isinstance(self.keystore, keystore.BIP32_KeyStore)
+        ln_xprv = self.keystore.get_lightning_xprv(password)
+        self.db.put('lightning_xprv', ln_xprv)
         self.lnworker = LNWallet(self, ln_xprv)
         self.save_db()
         if self.network:
@@ -613,6 +597,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 if self.lnworker:
                     await self.lnworker.stop()
                     self.lnworker = None
+                await self.lnwatcher.stop()
                 if self.network:
                     self.network = None
                 if self.taskgroup:
@@ -654,8 +639,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             self.save_db()
         # fire triggers
         if status_changed or up_to_date:  # suppress False->False transition, as it is spammy
-            if self.lnworker:
-                await self.lnworker.lnwatcher.trigger_callbacks()
+            await self.lnwatcher.trigger_callbacks()
             util.trigger_callback('wallet_updated', self)
             util.trigger_callback('status')
             self.up_to_date_changed_event.set()
@@ -722,6 +706,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             assert network.config is self.config
             asyncio.run_coroutine_threadsafe(self.main_loop(), self.network.asyncio_loop)
             self.adb.start_network(network)
+            self.lnwatcher.start_network(network)
             if self.lnworker:
                 self._start_network_lightning()
 
@@ -927,13 +912,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         return {}
 
     def is_lightning_funding_tx(self, txid: Optional[str]) -> bool:
-        if not self.lnworker or txid is None:
+        if txid is None:
             return False
-        if any([chan.funding_outpoint.txid == txid
-                for chan in self.lnworker.channels.values()]):
+        if self.lnworker and any([chan.funding_outpoint.txid == txid
+                                  for chan in self.lnworker.channels.values()]):
             return True
         if any([chan.funding_outpoint.txid == txid
-                for chan in self.lnworker.channel_backups.values()]):
+                for chan in self.lnbackups.channel_backups.values()]):
             return True
         return False
 
@@ -4199,10 +4184,19 @@ class Deterministic_Wallet(Abstract_Wallet):
 
     def _init_lnworker(self):
         # lightning_privkey2 is not deterministic (legacy wallets, bip39)
+        if self.db.get('lightning_privkey2') and not self._needs_lightning_privkey2():
+            # v2 backups created with it may still be imported
+            self.db.put('archived_lightning_privkey2', self.db.get('lightning_privkey2'))
+            self.db.put('lightning_privkey2', None)
         ln_xprv = self.db.get('lightning_xprv') or self.db.get('lightning_privkey2')
         # lnworker can only be initialized once receiving addresses are available
         # therefore we instantiate lnworker in DeterministicWallet
         self.lnworker = LNWallet(self, ln_xprv) if ln_xprv else None
+
+    def _needs_lightning_privkey2(self) -> bool:
+        if any(c['state'] != ChannelState.REDEEMED.name for c in self.db.get('channels', {}).values()):
+            return True
+        return any(not swap.is_redeemed for swap in self.db.get('submarine_swaps', {}).values())
 
     def has_seed(self):
         return self.keystore.has_seed()
