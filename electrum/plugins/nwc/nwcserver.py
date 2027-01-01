@@ -513,6 +513,9 @@ class NWCServer(Logger, EventListener):
         payment_hash = params.get('payment_hash')
         if invoice:
             invoice = Invoice.from_bech32(invoice)
+            # look the invoice up in the wallet by its payment hash, same as the payment_hash
+            # branch, so direction and status come from our own records
+            invoice = self.wallet.get_invoice(invoice.rhash) or self.wallet.get_request(invoice.rhash)
         elif payment_hash:
             invoice = self.wallet.get_invoice(payment_hash) or self.wallet.get_request(payment_hash)
         else:
