@@ -147,7 +147,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
             "00a": ifa._blockchain,
         }
         ifa.q.put_nowait({'block_height': 6, 'mock': {CRM.CATCHUP:1, 'id': '06a', 'prev_id': '05a'}})
-        res = await ifa.sync_until(ifa.tip)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip)
         self.assertEqual((CRM.CATCHUP, 7), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 1)
@@ -161,7 +162,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
             "00a": ifa._blockchain,
         }
         ifa.q.put_nowait({'block_height': 5, 'mock': {CRM.CATCHUP:1, 'id': '05a', 'prev_id': '04a'}})
-        res = await ifa.sync_until(ifa.tip)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip)
         self.assertEqual((CRM.CATCHUP, 6), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 1)
@@ -175,7 +177,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
             "00a": ifa._blockchain,
         }
         ifa.q.put_nowait({'block_height': 3, 'mock': {CRM.CATCHUP:1, 'id': '03a', 'prev_id': '02a'}})
-        res = await ifa.sync_until(ifa.tip)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip)
         self.assertEqual((CRM.CATCHUP, 4), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 1)
@@ -195,7 +198,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
         ifa.q.put_nowait({'block_height': 7, 'mock': {CRM.CATCHUP: 1, 'id': '07a', 'prev_id': '06a'}})
         ifa.q.put_nowait({'block_height': 8, 'mock': {CRM.CATCHUP: 1, 'id': '08a', 'prev_id': '07a'}})
         ifa.q.put_nowait({'block_height': 9, 'mock': {CRM.CATCHUP: 1, 'id': '09a', 'prev_id': '08a'}})
-        res = await ifa.sync_until(ifa.tip, next_height=9)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip, next_height=9)
         self.assertEqual((CRM.CATCHUP, 10), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 1)
@@ -216,7 +220,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
         ifa.q.put_nowait({'block_height': 7, 'mock': {CRM.BACKWARD:1, 'id': '07b', 'prev_id': '06a'}})
         ifa.q.put_nowait({'block_height': 5, 'mock': {CRM.BACKWARD:1, 'id': '05a', 'prev_id': '04a'}})
         ifa.q.put_nowait({'block_height': 6, 'mock': {CRM.BINARY:1, 'id': '06a', 'prev_id': '05a'}})
-        res = await ifa.sync_until(ifa.tip, next_height=7)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip, next_height=7)
         self.assertEqual((CRM.FORK, 8), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 2)
@@ -238,7 +243,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
         ifa.q.put_nowait({'block_height': 7, 'mock': {CRM.BACKWARD:1, 'id': '07b', 'prev_id': '06b'}})
         ifa.q.put_nowait({'block_height': 5, 'mock': {CRM.BACKWARD:1, 'id': '05b', 'prev_id': '04b'}})
         ifa.q.put_nowait({'block_height': 6, 'mock': {CRM.CATCHUP:1, 'id': '06b', 'prev_id': '05b'}})
-        res = await ifa.sync_until(ifa.tip, next_height=6)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip, next_height=6)
         self.assertEqual((CRM.CATCHUP, 7), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 2)
@@ -263,7 +269,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
         ifa.q.put_nowait({'block_height': 4, 'mock': {CRM.BINARY:1, 'id': '04b', 'prev_id': '03a'}})
         ifa.q.put_nowait({'block_height': 5, 'mock': {CRM.CATCHUP:1, 'id': '05b', 'prev_id': '04b'}})
         ifa.q.put_nowait({'block_height': 6, 'mock': {CRM.CATCHUP:1, 'id': '06b', 'prev_id': '05b'}})
-        res = await ifa.sync_until(ifa.tip, next_height=6)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip, next_height=6)
         self.assertEqual((CRM.CATCHUP, 7), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 2)
@@ -290,7 +297,8 @@ class TestHeaderChainResolution(ElectrumTestCase):
         ifa.q.put_nowait({'block_height': 11, 'mock': {CRM.CATCHUP:1, 'id': '11b', 'prev_id': '10b'}})
         ifa.q.put_nowait({'block_height': 12, 'mock': {CRM.CATCHUP:1, 'id': '12b', 'prev_id': '11b'}})
         ifa.q.put_nowait({'block_height': 13, 'mock': {CRM.CATCHUP:1, 'id': '13b', 'prev_id': '12b'}})
-        res = await ifa.sync_until(ifa.tip, next_height=13)
+        async with ifa.network.bhi_lock(priority=0):
+            res = await ifa.sync_until(ifa.tip, next_height=13)
         self.assertEqual((CRM.CATCHUP, 14), res)
         self.assertEqual(ifa.q.qsize(), 0)
         self.assertEqual(len(ifa.bc_mgr.blockchains), 2)
