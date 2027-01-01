@@ -279,6 +279,22 @@ class TestTransaction(ElectrumTestCase):
         self.assertEqual("70736274ff01009a020000000258e87a21b56daf0c23be8e7070456c336f7cbaa5c8757924f545887bb2abdd750000000000ffffffff838d0427d0ec650a68aa46bb0b098aea4422c071b2ca78352a077959d07cea1d0100000000ffffffff0270aaf00800000000160014d85c2b71d0060b09c9886aeb815e50991dda124d00e1f5050000000016001400aea9a2e5f0f876a588df5546e8742d1d87008f00000000000100bb0200000001aad73931018bd25f84ae400b68848be09db706eac2ac18298babee71ab656f8b0000000048473044022058f6fc7c6a33e1b31548d481c826c015bd30135aad42cd67790dab66d2ad243b02204a1ced2604c6735b6393e5b41691dd78b00f0c5942fb9f751856faa938157dba01feffffff0280f0fa020000000017a9140fb9463421696b82c833af241c78c17ddbde493487d0f20a270100000017a91429ca74f8a08f81999428185c97b5d852e4063f6187650000000107da00473044022074018ad4180097b873323c0015720b3684cc8123891048e7dbcd9b55ad679c99022073d369b740e3eb53dcefa33823c8070514ca55a7dd9544f157c167913261118c01483045022100f61038b308dc1da865a34852746f015772934208c6d24454393cd99bdf2217770220056e675a675a6d0a02b85b14e5e29074d8a25a9b5760bea2816f661910a006ea01475221029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f2102dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d752ae010801000001012000c2eb0b0000000017a914b7f5faf40e3d40a5a459b1db3535f2b72fa921e8870107232200208c2353173743b595dfb4a07b72ba8e42e3797da74e87fe7d9d7497e3b20289030108da0400473044022062eb7a556107a7c73f45ac4ab5a1dddf6f7075fb1275969a7f383efff784bcb202200c05dbb7470dbf2f08557dd356c7325c1ed30913e996cd3840945db12228da5f01473044022065f45ba5998b59a27ffe1a7bed016af1f1f90d54b3aa8f7450aa5f56a25103bd02207f724703ad1edb96680b284b56d4ffcb88f7fb759eabbe08aa30f29b851383d20147522103089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc21023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e7352ae00220203a9a4c37f5996d3aa25dbac6b570af0650394492942460b354753ed9eeca5877110d90c6a4f000000800000008004000080002202027f6399757d2eff55a136ad02c684b1838b6556e5f1b6b34282a94b6b5005109610d90c6a4f00000080000000800500008000",
                          partial_tx.serialize_as_bytes(force_psbt=True).hex())
 
+    def test_tx_finalize_p2wpkh_input_with_tap_key_sig(self):
+        # a PSBT_IN_TAP_KEY_SIG on a non-taproot input is not used by the finalizer
+        privkey = bytes(31) + b'\x01'
+        pubkey = ECPrivkey(privkey).get_public_key_bytes(compressed=True)
+        txin = PartialTxInput(prevout=TxOutpoint(txid=bytes(range(32)), out_idx=0))
+        txin.script_descriptor = descriptor.get_singlesig_descriptor_from_legacy_leaf(pubkey=pubkey.hex(), script_type='p2wpkh')
+        txin.witness_utxo = TxOutput(scriptpubkey=txin.script_descriptor.expand().output_script, value=100_000)
+        txout = PartialTxOutput(scriptpubkey=txin.witness_utxo.scriptpubkey, value=90_000)
+        tx = PartialTransaction.from_io([txin], [txout], locktime=0)
+        tx.sign({pubkey: privkey})
+        sig = txin.sigs_ecdsa[pubkey]
+        txin.tap_key_sig = bytes(64)
+        self.assertTrue(tx.is_complete())
+        signed_tx = tx_from_any(tx.serialize())
+        self.assertEqual([sig, pubkey], signed_tx.inputs()[0].witness_elements())
+
     def test_tx_from_any(self):
         class RawTx(NamedTuple):
             data: Union[str, bytes]
@@ -1101,9 +1117,10 @@ class TestSighashBIP341(ElectrumTestCase):
                 sig = tx.sign_txin(txin_idx, privkey)
                 assert len(txin_test["expected"]["witness"]) == 1
                 self.assertEqual(txin_test["expected"]["witness"][0], sig.hex())
-                txin.witness = construct_witness([sig])
-                txin.script_sig = b""
+                txin.tap_key_sig = sig
                 self.assertTrue(txin.is_complete())
+                self.assertEqual(construct_witness([bfh(w) for w in txin_test["expected"]["witness"]]),
+                                 Transaction.serialize_witness(txin))
             # note: some input utxos are not taproot, and there is no key data for them
             #       - txin_idx=2, addr 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
             #       - txin_idx=5, addr bc1q0ht9tyks4vh7p5p904t340cr9nvahy7u3re7zg
